@@ -84,14 +84,23 @@ def _rates(record, table):
     return pricing.unit_prices(record, table)
 
 
+def _observed_ttl(record, known):
+    """The TTL of the thread's cache: 1 hour when the request wrote any 1-hour cache, 5 minutes when it wrote only 5-minute cache.
+    A request without a write (or without split data) keeps `known`, the last TTL seen in the thread, None when never seen."""
+    if _split(record, 'ephemeral_1h_input_tokens'):
+        return HOUR
+    return FIVE if _split(record, 'ephemeral_5m_input_tokens') else known
+
+
 def _what_if(rows, table, inside):
     """(costs by TTL, priced, unpriced) replaying the thread's gaps under a 5-minute and a 1-hour cache-write TTL, for requests in `inside`.
 
     The cached context of a request is its cache read plus its cache write. Within the TTL the previous request's context is read
-    and only the growth is written; after the TTL, when the model changed, or when the request itself read nothing (the prefix
-    really missed), the whole context is written again."""
+    and only the growth is written; after the TTL or when the model changed, the whole context is written again. A smaller read than
+    the previous context (a miss or partial hit) is evidence of a changed prefix only while the thread's observed TTL had not expired; after
+    an expiry the logs cannot tell, so the longer TTL is credited the full hit (its figure is a lower bound there)."""
     costs, priced, unpriced = {FIVE: 0.0, HOUR: 0.0}, 0, 0
-    previous = None
+    previous = known = None
     for when, r in rows:
         tokens = r['tokens']
         context = _int(tokens.get('cache_read')) + _int(tokens.get('cache_write'))
@@ -102,14 +111,20 @@ def _what_if(rows, table, inside):
             else:
                 priced += 1
                 _, write5, write1, read, _ = rates
+                gap = (when - previous[0]).total_seconds() if previous else 0.0
+                # A read below the previous context only counts as evidence (prefix really missed or partly changed) when the
+                # observed TTL had not expired; after an expiry the logs cannot tell, so the longer TTL is credited the full hit.
+                evidence = previous is not None and not (known is not None and gap > known)
                 for ttl, write in ((FIVE, write5), (HOUR, write1)):
-                    if (previous is None or _differs(r.get('model'), previous[1].get('model'))
-                            or (when - previous[0]).total_seconds() > ttl or not _int(tokens.get('cache_read'))):
+                    if previous is None or _differs(r.get('model'), previous[1].get('model')) or gap > ttl:
                         written, reread = context, 0
                     else:
                         reread = min(previous[2], context)
+                        if evidence:
+                            reread = min(reread, _int(tokens.get('cache_read')))
                         written = context - reread
                     costs[ttl] += written * write + reread * read
+        known = _observed_ttl(r, known)
         previous = (when, r, context)
     return costs, priced, unpriced
 
