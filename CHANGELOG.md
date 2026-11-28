@@ -4,8 +4,13 @@ All notable changes to this project are documented in this file. The project fol
 
 ## [Unreleased]
 
+### Added
+
+- Report: the headline total, list-price cost and the four token cards carry a label badge (logged, derived, lower bound or unknown), computed from the same completeness flags as their `≥` and `n/a` display (TOKEN-28).
+
 ### Fixed
 
+- Cache spend has its own period buttons, so it keeps a period control when Cost facts is hidden from the view (TOKEN-217).
 - Cache spend: when no request in scope has a complete price, costs are `null` (`n/a`) instead of `$0.00` (TOKEN-214).
 - Cache spend in a filtered or shared report: a re-cache whose previous request is outside the selection gets the cause `unknown` and no pause length, and the TTL what-if ignores out-of-scope requests, so the report no longer reveals when an excluded request happened (TOKEN-215).
 - `tokenatlas cache --json` no longer includes the full session id in `resume_tax`; only the 8-character prefix, as the README says (TOKEN-216).
