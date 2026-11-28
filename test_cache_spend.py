@@ -127,6 +127,25 @@ class ClassifyTests(unittest.TestCase):
         w = causes(records)[1]['ttl_what_if']
         self.assertAlmostEqual(w['cost_5m_usd'], 2 * 100000 * 2.5 / 1e6)
 
+    def test_expiry_miss_is_not_a_prefix_miss_under_the_longer_ttl(self):
+        # TOKEN-213: 10 minutes apart on the 5-minute TTL, the second read 0 only because the cache expired.
+        records = [req(1, 0, write=50000), req(2, 10, write=50000)]
+        w = causes(records)[1]['ttl_what_if']
+        self.assertAlmostEqual(w['cost_5m_usd'], 2 * 50000 * 2.5 / 1e6)
+        self.assertAlmostEqual(w['cost_1h_usd'], 50000 * 4 / 1e6 + 50000 * 0.2 / 1e6)
+        self.assertEqual(w['cheaper'], '1h')
+
+    def test_partial_hit_within_the_ttl_is_not_replayed_as_a_full_hit(self):
+        records = [req(1, 0, write=100000), req(2, 1, read=10000, write=90000)]
+        w = causes(records)[1]['ttl_what_if']
+        self.assertAlmostEqual(w['cost_5m_usd'], 100000 * 2.5 / 1e6 + 10000 * 0.2 / 1e6 + 90000 * 2.5 / 1e6)
+        self.assertAlmostEqual(w['cost_1h_usd'], 100000 * 4 / 1e6 + 10000 * 0.2 / 1e6 + 90000 * 4 / 1e6)
+
+    def test_miss_inside_a_live_one_hour_cache_stays_a_miss_after_a_read_only_request(self):
+        records = [req(1, 0, write=50000, hour=50000), req(2, 1, read=50000), req(3, 11, write=52000)]
+        w = causes(records)[1]['ttl_what_if']
+        self.assertAlmostEqual(w['cost_1h_usd'], 50000 * 4 / 1e6 + 50000 * 0.2 / 1e6 + 52000 * 4 / 1e6)
+
     def test_missing_one_hour_rate_is_unpriced_in_the_what_if(self):
         table = {**TABLE, 'models': [dict(m, cache_write_1h=None) if m['model'] == MODEL else m for m in TABLE['models']]}
         result = cache_spend.analyze([req(1, 0, write=50000)], table)
