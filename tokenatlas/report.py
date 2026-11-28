@@ -631,7 +631,7 @@ def build_report(records, source_status, timezone_name='Europe/Stockholm', redac
         cache_windows = []
         in_scope = {prompts.ident(r) for r in records} if universe is not None else None  # a filtered report counts only its own rows, with the whole history as thread context
         for wid, start, end in (('30d', now - timedelta(days=INSIGHT_DAYS), now), ('all', None, None)):
-            found = cache_spend.analyze(whole, table, start, end, top=5, memo=memo, counted=in_scope)
+            found = cache_spend.analyze(whole, table, start, end, top=5, memo=memo, counted=in_scope, keep_ids=True)
             found = {k: found[k] for k in ('schema', 'provenance', 'window', 'applicable', 'cache_write_cost_usd', 'total_cost_usd', 'cache_write_share', 'recache_cost_usd', 'causes', 'resume_tax', 'ttl_what_if')}  # prose (assumptions, notes) lives in the page's i18n, not the payload  # no per-model table: model names would need the redaction the cost facts apply
             found['idle_recache_sessions'] = [dict({k: v for k, v in x.items() if k not in ('session', 'session_id')}, session=alias('Session', f"{x['harness']}:{x['session_id']}") if redact else f"{x['harness']}:{x['session_id']}") for x in found.pop('resume_tax')]
             found['ttl_what_if'] = {k: v for k, v in found['ttl_what_if'].items() if k != 'note'}

@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file. The project fol
 
 ## [Unreleased]
 
+### Fixed
+
+- Cache spend: when no request in scope has a complete price, costs are `null` (`n/a`) instead of `$0.00` (TOKEN-214).
+- Cache spend in a filtered or shared report: a re-cache whose previous request is outside the selection gets the cause `unknown` and no pause length, and the TTL what-if ignores out-of-scope requests, so the report no longer reveals when an excluded request happened (TOKEN-215).
+- `tokenatlas cache --json` no longer includes the full session id in `resume_tax`; only the 8-character prefix, as the README says (TOKEN-216).
+- `tokenatlas view hide cache-spend` now sticks; a saved layout without the section was read as an old default and the section came back. A view hidden on an earlier version must be hidden once more.
+
 ## [1.30.0] - 2026-11-22
 
 ### Fixed
