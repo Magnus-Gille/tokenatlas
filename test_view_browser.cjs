@@ -98,8 +98,8 @@ function withView(view, limitHit=null) {
     await p.click('[data-lang="sv"]');
     await p.click('#show-everything');
     const beforeFacts = await p.locator('#ins-period').innerText();
-    await p.click('[data-win="all"]');
-    assert.equal(await p.locator('[data-win="all"]').getAttribute('aria-pressed'),'true');
+    await p.click('#cost-facts [data-win="all"]');
+    assert.equal(await p.locator('#cost-facts [data-win="all"]').getAttribute('aria-pressed'),'true');
     assert.notEqual(await p.locator('#ins-period').innerText(),beforeFacts,'recovered cost window changes results');
     await p.click('[data-gran="hour"]');
     assert.ok(await p.locator('[data-gran="hour"]').evaluate(n=>n.classList.contains('active')));
@@ -114,7 +114,7 @@ function withView(view, limitHit=null) {
     assert.equal(await p.locator('#analytics-period').getAttribute('data-start'),'2026-09-14');
     assert.equal(await p.locator('#analytics-period').getAttribute('data-end'),'2026-09-20');
     await p.click('[data-lang="en"]');
-    assert.equal(await p.locator('[data-win="all"]').innerText(),'All history','recovered controls are translated');
+    assert.equal(await p.locator('#cost-facts [data-win="all"]').innerText(),'All history','recovered controls are translated');
     assert.equal(await selected(p),40);
     assert.deepEqual(hidden.errors,[]); assert.deepEqual(hidden.requests,[]);
     await closeView(hidden.context);
@@ -179,6 +179,18 @@ function withView(view, limitHit=null) {
       assert.equal(await focusIn.page.locator('#view-sections').isVisible(),true,'the wrapper holding subscriptions stays visible');
       assert.deepEqual(focusIn.errors,[]);
     } finally {await closeView(focusIn.context)}
+    // TOKEN-217: Cache spend keeps its own period buttons when Cost facts is hidden from the view.
+    const cacheOnly = await pageFor({sections:['cache-spend'],defaults:{}});
+    try {
+      assert.equal(await cacheOnly.page.locator('#cost-facts').count(),0);
+      if(await cacheOnly.page.locator('#cache-spend').isVisible()){
+        const all = cacheOnly.page.locator('#cache-spend [data-win="all"]');
+        assert.equal(await all.isVisible(),true,'cache spend shows its own period buttons');
+        await all.click();
+        assert.equal(await all.getAttribute('aria-pressed'),'true');
+      }
+      assert.deepEqual(cacheOnly.errors,[]);
+    } finally {await closeView(cacheOnly.context)}
     const staleView = await pageFor({sections:['subscriptions'],defaults:{}});
     try {
       assert.equal(await staleView.page.locator('#subscriptions').evaluate(n=>n.classList.contains('quota-stale-section')),true,'no fresh reading: the section is marked stale inside a saved view');
