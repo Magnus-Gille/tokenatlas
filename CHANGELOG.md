@@ -4,6 +4,8 @@ All notable changes to this project are documented in this file. The project fol
 
 ## [Unreleased]
 
+## [1.31.0] - 2026-11-28
+
 ### Added
 
 - Report: the headline total, list-price cost and the four token cards carry a label badge (logged, derived, lower bound or unknown), computed from the same completeness flags as their `≥` and `n/a` display (TOKEN-28).
