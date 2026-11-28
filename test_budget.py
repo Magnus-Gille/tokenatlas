@@ -577,8 +577,10 @@ class Cli(unittest.TestCase):
                 entry[k] *= 2  # every price doubled
         prices = Path(self.tmp.name) / 'prices.json'
         prices.write_text(json.dumps(table))
-        base = {p['turn_id']: p for p in json.loads(self.run_cli('top', '--json', '--limit', '5')[1])['prompts']}
-        doubled = {p['turn_id']: p for p in json.loads(self.run_cli('top', '--json', '--limit', '5', '--prices', str(prices))[1])['prompts']}
+        derive = budget.derive  # the stored reading is dated 2026-10-03: pin the clock so it does not age out of `keep` windows as real time passes
+        with patch.object(budget, 'derive', lambda data, now=None, keep=budget.KEEP: derive(data, now or NOW, keep)):
+            base = {p['turn_id']: p for p in json.loads(self.run_cli('top', '--json', '--limit', '5')[1])['prompts']}
+            doubled = {p['turn_id']: p for p in json.loads(self.run_cli('top', '--json', '--limit', '5', '--prices', str(prices))[1])['prompts']}
         self.assertTrue(all(p['quota_share'] and p['quota_share']['label'] == 'calibrated' for p in base.values()))
         for turn, p in doubled.items():
             self.assertAlmostEqual(p['cost'], 2 * base[turn]['cost'])
