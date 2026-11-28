@@ -204,6 +204,7 @@ async function ready(page, errors, what = 'report') {
      await page.screenshot({path:path.join(screenshotDir,'energy-report-mobile-'+T.lang+'.png'),fullPage:false});
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'mobile overflow');
     const texts=await page.evaluate(()=>['total-label','total','total-note','cache','cache-note','output','reasoning','selection','quality'].map(id=>[id,document.getElementById(id).textContent]));
+    assert.equal(await page.locator('#kpis .num-prov, #answer .num-prov').count(),6,'TOKEN-28: headline numbers carry a label badge');
     const Tx=Object.fromEntries(texts);assert.match(Tx['total-label'],T.totalRe);assert.match(Tx['total-note'],T.note);assert.match(Tx['cache-note'],T.cache);assert.match(Tx.output,/./);assert.match(Tx.selection,T.selection);assert.ok(T.reasoning.test(Tx.reasoning),Tx.reasoning);
     // TOKEN-188: the one total sits in the answer at the top; the KPI row keeps the four token classes.
     const cards=await page.evaluate(()=>[document.querySelector('#answer .answer-total'),...document.querySelectorAll('.kpis .kpi')].map(k=>({label:k.querySelector('.label').textContent,title:k.querySelector('.value').title,text:k.querySelector('.value').textContent})));
