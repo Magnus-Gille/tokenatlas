@@ -34,7 +34,7 @@ PRESETS = {
 
 
 def defaults():
-    return dict(version=1, sections=list(SECTIONS), defaults={}, top=10, lang='auto', money_first=False)
+    return dict(version=1, sections=list(SECTIONS), defaults={}, top=10, lang='auto', money_first=False, cache_spend_known=True)
 
 
 def path_for(db=None):
@@ -65,7 +65,8 @@ def clean(data):
         raise ValueError('unsupported view version (expected 1)')
     if 'sections' in data:
         result['sections'] = sections(data['sections'])
-        if result['sections'] == [s for s in SECTIONS if s != 'cache-spend']:  # a list saved before cache-spend existed was the full default
+        # a list saved before cache-spend existed was the full default; a view written since carries the marker, so hiding it on purpose sticks
+        if data.get('cache_spend_known') is not True and result['sections'] == [s for s in SECTIONS if s != 'cache-spend']:
             result['sections'] = list(SECTIONS)
     if 'top' in data:
         if type(data['top']) is not int or not 1 <= data['top'] <= 10000:

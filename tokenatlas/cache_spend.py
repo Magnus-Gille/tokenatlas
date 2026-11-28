@@ -13,6 +13,9 @@ Heuristic (documented in the README):
     because a switch usually follows a pause and the cache was gone either way.
   * A thread is a session plus agent, so subagents are separate prefixes. The gap is between the recorded times of
     consecutive requests of the thread (the time a request finished), so it is approximate by one response time.
+  * When a scope (`counted`) is given, a request whose previous request is outside it gets the cause `unknown`, and the TTL what-if
+    ignores out-of-scope requests: a pause, a switch or a cached context size would reveal when an excluded request happened or how big
+    it was. That an earlier request exists is not hidden (the cause is not `cold_start`).
 """
 from collections import defaultdict
 
@@ -21,7 +24,7 @@ from tokenatlas import insights, pricing, prompts
 SCHEMA = 1
 MIN_WRITE, SHARE = 5000, 0.5
 FIVE, HOUR = 300, 3600
-CAUSES = ('cold_start', 'idle_over_1h', 'idle_5m_to_1h', 'model_switch', 'effort_switch', 'speed_switch', 'other')
+CAUSES = ('cold_start', 'idle_over_1h', 'idle_5m_to_1h', 'model_switch', 'effort_switch', 'speed_switch', 'other', 'unknown')
 IDLE = ('idle_over_1h', 'idle_5m_to_1h')
 
 
@@ -92,18 +95,21 @@ def _observed_ttl(record, known):
     return FIVE if _split(record, 'ephemeral_5m_input_tokens') else known
 
 
-def _what_if(rows, table, inside):
+def _what_if(rows, table, inside, scoped=lambda r: True):
     """(costs by TTL, priced, unpriced) replaying the thread's gaps under a 5-minute and a 1-hour cache-write TTL, for requests in `inside`.
 
     The cached context of a request is its cache read plus its cache write. Within the TTL the previous request's context is read
     and only the growth is written; after the TTL or when the model changed, the whole context is written again. A smaller read than
     the previous context (a miss or partial hit) is evidence of a changed prefix only while the thread's observed TTL had not expired; after
-    an expiry the logs cannot tell, so the longer TTL is credited the full hit (its figure is a lower bound there)."""
+    an expiry the logs cannot tell, so the longer TTL is credited the full hit (its figure is a lower bound there).
+    A request outside `scoped` is no context at all: a scoped report must not depend on (and so reveal) it."""
     costs, priced, unpriced = {FIVE: 0.0, HOUR: 0.0}, 0, 0
     previous = known = None
     for when, r in rows:
         tokens = r['tokens']
         context = _int(tokens.get('cache_read')) + _int(tokens.get('cache_write'))
+        if not scoped(r):
+            continue
         if inside(r):
             rates = _rates(r, table)
             if rates is None or any(tokens.get(k) is None for k in ('cache_read', 'cache_write')):
@@ -129,7 +135,7 @@ def _what_if(rows, table, inside):
     return costs, priced, unpriced
 
 
-def analyze(records, table, start=None, end=None, min_write=MIN_WRITE, share=SHARE, top=10, memo=None, private=False, counted=None):
+def analyze(records, table, start=None, end=None, min_write=MIN_WRITE, share=SHARE, top=10, memo=None, private=False, counted=None, keep_ids=False):
     """The `tokenatlas cache` result for the requests in [start, end). `counted` (a set of prompts.ident values) limits what is counted while threads are still built from every record."""
     memo = {} if memo is None else memo
     def inside(r):
@@ -141,6 +147,7 @@ def analyze(records, table, start=None, end=None, min_write=MIN_WRITE, share=SHA
     other_writes = sum(1 for r in records if r['harness'] != 'claude' and inside(r) and _int(r['tokens'].get('cache_write')))
     causes = {c: dict(requests=0, write_tokens=0, cost_usd=0.0, unpriced_requests=0) for c in CAUSES}
     by_model = defaultdict(lambda: defaultdict(float))
+    model_priced = defaultdict(int)
     sessions = defaultdict(lambda: dict(recaches=0, write_tokens=0, cost_usd=0.0, unpriced=0, longest_gap=0.0))
     whatif = {FIVE: 0.0, HOUR: 0.0}
     whatif_priced = whatif_unpriced = 0
@@ -148,7 +155,7 @@ def analyze(records, table, start=None, end=None, min_write=MIN_WRITE, share=SHA
     priced_requests = unpriced_requests = requests_in_window = 0
     model_tokens = defaultdict(int)
     for (harness, session, agent), rows in _threads(claude).items():
-        costs, n_priced, n_unpriced = _what_if(rows, table, inside)
+        costs, n_priced, n_unpriced = _what_if(rows, table, inside, lambda r: counted is None or prompts.ident(r) in counted)
         for ttl in whatif:
             whatif[ttl] += costs[ttl]
         whatif_priced += n_priced
@@ -158,6 +165,8 @@ def analyze(records, table, start=None, end=None, min_write=MIN_WRITE, share=SHA
             gap = (when - previous_when).total_seconds() if previous_when else 0.0
             cause = classify(r, previous, gap, min_write, share)
             kept = inside(r)
+            if cause and counted is not None and previous is not None and prompts.ident(previous) not in counted:
+                cause = 'unknown'  # attribution would rest on a request outside the scope
             if kept:
                 _, res, cost, _tier = insights.memo_row(r, table, memo)
                 part = res['parts'].get('cache_write') if cost is not None else None  # one USD-eligibility rule for every total
@@ -177,6 +186,7 @@ def analyze(records, table, start=None, end=None, min_write=MIN_WRITE, share=SHA
                     entry['unpriced_requests'] += 1
                 else:
                     entry['cost_usd'] += part
+                    model_priced[(harness, r.get('model') or 'unknown')] += 1
                     by_model[(harness, r.get('model') or 'unknown')][cause] += part
                 if cause in IDLE:
                     s = sessions[(harness, session)]
@@ -190,7 +200,11 @@ def analyze(records, table, start=None, end=None, min_write=MIN_WRITE, share=SHA
                     s.setdefault('project', r.get('project_label'))
             previous, previous_when = r, when
     ranked = sorted(sessions.items(), key=lambda kv: (-kv[1]['cost_usd'], -kv[1]['write_tokens'], kv[0]))[:top]
-    recached = sum(c['cost_usd'] for c in causes.values())
+    # A sum over nothing priced is unknown, not $0.00: report None unless at least one request has a price.
+    unpriced_only = [c for c in causes.values() if c['requests'] and c['requests'] <= c['unpriced_requests']]
+    recached = None if unpriced_only and len(unpriced_only) == sum(1 for c in causes.values() if c['requests']) else sum(c['cost_usd'] for c in causes.values() if c not in unpriced_only)
+    for c in unpriced_only:
+        c['cost_usd'] = None
     saving = whatif[FIVE] - whatif[HOUR]
     return {
         'schema': SCHEMA,
@@ -202,12 +216,12 @@ def analyze(records, table, start=None, end=None, min_write=MIN_WRITE, share=SHA
         'window': {'start': start.isoformat() if start else None, 'end': end.isoformat() if end else None},
         'applicable': {'harness': 'claude', 'requests': requests_in_window, 'excluded_ambiguous_requests': excluded, 'priced_requests': priced_requests, 'unpriced_requests': unpriced_requests,
                        'not_applicable_requests_with_cache_writes': other_writes},
-        'cache_write_cost_usd': write_cost, 'total_cost_usd': total_cost,
-        'cache_write_share': (write_cost / total_cost) if total_cost else None,
+        'cache_write_cost_usd': write_cost if priced_requests else None, 'total_cost_usd': total_cost if priced_requests else None,
+        'cache_write_share': (write_cost / total_cost) if priced_requests and total_cost else None,
         'recache_cost_usd': recached,
-        'causes': [dict(cause=c, share_of_write_cost=(v['cost_usd'] / write_cost) if write_cost else None, **v) for c, v in causes.items()],
-        'by_model': [dict(harness=h, model=m, write_tokens=t, cost_usd=sum(by_model[(h, m)].values()), causes=dict(by_model[(h, m)])) for (h, m), t in sorted(model_tokens.items(), key=lambda kv: (-sum(by_model[kv[0]].values()), -kv[1], kv[0]))],
-        'resume_tax': [dict(harness=h, session=str(s)[:8], session_id=str(s), recaches=v['recaches'], write_tokens=v['write_tokens'], cost_usd=v['cost_usd'],
+        'causes': [dict(cause=c, share_of_write_cost=(v['cost_usd'] / write_cost) if write_cost and v['cost_usd'] is not None else None, **v) for c, v in causes.items()],
+        'by_model': [dict(harness=h, model=m, write_tokens=t, cost_usd=sum(by_model[(h, m)].values()) if model_priced[(h, m)] else None, causes=dict(by_model[(h, m)])) for (h, m), t in sorted(model_tokens.items(), key=lambda kv: (-sum(by_model[kv[0]].values()), -kv[1], kv[0]))],
+        'resume_tax': [dict(harness=h, session=str(s)[:8], **({'session_id': str(s)} if keep_ids else {}), recaches=v['recaches'], write_tokens=v['write_tokens'], cost_usd=None if v['recaches'] and v['recaches'] <= v['unpriced'] else v['cost_usd'],
                             unpriced_requests=v['unpriced'], longest_gap_hours=round(v['longest_gap'] / 3600, 1),
                             **({'project': v.get('project')} if private else {})) for (h, s), v in ranked],
         'ttl_what_if': {'priced_requests': whatif_priced, 'unpriced_requests': whatif_unpriced,

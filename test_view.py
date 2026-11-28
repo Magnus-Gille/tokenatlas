@@ -232,3 +232,11 @@ class CacheSpendSectionContract(unittest.TestCase):
     def test_api_cost_preset_includes_it(self):
         from tokenatlas import view
         self.assertIn('cache-spend', view.PRESETS['api-cost'])
+
+
+class HideCacheSpendTests(unittest.TestCase):
+    def test_hiding_cache_spend_on_purpose_sticks(self):
+        from tokenatlas import view
+        data = view.defaults()
+        data['sections'] = [s for s in view.SECTIONS if s != 'cache-spend']
+        self.assertNotIn('cache-spend', view.clean(data)['sections'])

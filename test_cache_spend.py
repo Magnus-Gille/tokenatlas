@@ -204,5 +204,40 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(self.run_cli('--db', str(db), 'cache', '--start', '2030-01-01')[0], 4)  # no data
 
 
+class ReviewFindingTests(unittest.TestCase):
+    def test_nothing_priced_is_unknown_not_zero(self):  # TOKEN-214
+        records = [req(n, n * 200, write=50000, model='no-such-model-xyz') for n in range(1, 3)]
+        result = cache_spend.analyze(records, TABLE)
+        self.assertEqual(result['applicable']['unpriced_requests'], 2)
+        for key in ('cache_write_cost_usd', 'total_cost_usd', 'recache_cost_usd', 'cache_write_share'):
+            self.assertIsNone(result[key], key)
+        self.assertTrue(all(c['cost_usd'] is None for c in result['causes'] if c['requests']))
+        self.assertTrue(all(s['cost_usd'] is None for s in result['resume_tax']))
+        self.assertTrue(all(m['cost_usd'] is None for m in result['by_model']))
+        text = cache_spend.render_text(result)
+        self.assertIn('Cache writes cost n/a', text)
+        self.assertNotIn('$0.00', text)
+
+    def test_priced_subtotal_stays_a_number(self):
+        records = [req(1, 0, write=50000), req(2, 200, write=50000, model='no-such-model-xyz')]
+        result = cache_spend.analyze(records, TABLE)
+        self.assertGreater(result['cache_write_cost_usd'], 0)
+
+    def test_scoped_report_does_not_reveal_an_excluded_request(self):  # TOKEN-215
+        excluded, shown = req(1, 0, write=50000, model='claude-opus-5-5'), req(2, 240, write=50000)
+        result = cache_spend.analyze([excluded, shown], TABLE, counted={cache_spend.prompts.ident(shown)}, keep_ids=True)
+        found = {c['cause']: c['requests'] for c in result['causes'] if c['requests']}
+        self.assertEqual(found, {'unknown': 1})
+        self.assertEqual(result['resume_tax'], [])
+        self.assertEqual(result['ttl_what_if']['cost_1h_usd'], cache_spend.analyze([shown], TABLE)['ttl_what_if']['cost_1h_usd'])  # no trace of the excluded context
+        full = cache_spend.analyze([excluded, shown], TABLE)
+        self.assertEqual(full['resume_tax'][0]['longest_gap_hours'], 4.0)  # unscoped analysis is unchanged
+
+    def test_json_omits_the_full_session_id_by_default(self):  # TOKEN-216
+        records = [req(1, 0, write=50000), req(2, 200, write=50000)]
+        self.assertNotIn('session_id', cache_spend.analyze(records, TABLE)['resume_tax'][0])
+        self.assertIn('session_id', cache_spend.analyze(records, TABLE, keep_ids=True)['resume_tax'][0])
+
+
 if __name__ == '__main__':
     unittest.main()
