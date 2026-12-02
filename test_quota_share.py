@@ -1143,6 +1143,42 @@ class ClaudeCli(unittest.TestCase):
         if quota:
             (self.dir / 'claude-quota.jsonl').write_text('\n'.join([cline(0, 4, 10, session='cs0'), cline(2, 5, 11), cline(6, 7, 14)]) + '\n')
 
+    def test_doctor_warns_when_claude_runs_on_but_no_snapshot_is_recorded(self):
+        from unittest import mock
+        cfg = self.dir / 'claude'
+        cfg.mkdir()
+        (cfg / 'settings.json').write_text(json.dumps({'statusLine': {'type': 'command', 'command': '/bin/tokenatlas statusline'}}))
+        self.prepare()  # snapshots in the first minutes of T0
+        (self.dir / 'claude-quota.jsonl').chmod(0o600)
+        with mock.patch.dict('os.environ', {'CLAUDE_CONFIG_DIR': str(cfg)}):
+            quiet = json.loads(self.call('doctor')[1])['claude_quota']
+            self.assertNotIn('silence', quiet)  # requests are minutes after the last snapshot
+            self.assertEqual(quiet['claude_requests_after_last_snapshot'], 0)
+            from tokenatlas.history import History
+            with History(self.db) as h:
+                mine = h.machine
+            self.recs = [dict(r, machine=mine) for r in self.recs] + [dict(creq('late', iso(60 * 24 * 5), turn='c9', session='desk'), machine=mine, origin='claude-desktop'),
+                                                                       dict(creq('remote', iso(60 * 24 * 6), turn='c8', session='far'), machine='m-another-host', origin='cli')]
+            loud = json.loads(self.call('doctor')[1])['claude_quota']
+            self.assertIn('no Claude quota snapshot since', loud['silence'])
+            self.assertIn('claude-desktop 1', loud['silence'])
+            self.assertEqual(loud['claude_entrypoints_after_last_snapshot'], {'claude-desktop': 1})  # another machine's request is not counted
+            (cfg / 'settings.json').write_text(json.dumps({'statusLine': {'type': 'command', 'command': 'other'}}))
+            self.assertNotIn('silence', json.loads(self.call('doctor')[1])['claude_quota'])  # already warned about the foreign statusline
+
+    def test_quota_show_used_compares_with_the_logs_and_stores_nothing(self):
+        self.prepare()
+        (self.dir / 'claude-quota.jsonl').chmod(0o600)
+        before = sorted(p.name for p in self.dir.iterdir())
+        code, out, _ = self.call('quota', 'show', '--used', '43%', '--at', '2026-09-04T00:00:00Z')
+        self.assertEqual(code, 0)
+        self.assertIn('the vendor shows 43% used; tokenatlas logged $', out)
+        self.assertIn('no budget to compare with yet', out)
+        got = json.loads(self.call('quota', 'show', '--used', '43%', '--at', '2026-09-04T00:00:00Z', '--json')[1])
+        self.assertEqual((got['gap']['used_percent'], got['gap']['budget_usd']), (43.0, None))
+        self.assertIsNone(json.loads(self.call('quota', 'show', '--json')[1])['gap'])
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()), before)  # read-only: no quota-budget.json
+
     def test_top_json_shows_a_claude_share_only_with_the_file(self):
         self.prepare()
         code, out, _ = self.call('top', '--json')

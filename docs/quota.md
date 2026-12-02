@@ -58,8 +58,9 @@ changes the status line. `tokenatlas doctor` reports whether recording is active
 after its session's latest request, so the join places it at that request (within 5 minutes; an idle reading belongs to no turn)
 and the shares then follow the same rules as for Codex. Coverage:
 
-- Snapshots exist only while a Claude Code UI session is open and its statusline refreshes. `claude -p`, SDK runs and
-  claude.ai chat are not recorded.
+- Snapshots exist only while a Claude Code UI session with a statusline is open. `claude -p`, SDK runs, claude.ai chat, the Claude desktop app's Code tab and cloud
+  sessions are not recorded (TOKEN-218): a person who works there has Claude requests but no readings, and `tokenatlas doctor` warns once requests run more than 2 days past the last snapshot (`claude_quota.silence`).
+  Automatic budgets then rest on old windows; `quota show` marks one `STALE` when a whole window has passed without a newer point.
 - The values are account-wide: use on claude.ai, Desktop, Cowork or another machine moves them, and is not in the logs.
 - A window can be absent from the payload, and a value can be stale after a reset while the session is idle.
 - A turn with a request after its last reading has no upper bound (that request may have moved the counter further): it shows a lower bound, "≥ 4%", or is unknown when the lower bound floors to 0. It is never observed.
@@ -103,7 +104,9 @@ see (other machines, cloud tasks) and unpriced models (13% of events) account fo
    turn without an observed share or a range is then labeled **calibrated**: "≈ 4% of your weekly Claude limit (your
    calibration, 2026-10-03)", a turn's list price over the derived budget, in whole percent. It never replaces an observed or
    estimated share. Usage outside the logs (chat, other machines, cloud tasks) is in the percentage read but not in the cost seen, so the budget comes
-   out too small and shares too large; a change of model mix drifts it. A turn with unpriced, incomplete or ambiguous requests shows a
+   out too small and shares too large in the windows it was calibrated on, and in the window you are in now the logged turns' shares add up to less than the
+   vendor's meter (TOKEN-218: `tokenatlas quota show --used 43%` prints that gap, read-only); a change of model mix drifts it. Do not store a reading
+   taken while much of your usage is invisible (cloud sessions, the desktop app) as a calibration: it would bake the hidden usage into the budget and inflate every share. A turn with unpriced, incomplete or ambiguous requests shows a
    floor ("≥ 3%"), never "< 1%". Shared reports carry no calibrated shares.
 4. Without any manual input (#116), tokenatlas calibrates itself from evidence already in the history, at report, `top` and `quota show`
    time, and stores nothing. A **limit hit** (a rejected Claude request at 100% with `resets_at`, or a Codex `window_full` hit) says the

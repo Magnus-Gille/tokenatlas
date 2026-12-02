@@ -504,7 +504,7 @@ above 5 MB. It stays on your machine; nothing is sent anywhere. A write failure 
 `TOKENATLAS_NO_QUOTA=1` in the environment Claude Code runs it in; to remove what was recorded, turn recording off first and then delete `claude-quota.jsonl` and `claude-quota.last` (the last percentages and reset times; plus `claude-quota.lock` if present) next to the history database.
 `--record-quota` is still accepted and does nothing. `tokenatlas statusline --setup` prints the settings entry. `report`, `open`, `top` and `insights` read that file when it exists and
 join each reading to the turn of its session's latest request, with the same rules as for Codex. Coverage: snapshots exist
-only while a Claude Code UI session is open and its statusline refreshes (v2.1.80+, Pro/Max); `claude -p`, SDK runs and
+only while a Claude Code UI session is open and its statusline refreshes (v2.1.80+, Pro/Max); `claude -p`, SDK runs, the Claude desktop app's Code tab, cloud sessions and
 claude.ai chat are not recorded; the percentage is account-wide, so use on other devices moves it too. `tokenatlas doctor` (`claude_quota`) shows
 whether recording is active (the statusline is tokenatlas's and not opted out), warns when it is not tokenatlas's or recording is disabled, and shows whether the file exists, the number of snapshots and the age of the last one.
 

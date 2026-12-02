@@ -365,6 +365,36 @@ def _quota_token(db):
     return quota_share.claude_token(statusline.quota_path(db))
 
 
+QUOTA_SILENCE_DAYS = 2  # Claude requests this long after the newest quota snapshot make recording look broken or bypassed (TOKEN-218)
+
+
+def _quota_silence(status, records, machine=None):
+    """Adds `claude_requests_after_last_snapshot`, `last_claude_request`, `claude_entrypoints_after_last_snapshot` and `silence` (a warning string, only when it
+    applies) to the doctor's claude_quota block. The statusline does not run in the Claude desktop app's Code tab, in cloud sessions or in `claude -p`, so a person
+    who moved there has Claude requests but no quota readings, and every automatic budget and share rests on old windows. `records` are the recent requests."""
+    from tokenatlas import prompts
+    claude=[r for r in records if r['harness']=='claude' and (machine is None or r.get('machine') in (None,machine))]  # snapshots are local: a synced host's requests say nothing about this statusline
+    status['last_claude_request']=max((prompts._t(r['ts']) for r in claude),default=None)
+    last=status.get('last_snapshot')
+    after=[r for r in claude if last is None or prompts._t(r['ts'])>prompts._t(last)]
+    counts={}
+    for r in after:
+        k=r.get('origin') or r.get('entrypoint') or 'unknown'
+        counts[k]=counts.get(k,0)+1
+    status['claude_requests_after_last_snapshot']=len(after)
+    status['claude_entrypoints_after_last_snapshot']=dict(sorted(counts.items(),key=lambda kv:(-kv[1],kv[0]))[:5])
+    status['last_claude_request']=None if status['last_claude_request'] is None else status['last_claude_request'].isoformat()
+    newest=status['last_claude_request']
+    if after and newest and status.get('recording_configured') is not False and not status.get('file_problem'):
+        gap=float('inf') if last is None else (datetime.fromisoformat(newest)-datetime.fromisoformat(last)).total_seconds()
+        if gap>QUOTA_SILENCE_DAYS*86400:
+            where=', '.join(f'{k} {v}' for k,v in status['claude_entrypoints_after_last_snapshot'].items())
+            status['silence']=(f"no Claude quota snapshot {'since '+last[:10] if last else 'recorded'}, but {len(after)} Claude requests were logged until {newest[:10]} ({where}). "
+                'The statusline does not run in the Claude desktop app, in cloud sessions or in claude -p, so those runs record no quota; automatic budgets and limit shares rest on older windows '
+                'and the percentage Claude shows now also counts usage that is not in these logs. Run `tokenatlas quota show --used PCT` with the percentage from the app to see the gap.')
+    return status
+
+
 def _quota_status(db):
     """doctor: Claude quota recording. `recording_configured` is true when the Claude Code statusline command is tokenatlas's and recording is not opted out
     (--no-record-quota or TOKENATLAS_NO_QUOTA); false when it is not tokenatlas's or recording is disabled; "unknown" when no settings file can be read; `snapshots_file` is present/absent, with the snapshot count,
@@ -376,7 +406,7 @@ def _quota_status(db):
     problem=statusline.quota_file_problem(path)
     out=dict(recording_configured='unknown' if configured is None else configured,statusline_state=state,settings_file=str(statusline.settings_path()),path=str(path),
              snapshots_file='present' if path.is_file() else 'absent',file_problem=problem,snapshots=0,malformed=0,last_snapshot=None,last_snapshot_age=None,
-             note='snapshots exist only while a Claude Code UI session is open; claude -p, SDK runs and claude.ai chat are not recorded')
+             note='snapshots exist only while a Claude Code UI session with this statusline is open; claude -p, SDK runs, claude.ai chat, the Claude desktop app and cloud sessions are not recorded')
     if path.is_file():
         rows,bad=quota_share.read_claude(path)
         last=max((r[0] for r in rows),default=None)
@@ -583,6 +613,12 @@ def _main(argv=None):
     show=quota.add_parser('show',help='List the readings and budgets and the budget derived per harness and window.')
     show.add_argument('--json',action='store_true')
     show.add_argument('--keep',type=int,default=8,help='Ignore readings older than this many windows (default 8).')
+    show.add_argument('--used',help='Compare with the percentage the vendor shows now (e.g. 43%%): prints the list price logged in that window, the share the budget in use gives and the part not in the logs. Read-only, nothing is stored.')
+    show.add_argument('--harness',choices=('claude','codex'),default='claude',help='With --used: the harness (default claude).')
+    show.add_argument('--window',choices=('5h','7d'),default='7d',help='With --used: the window (default 7d).')
+    show.add_argument('--resets',help='With --used: when the window resets, as shown (see calibrate); without it the window is the trailing one and the comparison is approximate.')
+    show.add_argument('--plan',help='With --used, Codex only: the plan the reading is for.')
+    show.add_argument('--at',help='With --used: when you read it (ISO; default now).')
     forget=quota.add_parser('forget',help='Delete readings and budgets (all, or one harness and/or window).')
     forget.add_argument('--harness',choices=('claude','codex'))
     forget.add_argument('--window',choices=('5h','7d'))
@@ -730,7 +766,7 @@ def _main(argv=None):
                             if 'hits' not in cache:cache['hits']=_hits(history,records,cache['events'],assigned=assigned)
                             if 'snapshots' not in cache:cache['snapshots']=quota_share.snapshots_from_records(records,assigned=assigned,events=cache['events'],claude=_claude_quota(args.db))
                             hits,snapshots=cache['hits'],cache['snapshots']
-                            return budget.auto_budgets(records,hits,snapshots,table,keep)
+                            return budget.auto_budgets(records,hits,snapshots,table,keep,datetime.now(timezone.utc))
                         def over_cap(auto,manual):
                             records=cache['records'];table=cache['table'];assigned=cache['assigned']
                             memo={};cost_of=insights.memo_cost(table,memo)
@@ -976,11 +1012,10 @@ def _main(argv=None):
                 history.connection.execute('BEGIN')
                 result=history.doctor()
                 now = datetime.now(timezone.utc)
-                result['pricing']=pricing.diagnostics(
-                    history.records(start=now - timedelta(days=30), end=now),
-                    pricing.load_prices(args.prices), now=now)
+                recent=history.records(start=now - timedelta(days=30), end=now)
+                result['pricing']=pricing.diagnostics(recent,pricing.load_prices(args.prices), now=now)
                 # Where each harness is read from now, and why; only the harness variables, never the whole environment.
-                result['claude_quota']=_quota_status(args.db)
+                result['claude_quota']=_quota_silence(_quota_status(args.db),recent,history.machine)
                 result['roots']={h:dict(zip(('path','source'),(str(r),src))) for h in ('claude','codex','pi','opencode') for r,src in [why.harness_root(h)]}
             else:
                 history.connection.execute('BEGIN')
