@@ -4,6 +4,8 @@ All notable changes to this project are documented in this file. The project fol
 
 ## [Unreleased]
 
+## [1.32.0] - 2026-12-04
+
 ### Added
 
 - `tokenatlas quota show --used PCT [--harness --window --resets --at --plan]` (TOKEN-218): compares the percentage the vendor shows now with the list price logged in that window and the budget in use, and prints the part that is not in the logs as a range over the budget's spread. Read-only; nothing is stored and shares do not change. `--json` adds `gap`.
