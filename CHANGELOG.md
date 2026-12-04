@@ -4,6 +4,16 @@ All notable changes to this project are documented in this file. The project fol
 
 ## [Unreleased]
 
+### Added
+
+- `tokenatlas quota show --used PCT [--harness --window --resets --at --plan]` (TOKEN-218): compares the percentage the vendor shows now with the list price logged in that window and the budget in use, and prints the part that is not in the logs as a range over the budget's spread. Read-only; nothing is stored and shares do not change. `--json` adds `gap`.
+- `doctor` warns (`claude_quota.silence`, with `last_claude_request`, `claude_requests_after_last_snapshot`, `claude_entrypoints_after_last_snapshot`) when Claude requests are logged more than 2 days after the newest quota snapshot: the statusline does not run in the desktop app, cloud sessions or `claude -p`.
+- Automatic budgets carry `stale` and `age_windows` (informational; the budget is still used when its evidence is consistent) and `quota show` prints `STALE`.
+
+### Changed
+
+- The quota wording now covers both directions of hidden usage: it makes a calibrated budget too small, and in the current window it makes the logged turns' shares add up to less than the vendor's meter (docs, `quota show`, report).
+
 ## [1.31.0] - 2026-11-28
 
 ### Added

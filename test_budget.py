@@ -857,6 +857,47 @@ class Automatic(unittest.TestCase):
         four = budget.derive_auto(self.pts(10.0, 40.0, 20.0))[key]  # exactly 4x is still consistent
         self.assertTrue(four['used'])
 
+    def test_an_automatic_budget_says_how_many_windows_old_its_newest_point_is(self):
+        key = ('claude', 10080, None)
+        pts = self.pts(90.0, 100.0, 95.0, days=(0, 1, 1))
+        end = max(p['window_end'] for p in pts)
+        self.assertNotIn('stale', budget.derive_auto(pts)[key])  # without `now` nothing changes
+        fresh = budget.derive_auto(pts, now=end + timedelta(days=3))[key]
+        self.assertEqual((fresh['stale'], fresh['age_windows'], fresh['used']), (False, 0, True))
+        old = budget.derive_auto(pts, now=end + timedelta(days=15))[key]
+        self.assertEqual((old['stale'], old['age_windows'], old['used']), (True, 2, True))  # informational: the budget is still used
+        self.assertIn('STALE: no newer point for 2 windows', budget.render({'readings': [], 'budgets': []}, {}, end, 8, {key: old}))
+
+    def test_gap_is_reading_times_budget_minus_logged_cost_as_a_range(self):
+        key = ('claude', 10080, None)
+        auto = {key: dict(budget_usd=596.0, spread=[359.0, 815.0], used=True, source='statusline')}
+        reading = dict(harness='claude', minutes=10080, used=0.43, cost_usd=143.0, unpriced_requests=0, approximate=False, plan=None)
+        g = budget.gap(reading, {}, auto)
+        self.assertEqual((g['budget_source'], round(g['logged_percent']), round(g['unexplained_usd'])), ('automatic', 24, 113))
+        self.assertEqual([round(x) for x in g['unexplained_usd_range']], [11, 207])
+        self.assertAlmostEqual(g['implied_budget_usd'], 332.558, places=2)
+        self.assertIn('not explained by the priced, attributable requests', budget.render_gap(g))
+        self.assertEqual(budget.gap(reading, {('claude', 10080, None): dict(budget_usd=500.0, spread=None, source='manual')}, {})['budget_usd'], 500.0)
+        plan = budget.gap(dict(reading, plan='pro'), {('claude', 10080, None): dict(budget_usd=500.0, spread=None, source='manual')}, {})  # plan-less budget serves a plan, as shares do
+        self.assertEqual(plan['budget_usd'], 500.0)
+        self.assertIn('inflate every share', budget.render_gap(g))
+        zero = budget.gap(dict(reading, used=0.0), {}, auto)  # right after a reset: nothing expected, the logged cost is still shown
+        self.assertEqual((zero['unexplained_usd'] < 0, zero['implied_budget_usd']), (True, None))
+        manual5 = {('claude', 300, None): dict(budget_usd=50.0, spread=None, source='manual')}
+        self.assertIsNone(budget.gap(reading, manual5, auto)['budget_usd'])  # a manual 5-hour budget hides the automatic weekly one, as for shares
+        self.assertEqual(budget.parse_used('0%', True), 0.0)
+        self.assertRaises(ValueError, budget.parse_used, '0%')
+        more = budget.gap(dict(reading, used=0.10), {}, auto)  # logged more than the budget predicts: negative, not clamped
+        self.assertLess(more['unexplained_usd'], 0)
+        text = budget.render_gap(more)
+        self.assertIn('more was logged than the budget predicts', text)
+        self.assertNotIn('Likely places', text)
+        manual = {key: dict(budget_usd=332.0, spread=None, source='manual')}
+        self.assertEqual(budget.gap(reading, manual, auto)['budget_source'], 'manual')
+        none = budget.gap(reading, {}, {key: dict(auto[key], used=False)})
+        self.assertIsNone(none['budget_usd'])
+        self.assertIn('no budget to compare', budget.render_gap(none))
+
     def test_a_share_above_a_whole_window_is_unknown_not_a_number(self):
         auto = {('claude', 10080, None): dict(budget_usd=2.0, source='limit_hit', readings=3, points=3, windows=2, spread=[1.0, 3.0], by_source={'limit_hit': 3}, first_date='2026-09-20', date='2026-10-03', used=True)}
         got = budget.share(auto, 'claude', 5.0)
