@@ -876,11 +876,17 @@ class Automatic(unittest.TestCase):
         self.assertEqual((g['budget_source'], round(g['logged_percent']), round(g['unexplained_usd'])), ('automatic', 24, 113))
         self.assertEqual([round(x) for x in g['unexplained_usd_range']], [11, 207])
         self.assertAlmostEqual(g['implied_budget_usd'], 332.558, places=2)
-        self.assertIn('not in the logs', budget.render_gap(g))
+        self.assertIn('not explained by the priced, attributable requests', budget.render_gap(g))
         self.assertEqual(budget.gap(reading, {('claude', 10080, None): dict(budget_usd=500.0, spread=None, source='manual')}, {})['budget_usd'], 500.0)
         plan = budget.gap(dict(reading, plan='pro'), {('claude', 10080, None): dict(budget_usd=500.0, spread=None, source='manual')}, {})  # plan-less budget serves a plan, as shares do
         self.assertEqual(plan['budget_usd'], 500.0)
         self.assertIn('inflate every share', budget.render_gap(g))
+        zero = budget.gap(dict(reading, used=0.0), {}, auto)  # right after a reset: nothing expected, the logged cost is still shown
+        self.assertEqual((zero['unexplained_usd'] < 0, zero['implied_budget_usd']), (True, None))
+        manual5 = {('claude', 300, None): dict(budget_usd=50.0, spread=None, source='manual')}
+        self.assertIsNone(budget.gap(reading, manual5, auto)['budget_usd'])  # a manual 5-hour budget hides the automatic weekly one, as for shares
+        self.assertEqual(budget.parse_used('0%', True), 0.0)
+        self.assertRaises(ValueError, budget.parse_used, '0%')
         more = budget.gap(dict(reading, used=0.10), {}, auto)  # logged more than the budget predicts: negative, not clamped
         self.assertLess(more['unexplained_usd'], 0)
         text = budget.render_gap(more)

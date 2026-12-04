@@ -104,7 +104,7 @@ see (other machines, cloud tasks) and unpriced models (13% of events) account fo
    turn without an observed share or a range is then labeled **calibrated**: "≈ 4% of your weekly Claude limit (your
    calibration, 2026-10-03)", a turn's list price over the derived budget, in whole percent. It never replaces an observed or
    estimated share. Usage outside the logs (chat, other machines, cloud tasks) is in the percentage read but not in the cost seen, so the budget comes
-   out too small and shares too large in the windows it was calibrated on, and in the window you are in now the logged turns' shares add up to less than the
+   out too small and shares too large in the windows it was calibrated on, and in the window you are in now the logged turns' shares can add up to less than the
    vendor's meter (TOKEN-218: `tokenatlas quota show --used 43%` prints that gap, read-only); a change of model mix drifts it. Do not store a reading
    taken while much of your usage is invisible (cloud sessions, the desktop app) as a calibration: it would bake the hidden usage into the budget and inflate every share. A turn with unpriced, incomplete or ambiguous requests shows a
    floor ("≥ 3%"), never "< 1%". Shared reports carry no calibrated shares.

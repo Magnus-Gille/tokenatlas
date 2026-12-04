@@ -50,13 +50,13 @@ def parse_time(text, what):
     return (t.astimezone() if t.tzinfo is None else t).astimezone(timezone.utc)
 
 
-def parse_used(text):
-    """'52%' or '52' to the fraction 0.52; the percentage must be above 0 and at most 100."""
+def parse_used(text, allow_zero=False):
+    """'52%' or '52' to the fraction 0.52; the percentage must be above 0 (0 is allowed for a read-only comparison) and at most 100."""
     found = re.fullmatch(r'\s*(\d+(?:[.,]\d+)?)\s*%?\s*', str(text))
     if not found:
         raise ValueError(f'--used {text!r} is not a percentage; use e.g. 52% (as /usage shows it)')
     percent = float(found[1].replace(',', '.'))
-    if not 0 < percent <= 100:
+    if not (0 <= percent if allow_zero else 0 < percent) or percent > 100:
         raise ValueError(f'--used {text!r} must be above 0% and at most 100%')
     return percent / 100
 
@@ -275,12 +275,14 @@ def resolve_plan(records, table, harness, start, taken, plan=None):
     raise ValueError('no Codex plan is known from the history; pass --plan (e.g. --plan pro)')
 
 
-def make_reading(records, table, harness, window, used, resets=None, at=None, now=None, plan=None):
+def make_reading(records, table, harness, window, used, resets=None, at=None, now=None, plan=None, compare=False):
     """A validated reading with the cost seen in [resets - window, at] for Claude when --resets is given; otherwise (always for Codex, whose windows are
-    rolling and whose reset time moves) in [at - window, at], marked `approximate` only for Claude without --resets."""
+    rolling and whose reset time moves) in [at - window, at], marked `approximate` only for Claude without --resets.
+    With `compare` (the read-only `quota show --used`) 0% and a window with no priced cost are allowed, and only requests charged to the default limit counter count (as for
+    automatic budgets and shares); a calibration needs both a positive percentage and cost."""
     if harness not in HARNESSES:
         raise ValueError(f'--harness {harness!r} must be one of {", ".join(HARNESSES)}')
-    minutes, fraction = window_minutes(window), parse_used(used)
+    minutes, fraction = window_minutes(window), parse_used(used, compare)
     now = now or datetime.now(timezone.utc)
     taken = parse_time(at, '--at') if at else now
     span = timedelta(minutes=minutes)
@@ -298,8 +300,8 @@ def make_reading(records, table, harness, window, used, resets=None, at=None, no
     if plan and plan in multi_counter_plans(records, start, taken):
         raise ValueError(f'more than one {harness} account on the {plan} plan was active in the window (their counters differ), so a calibration cannot tell whose '
                          f'usage the percentage counts; calibration needs a single account. Use `quota set --harness {harness} --window {window} --plan {plan} --budget-usd N` instead')
-    cost, unpriced, excluded = cost_seen(records, table, harness, start, taken, plan)
-    if cost <= 0:
+    cost, unpriced, excluded = cost_seen(records, table, harness, start, taken, plan, default_limit=compare)
+    if cost <= 0 and not compare:
         raise ValueError(f'tokenatlas saw no priced {harness}{" " + plan + "-plan" if plan else ""} usage between {start.isoformat(timespec="minutes")} and {taken.isoformat(timespec="minutes")}, '
                          'so a budget cannot be derived from this reading; check the harness, the window and the reset time, or refresh the history first, '
                          f'or set a budget directly with `quota set --harness {harness} --window {window} --budget-usd N`' + (f'; {excluded} {harness} requests in the window carry no plan and were left out' if excluded else ''))
@@ -671,14 +673,10 @@ def run(args, db, records_fn, table_fn, out, auto_fn=None, cap_fn=None):
         if getattr(args, 'used', None):
             if records_fn is None:
                 raise ValueError('--used compares with the logged history, which does not exist yet; run refresh first')
-            try:
-                reading = make_reading(records_fn(), table_fn(), args.harness, args.window, args.used, args.resets, args.at, now, args.plan)
-            except ValueError as exc:
-                if not str(exc).startswith('tokenatlas saw no priced'):
-                    raise
-                # Nothing logged in the window is the core case of the gap, not an error: the whole percentage is unexplained.
-                reading = dict(harness=args.harness, minutes=window_minutes(args.window), used=parse_used(args.used), cost_usd=0.0, unpriced_requests=0, approximate=True, plan=args.plan)
-            found = gap(reading, derived, auto)  # never stored
+            reading = make_reading(records_fn(), table_fn(), args.harness, args.window, args.used, args.resets, args.at, now, args.plan, compare=True)
+            # The comparison cost is priced with today's table, so the budget it is compared with is repriced the same way (as `top` and the report do).
+            gap_derived = derive(reprice(data, table_fn(), records_fn), now, args.keep)
+            found = gap(reading, gap_derived, auto)  # never stored
         unfit = cap_fn(auto, derived) if cap_fn and auto else 0
         bad = invalid_entries(data)
         if args.json:
@@ -691,7 +689,7 @@ def run(args, db, records_fn, table_fn, out, auto_fn=None, cap_fn=None):
 
 FOOTER = ("List price is a proxy: the budget drifts with the model mix. Usage outside these logs (chat, other machines, cloud tasks, and the Claude desktop app "
           "where no quota reading is recorded) has two effects: in the windows a budget was calibrated on it makes the budget too small and shares too large; in the "
-          "window you are in now it makes the shares of the logged turns add up to less than the percentage Claude shows.")
+          "window you are in now it can leave the shares of the logged turns adding up to less than the percentage the vendor shows.")
 
 
 def gap(reading, derived, auto=None):
@@ -699,29 +697,24 @@ def gap(reading, derived, auto=None):
     price tokenatlas saw in the window over the budget in use (a manual or readings budget, else a usable automatic one). The unexplained amount is used x budget - seen, as a
     range over the budget's spread when it has one; negative means more was logged than the budget predicts (the budget is too small). The point value is weak: the budget moves 2-3x between windows."""
     key = (reading['harness'], reading['minutes'], reading.get('plan'))
-    b = derived.get(key) or derived.get((reading['harness'], reading['minutes'], None))  # shares fall back to a plan-less budget too
-    where = None
-    if b is None and auto:
-        a = auto.get(key) or auto.get((reading['harness'], reading['minutes'], None))
-        if a and a.get('used'):
-            b, where = a, 'automatic'
-    elif b is not None:
-        where = b['source']
+    effective = combine(derived, auto)  # the budgets shares use: a manual budget of another window hides the automatic one
+    b = effective.get(key) or effective.get((reading['harness'], reading['minutes'], None))
+    where = None if b is None else 'automatic' if is_auto(b) else b['source']
     used, seen = reading['used'], reading['cost_usd']
     out = dict(harness=reading['harness'], minutes=reading['minutes'], used_percent=used * 100, cost_seen_usd=seen, unpriced_requests=reading['unpriced_requests'],
-               approximate=reading['approximate'], budget_usd=None, budget_source=None)
+               approximate=reading['approximate'], excluded_requests=reading.get('excluded_requests', 0), budget_usd=None, budget_source=None)
     if b is None:
         return out
     lo, hi = b['spread'] or [b['budget_usd']] * 2
     out.update(budget_usd=b['budget_usd'], budget_source=where, budget_spread=[lo, hi], logged_percent=100 * seen / b['budget_usd'],
                unexplained_usd=used * b['budget_usd'] - seen, unexplained_usd_range=[used * lo - seen, used * hi - seen], stale=bool(b.get('stale')),
-               implied_budget_usd=seen / used)
+               implied_budget_usd=seen / used if used else None)
     return out
 
 
 def render_gap(g):
     name = {300: '5-hour', 10080: 'weekly'}[g['minutes']]
-    unpriced = f" + {g['unpriced_requests']} unpriced requests" if g['unpriced_requests'] else ''
+    unpriced = (f" + {g['unpriced_requests']} unpriced requests" if g['unpriced_requests'] else '') + (f" + {g['excluded_requests']} requests of unknown plan" if g['excluded_requests'] else '')
     lines = [f"{g['harness']} {name} window: the vendor shows {g['used_percent']:g}% used; tokenatlas logged ${g['cost_seen_usd']:,.2f} list price{unpriced}"
              f"{' (approximate window: no --resets)' if g['approximate'] else ''}."]
     if g['budget_usd'] is None:
@@ -731,12 +724,13 @@ def render_gap(g):
         head = (f"At the {g['budget_source']} budget of ≈ ${g['budget_usd']:,.0f} (range ${g['budget_spread'][0]:,.0f}-${g['budget_spread'][1]:,.0f}{', STALE' if g['stale'] else ''}) "
                 f"the logs explain {g['logged_percent']:.0f}% of the window; ")
         if g['unexplained_usd'] >= 0:
-            lines.append(head + f"≈ ${g['unexplained_usd']:,.0f} of list price (${lo:,.0f} to ${hi:,.0f} over the budget range) is not in the logs.")
+            lines.append(head + f"≈ ${g['unexplained_usd']:,.0f} of list price (${lo:,.0f} to ${hi:,.0f} over the budget range) is not explained by the priced, attributable requests in the logs{' (the unpriced ones may explain part of it)' if g['unpriced_requests'] or g['excluded_requests'] else ''}.")
         else:
             lines.append(head + f"≈ ${-g['unexplained_usd']:,.0f} more was logged than the budget predicts (${-hi:,.0f} to ${-lo:,.0f} over the budget range), so the budget is too small for this window.")
         if hi > 0:
-            lines.append('Likely places for it: cloud sessions and other machines, claude.ai chat, Cowork, or a budget calibrated on windows with less hidden usage. This is derived and not stored; '
-                         'do not store it with `quota calibrate` until cloud usage is ingested, because that would bake the hidden usage into the budget and inflate every share.')
+            places = ('cloud sessions and other machines, claude.ai chat, Cowork' if g['harness'] == 'claude' else 'other machines, cloud tasks, or usage on another counter')
+            lines.append(f'Possible places for it: {places}, or a budget calibrated on windows with less hidden usage. This is derived and not stored; '
+                         'do not store it with `quota calibrate` until that usage is logged, because that would bake the hidden usage into the budget and inflate every share.')
     return '\n'.join(lines)
 
 

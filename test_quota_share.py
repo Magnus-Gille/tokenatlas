@@ -1153,6 +1153,7 @@ class ClaudeCli(unittest.TestCase):
         with mock.patch.dict('os.environ', {'CLAUDE_CONFIG_DIR': str(cfg)}):
             quiet = json.loads(self.call('doctor')[1])['claude_quota']
             self.assertNotIn('silence', quiet)  # requests are minutes after the last snapshot
+            self.assertEqual(json.loads(self.call('quota', 'show', '--used', '0%', '--at', '2026-09-04T00:00:00Z', '--json')[1])['gap']['used_percent'], 0.0)
             self.assertEqual(quiet['claude_requests_after_last_snapshot'], 0)
             from tokenatlas.history import History
             with History(self.db) as h:

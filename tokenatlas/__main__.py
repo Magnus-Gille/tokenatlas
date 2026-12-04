@@ -386,8 +386,8 @@ def _quota_silence(status, records, machine=None):
     status['last_claude_request']=None if status['last_claude_request'] is None else status['last_claude_request'].isoformat()
     newest=status['last_claude_request']
     if after and newest and status.get('recording_configured') is not False and not status.get('file_problem'):
-        gap=float('inf') if last is None else (datetime.fromisoformat(newest)-datetime.fromisoformat(last)).total_seconds()
-        if gap>QUOTA_SILENCE_DAYS*86400:
+        gap=None if last is None else (datetime.fromisoformat(newest)-datetime.fromisoformat(last)).total_seconds()  # never recorded: nothing to compare with yet
+        if gap is not None and gap>QUOTA_SILENCE_DAYS*86400:
             where=', '.join(f'{k} {v}' for k,v in status['claude_entrypoints_after_last_snapshot'].items())
             status['silence']=(f"no Claude quota snapshot {'since '+last[:10] if last else 'recorded'}, but {len(after)} Claude requests were logged until {newest[:10]} ({where}). "
                 'The statusline does not run in the Claude desktop app, in cloud sessions or in claude -p, so those runs record no quota; automatic budgets and limit shares rest on older windows '
@@ -1015,7 +1015,9 @@ def _main(argv=None):
                 recent=history.records(start=now - timedelta(days=30), end=now)
                 result['pricing']=pricing.diagnostics(recent,pricing.load_prices(args.prices), now=now)
                 # Where each harness is read from now, and why; only the harness variables, never the whole environment.
-                result['claude_quota']=_quota_silence(_quota_status(args.db),recent,history.machine)
+                quota=_quota_status(args.db)
+                since=datetime.fromisoformat(quota['last_snapshot']) if quota.get('last_snapshot') else now-timedelta(days=30)  # independent of the pricing horizon above
+                result['claude_quota']=_quota_silence(quota,history.records(start=min(since,now-timedelta(days=1)),end=now,harness='claude'),history.machine)
                 result['roots']={h:dict(zip(('path','source'),(str(r),src))) for h in ('claude','codex','pi','opencode') for r,src in [why.harness_root(h)]}
             else:
                 history.connection.execute('BEGIN')
