@@ -182,10 +182,10 @@ LONG_SPAN_SECONDS=86400
 
 
 def _long_span_note(p):
-    """' · includes N days of work, M requests in K child sessions' for a turn that rolls up child sessions over a day or more (TOKEN-220); accounting unchanged."""
+    """' · spans N days, includes M child requests from K subagents' for a turn that rolls up child sessions over a day or more (TOKEN-220); accounting unchanged."""
     duration,subs=p.get('duration_s'),p.get('subagent_requests') or 0
     if not subs or not isinstance(duration,(int,float)) or duration<LONG_SPAN_SECONDS:return ''
-    return f" · includes {duration/86400:.1f} days of work, {subs:,} requests in {_plural(p.get('subagents') or 0,'child session')}"
+    return f" · spans {duration/86400:.1f} days, includes {_plural(subs,'child request')} from {_plural(p.get('subagents') or 0,'subagent')}"
 
 
 def render_top(result,texts=None,contexts=None):

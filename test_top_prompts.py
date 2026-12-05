@@ -520,13 +520,12 @@ class InterruptedTurns(unittest.TestCase):
         day = lambda n: {'ts': f'2026-01-0{n}T00:00:00+00:00'}
         short = [ob('a', '00', turn='t1', out=10), ob('s', '01', kind='subagent', parent='s', agent='x', out=5)]
         res = top_prompts(short, TABLE, k=5)
-        self.assertNotIn('includes', render_top(res))
+        self.assertNotIn(' · spans ', render_top(res))
         long_ = [dict(r, **day(1 if r['thread_kind'] != 'subagent' else 4)) for r in short]
         res = top_prompts(long_, TABLE, k=5)
         [p] = res['prompts']
         self.assertGreaterEqual(p['duration_s'], 86400)
-        self.assertIn(' · includes ', render_top(res).splitlines()[1])
-        self.assertIn('1 child session', render_top(res))
+        self.assertIn(' · spans 3.0 days, includes 1 child request from 1 subagent', render_top(res).splitlines()[1])
         self.assertEqual(p['requests'], 2)
 
 
