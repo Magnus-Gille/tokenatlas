@@ -178,6 +178,16 @@ def context_lines(ctx,text=None):
     return ['    '+x for x in lines if x]
 
 
+LONG_SPAN_SECONDS=86400
+
+
+def _long_span_note(p):
+    """' · includes N days of work, M requests in K child sessions' for a turn that rolls up child sessions over a day or more (TOKEN-220); accounting unchanged."""
+    duration,subs=p.get('duration_s'),p.get('subagent_requests') or 0
+    if not subs or not isinstance(duration,(int,float)) or duration<LONG_SPAN_SECONDS:return ''
+    return f" · includes {duration/86400:.1f} days of work, {subs:,} requests in {_plural(p.get('subagents') or 0,'child session')}"
+
+
 def render_top(result,texts=None,contexts=None):
     """Compact table of ranked turns; cost is list-price, '≥' when some requests could not be priced. Stored context or preview goes on indented lines."""
     from tokenatlas import credits as credit_rates, limits, quota_share, subscriptions
@@ -194,7 +204,7 @@ def render_top(result,texts=None,contexts=None):
     lines=['  '.join(c.ljust(w) for c,w in zip(r,widths)).rstrip() for r in rows]
     shown=[]
     for line,p in zip(lines[1:],result['prompts']):
-        key=(p['harness'],p['session'],p['turn_id']);shown.append(line+(' · interrupted' if p.get('interrupted') else '')+('  ['+limits.badge(p['limit_hit'])+']' if p.get('limit_hit') else '')+(' · '+quota_share.line(p['quota_share'],p['harness']) if p.get('quota_share') else ''))
+        key=(p['harness'],p['session'],p['turn_id']);shown.append(line+(' · interrupted' if p.get('interrupted') else '')+_long_span_note(p)+('  ['+limits.badge(p['limit_hit'])+']' if p.get('limit_hit') else '')+(' · '+quota_share.line(p['quota_share'],p['harness']) if p.get('quota_share') else ''))
         text=(texts or {}).get(key)
         if (contexts or {}).get(key):shown+=context_lines(contexts[key],text)
         elif text:shown.append('    '+text)
