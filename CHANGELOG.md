@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file. The project fol
 
 ## [Unreleased]
 
+### Added
+
+- `tokenatlas top` text output labels a turn that rolls up child sessions over a day or more (`spans N days, includes M child requests from K subagents`, TOKEN-220). Accounting and JSON are unchanged.
+
 ## [1.32.0] - 2026-12-04
 
 ### Added
