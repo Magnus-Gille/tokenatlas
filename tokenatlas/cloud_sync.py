@@ -13,7 +13,6 @@ from __future__ import annotations
 import base64
 import calendar
 import errno
-import hashlib
 import http.client
 import json
 import os
@@ -194,56 +193,8 @@ def _get(url, token):
 # --- local store -------------------------------------------------------------------------------------------------------
 
 def directory(db):
-    """The cloud store of one history database: the default database keeps `cloud/`, any other file gets its own sibling directory."""
-    path = Path(db).expanduser()
-    if path.name == DEFAULT_DB_NAME:
-        return path.parent / "cloud"
-    return path.parent / ("cloud-" + hashlib.sha256(path.name.encode("utf-8", "surrogateescape")).hexdigest()[:24])  # a digest never collides on look-alike names
-
-
-SQLITE_SUFFIXES = (".sqlite3", ".sqlite", ".db")
-
-
-def _legacy_owner_is_unambiguous(db):
-    """The release before per-database stores kept one `cloud/` next to whatever database was used. It can move to a custom database
-    only when no other database file sits beside it (the default `history.sqlite3` included, which keeps `cloud/`)."""
-    path = Path(db).expanduser()
-    try:
-        return not any(p.suffix in SQLITE_SUFFIXES and p.name != path.name and p.is_file() for p in path.parent.iterdir())
-    except OSError:
-        return False
-
-
-def _legacy(db):
-    path = Path(db).expanduser()
-    legacy = path.parent / "cloud"
-    if path.name == DEFAULT_DB_NAME or directory(db).exists() or not legacy.is_dir() or legacy.is_symlink():
-        return None
-    return legacy
-
-
-def _adoptable(db):
-    legacy = _legacy(db)
-    return legacy if legacy is not None and _legacy_owner_is_unambiguous(db) else None
-
-
-def legacy_note(db):
-    """A sentence for doctor when an older shared `cloud/` store exists that this database did not adopt, else None."""
-    legacy = _legacy(db)
-    if legacy is None or _adoptable(db) is not None:
-        return None
-    return (f"an older cloud store at {legacy} belongs to the default history database (or is ambiguous); this database starts empty. "
-            f"Run sync-cloud with the default database, or copy the directory to {directory(db)} yourself if it is yours")
-
-
-def _adopt(db):
-    """Move an unambiguous legacy store to this database's directory (an atomic rename; nothing is copied or deleted)."""
-    legacy = _adoptable(db)
-    if legacy is not None:
-        try:
-            os.rename(legacy, directory(db))
-        except OSError:
-            pass  # another process adopted it first, or it cannot move: the normal open below decides
+    """The cloud store: `cloud/` next to the history database. Databases in one directory share it (see docs/cloud-sessions.md)."""
+    return Path(db).expanduser().parent / "cloud"
 
 
 def _private_dir(path):
@@ -344,7 +295,7 @@ def _generation(cursor):
         return 0
     bad = CloudSyncError("the cloud service sent a malformed cursor")
     try:
-        decoded = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
+        decoded = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)).decode("utf-8"))  # strictly UTF-8: json.loads(bytes) would also take UTF-16/32
     except (ValueError, TypeError, RecursionError):
         raise bad from None
     integer = lambda v, low: isinstance(v, int) and not isinstance(v, bool) and low <= v < INT_LIMIT
@@ -392,6 +343,7 @@ def _write_root(c, folder, sessions):
     marker deletion: no other puller can store an event or publish a transcript in between, so an older rebuild can never land
     over a newer one, and a marker is only cleared for rows that were written. Another writer's finished work shows as no marker."""
     root = folder / "projects" / "cloud"
+    published = 0
     for session in sorted(s for s, _ in sessions):
         c.execute("BEGIN IMMEDIATE")
         try:
@@ -405,22 +357,23 @@ def _write_root(c, folder, sessions):
                 _write_private(target, c.execute("SELECT row FROM events WHERE session_id=? AND rel_path=? ORDER BY generation, seq", (session, rel)))
             c.execute("DELETE FROM dirty WHERE session_id=?", (session,))
             c.commit()
+            published += 1
         except BaseException:
             c.rollback()
             raise
-    return root
+    return published
 
 
 def _flush(c, folder):
-    """Rebuild every session whose stored events are not in the root yet (an interrupted pull, a deleted root)."""
+    """Rebuild every session whose stored events are not in the root yet (an interrupted pull, a deleted root); returns how many this call published."""
     root = folder / "projects" / "cloud"
     if not root.is_dir():
         with c:
             c.execute("INSERT OR IGNORE INTO dirty (session_id) SELECT DISTINCT session_id FROM events")
     pending = [(r[0], r[1]) for r in c.execute("SELECT session_id, rev FROM dirty")]
-    _write_root(c, folder, pending)
+    published = _write_root(c, folder, pending)
     _private_dirs(folder, root)
-    return len(pending)
+    return published
 
 
 def _store_problem(exc, folder, what):
@@ -446,7 +399,6 @@ def pull(db, now=None):
     url, token = endpoint()
     folder = directory(db)
     try:
-        _adopt(db)
         c = _open(folder)
     except (OSError, sqlite3.Error) as exc:
         raise _store_problem(exc, folder, "the local cloud store cannot be opened") from None
@@ -567,7 +519,7 @@ def without_ids(cloud):
 
 def redact_imports(imports):
     """Import entries as a report may carry them: for the cloud root the error text names transcript files, which are session ids."""
-    is_cloud = lambda root: Path(str(root)).name == "projects" and re.fullmatch(r"cloud(-[0-9a-f]{24})?", Path(str(root)).parent.name) is not None
+    is_cloud = lambda root: any(part.startswith("cloud") for part in Path(str(root)).parts)  # `cloud/`, and stores earlier revisions named `cloud-<x>/`
     out = []
     for entry in imports or []:
         if isinstance(entry, dict) and is_cloud(entry.get("root")) and entry.get("errors"):
@@ -589,8 +541,6 @@ def freshness(c, now=None):
 def status(db):
     """Freshness of the local cloud copy without touching the network; None when sync never ran."""
     folder = directory(db)
-    if not folder.exists() and _adoptable(db) is not None:
-        folder = _adoptable(db)  # not moved yet (a report never writes here); the next sync-cloud adopts it
     path = folder / "events.sqlite3"
     if folder.is_symlink() or not path.is_file():
         return None

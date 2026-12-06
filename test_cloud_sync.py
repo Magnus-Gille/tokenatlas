@@ -385,45 +385,48 @@ class CloudSyncTest(unittest.TestCase):
         self.assertEqual(c.execute("SELECT COUNT(*) FROM dirty").fetchone()[0], 0)
         c.close()
 
-    def test_store_directories_do_not_collide_for_similar_database_names(self):
-        a, b = self.tmp / "demo one.db", self.tmp / "demo_one.db"
-        self.assertNotEqual(cloud_sync.directory(a), cloud_sync.directory(b))
-        self.assertEqual(cloud_sync.directory(self.tmp / "history.sqlite3").name, "cloud")
-
     def test_the_store_works_where_fchmod_does_not_exist(self):
         self.serve()
-        saved = os.fchmod
-        del os.fchmod  # native Windows Python before 3.13
+        saved = getattr(os, "fchmod", None)
+        if saved is not None:
+            delattr(os, "fchmod")  # native Windows Python before 3.13 has none
         try:
             self.assertEqual(cloud_sync.pull(self.db)["events_new"], len(self.events))
         finally:
-            os.fchmod = saved
+            if saved is not None:
+                os.fchmod = saved
 
-    def seed_legacy(self):
-        """A store as the previous release wrote it: <dir>/cloud/, whatever the database file was called."""
+    def test_databases_in_one_directory_share_one_store(self):
+        self.assertEqual(cloud_sync.directory(self.tmp / "a.db"), cloud_sync.directory(self.tmp / "history.sqlite3"))
+        self.assertEqual(cloud_sync.directory(self.tmp / "a.db").name, "cloud")
+
+    def test_report_redaction_covers_every_cloud_directory_name(self):
+        err = ["/x/cloud/projects/cloud/secret-id.jsonl: boom"]
+        for root in ("/x/cloud/projects", "/x/cloud-0123456789abcdef01234567/projects", "/x/cloud-demo_one.db/projects/cloud"):
+            out = cloud_sync.redact_imports([{"root": root, "errors": list(err)}])
+            self.assertNotIn("secret-id", json.dumps(out), root)
+        local = [{"root": "/home/me/.claude/projects", "errors": list(err)}]
+        self.assertEqual(cloud_sync.redact_imports(local), local)
+
+    def test_flush_counts_only_what_it_published(self):
         self.serve()
-        cloud_sync.pull(self.tmp / "history.sqlite3")
-        self.total = len(self.events)
-        self.service.events.clear()  # everything expired upstream
+        cloud_sync.pull(self.db)
+        folder = cloud_sync.directory(self.db)
+        c = cloud_sync._open(folder)
+        with c:
+            c.execute("INSERT OR REPLACE INTO dirty (session_id) VALUES (?)", (self.events[1]["session_id"],))
+        real = cloud_sync._write_root
 
-    def test_a_legacy_store_is_adopted_by_the_only_custom_database(self):
-        custom = self.tmp / "work.db"
-        self.seed_legacy()
-        self.assertEqual(cloud_sync.status(custom)["events"], self.total)  # visible before the next pull
-        result = cloud_sync.pull(custom)
-        self.assertEqual(result["events"], self.total)  # the expired events survive the move
-        self.assertFalse((self.tmp / "cloud").exists())
-        self.assertTrue(cloud_sync.directory(custom).is_dir())
+        def other_got_there_first(conn, fld, sessions):
+            rival = cloud_sync._open(fld)
+            with rival:
+                rival.execute("DELETE FROM dirty")
+            rival.close()
+            return real(conn, fld, sessions)
 
-    def test_an_ambiguous_legacy_store_is_left_alone_and_reported(self):
-        custom = self.tmp / "work.db"
-        self.seed_legacy()
-        (self.tmp / "history.sqlite3").write_bytes(b"")  # the default database also lives here and keeps cloud/
-        self.assertIsNone(cloud_sync.status(custom))
-        self.assertIn("cloud", cloud_sync.legacy_note(custom))
-        cloud_sync.pull(custom)
-        self.assertTrue((self.tmp / "cloud").is_dir())
-        self.assertEqual(cloud_sync.status(self.tmp / "history.sqlite3")["events"], self.total)
+        with mock.patch.object(cloud_sync, "_write_root", other_got_there_first):
+            self.assertEqual(cloud_sync._flush(c, folder), 0)
+        c.close()
 
     def test_a_cursor_the_worker_would_reject_is_refused_and_the_old_cursor_survives(self):
         self.serve()
@@ -431,7 +434,8 @@ class CloudSyncTest(unittest.TestCase):
         good = self.state("cursor")
         enc = lambda raw: base64.urlsafe_b64encode(raw).decode().rstrip("=")
         self.events.append({**self.events[1], "seq": 5000, "dedupe_key": "c" * 64})
-        for raw in (b"{}", b'{"g":1,"s":"bad"}', b'{"t":"t1","g":0,"s":1}', b'{"t":"t1","g":1,"s":-1}', b'{"t":"t1","g":1,"s":1,"d":"x"}', b'{"t":5,"g":1,"s":1}'):
+        for raw in (b"{}", b'{"g":1,"s":"bad"}', b'{"t":"t1","g":0,"s":1}', b'{"t":"t1","g":1,"s":-1}', b'{"t":"t1","g":1,"s":1,"d":"x"}', b'{"t":5,"g":1,"s":1}',
+                    '{"t":"t1","g":1,"s":1}'.encode("utf-16"), '{"t":"t1","g":1,"s":1}'.encode("utf-16-le"), b'\xef\xbb\xbf{"t":"t1","g":1,"s":1}'):
             self.service.cursor_override = enc(raw)
             with self.assertRaisesRegex(cloud_sync.CloudSyncError, "cursor", msg=raw):
                 cloud_sync.pull(self.db)
@@ -472,16 +476,6 @@ class CloudSyncTest(unittest.TestCase):
         with mock.patch.object(cloud_sync.os, "mkdir", lose):
             with self.assertRaises(PermissionError):
                 cloud_sync._private_dir(target)
-
-    def test_two_history_databases_in_one_directory_keep_separate_cloud_stores(self):
-        self.serve()
-        other = self.tmp / "other.sqlite3"
-        self.db.write_bytes(b"")  # the default database exists beside it, as it does once any command has run
-        cloud_sync.pull(self.db)
-        self.assertEqual(cloud_sync.directory(self.db).name, "cloud")  # the default database keeps its existing store
-        self.assertNotEqual(cloud_sync.directory(other), cloud_sync.directory(self.db))
-        self.assertIsNone(cloud_sync.status(other))
-        self.assertEqual(cloud_sync.pull(other)["events_new"], len(self.events))
 
     def test_recovery_messages_do_not_advise_deleting_the_store(self):
         self.serve()

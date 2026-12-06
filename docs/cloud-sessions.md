@@ -75,9 +75,9 @@ repo hook did not fire in TOKEN-206). `SessionStart` and `SessionEnd` also flush
 
 - Configure `TOKENATLAS_CLOUD_READ_TOKEN` (a `read` token) and either `TOKENATLAS_CLOUD_URL` (the ingest URL; the events URL is
   derived from it) or `TOKENATLAS_CLOUD_PULL_URL`. `https://` only (plain http only for loopback); redirects are refused.
-- State lives next to the history database, one store per database: `cloud/` for the default `history.sqlite3`, `cloud-<digest of the file name>/`
-  for any other `--db`. An older shared `cloud/` is adopted (renamed) by a custom database only when no other database file sits beside it;
-  otherwise it is left alone and `doctor --json` says so (`cloud_legacy_store`). `events.sqlite3` holds every event once by `dedupe_key`, and the cursor commits in the same transaction as
+- State lives in `cloud/` next to the history database. Known limitation: two history databases in the same directory share that
+  one cloud store (events, cursor and transcripts), so a report for the second can show cloud coverage it has not imported itself;
+  keep each history database in its own directory. `events.sqlite3` holds every event once by `dedupe_key`, and the cursor commits in the same transaction as
   each page. The directory is private (0700, owned by you, never a symlink) and its files are 0600. A page that arrives cut
   short (the connection closed before `Content-Length`) is an error and does not move the cursor.
 - Do not delete the store to recover: it can hold events the service has already expired, and a full re-pull only returns what

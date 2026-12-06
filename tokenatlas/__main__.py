@@ -1021,7 +1021,6 @@ def _main(argv=None):
             elif args.command=='doctor':
                 history.connection.execute('BEGIN')
                 result=history.doctor()
-                if cloud_sync.legacy_note(args.db):result['cloud_legacy_store']=cloud_sync.legacy_note(args.db)
                 now = datetime.now(timezone.utc)
                 recent=history.records(start=now - timedelta(days=30), end=now)
                 result['pricing']=pricing.diagnostics(recent,pricing.load_prices(args.prices), now=now)
