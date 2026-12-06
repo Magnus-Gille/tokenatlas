@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import http.client
 import json
+import math
 import os
 import re
 import sys
@@ -40,6 +41,7 @@ ROW_KEYS = ("uuid", "timestamp", "sessionId", "requestId", "cwd", "entrypoint", 
             "parentSessionId", "agentId", "attributionAgent", "isSidechain", "turn_id", "turnId")
 MESSAGE_KEYS = ("id", "model", "role", "stop_reason", "turn_id", "turnId")
 COUNTERS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+ROW_TAGS = ("entrypoint", "version", "effort", "attributionAgent")
 LABELS = ("service_tier", "speed", "inference_geo", "type")
 LABEL = re.compile(r"[\w.\-]{1,32}", re.ASCII)  # the receiver's LABEL and TAG rules (cloud-ingest/src/validate.ts): JS \w is ASCII
 TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:\-\[\]]{0,63}", re.ASCII)
@@ -122,6 +124,9 @@ def digest_row(row: object) -> dict | None:
         return None
     message = row.get("message") if isinstance(row.get("message"), dict) else {}
     out = {k: row[k] for k in ROW_KEYS if isinstance(row.get(k), (str, bool)) and row.get(k) is not None}
+    for key in ROW_TAGS:  # optional labels: dropped when the receiver would reject the whole row for them
+        if isinstance(out.get(key), str) and not TAG.fullmatch(out[key]):
+            del out[key]
     for key in ("cwd", "gitBranch"):  # optional metadata: dropped when the receiver would reject the whole row for it
         if isinstance(out.get(key), str) and (len(out[key]) > 200 or not out[key].isprintable()):
             del out[key]
@@ -220,7 +225,7 @@ def _retry_seconds(value) -> int | None:
         when = parsedate_to_datetime(value)
         if when.tzinfo is None:
             when = when.replace(tzinfo=timezone.utc)
-        return max(0, int(when.timestamp() - time.time()))
+        return max(0, math.ceil(when.timestamp() - time.time()))
     except (TypeError, ValueError, IndexError):
         return None
 
@@ -382,25 +387,64 @@ def _with_session(line: bytes, session: str) -> bytes:
     return line
 
 
+def _count_rows(path: Path) -> int:
+    """Newline count of a queue, read in chunks (a cheap stand-in for the rows a reclaimed container would lose)."""
+    count = 0
+    try:
+        with path.open("rb") as fh:
+            while chunk := fh.read(1 << 20):
+                count += chunk.count(b"\n")
+    except OSError:
+        pass
+    return count
+
+
+def _fallback_floor(state: Path) -> float:
+    """Retry-After deadline kept in retry_until.fallback when the shared state could not be updated."""
+    try:
+        return float((state / "retry_until.fallback").read_text())
+    except (OSError, ValueError):
+        return 0.0
+
+
+def _keep_fallback(state: Path, until: float) -> None:
+    """Max-merge a deadline into retry_until.fallback with an atomic replace."""
+    try:
+        tmp = state / f"retry_until.fallback.{os.getpid()}.tmp"
+        tmp.write_text(str(max(until, _fallback_floor(state))))
+        os.replace(tmp, state / "retry_until.fallback")
+    except OSError:
+        pass
+
+
+def _retry_deadline(state: Path, send: dict) -> float:
+    """The latest server-directed deadline: this hook's own, the shared state as it is now, and the fallback file."""
+    return max(float(send.get("retry_until", 0)), float(_load_send_state(state).get("retry_until", 0) or 0), _fallback_floor(state))
+
+
 def _send_queue(pending: Path, session: str, url: str, token: str, state: Path, deadline: float, last_chance: bool = False) -> None:
     """Send what is queued, within the time budget. Per-line receipts decide what leaves the queue (design section 7)."""
     send = _load_send_state(state)
     before = json.loads(json.dumps(send))
-    # complete, non-blank lines only; nothing is parsed until a batch is actually sent
-    lines = [l for l in pending.read_bytes().splitlines(keepends=True) if l.endswith(b"\n") and l.strip()] if pending.exists() else []
+    lines, queued = [], _count_rows(pending)  # the queue is read only once sending is allowed
     try:
         if send.get("disabled_for") in (_token_tag(token), f"426:{CLIENT_PROTOCOL}"):
             return  # the token (or this client) was refused; nothing changes until the token or the script does
-        if time.time() < float(send.get("retry_until", 0)):
+        if time.time() < _retry_deadline(state, send):
             return  # the server named a time: even the container's last chance waits for it
         if time.time() < float(send.get("backoff_until", 0)) and not last_chance:
             return  # SessionEnd is the container's last chance, so it tries anyway
+        # complete, non-blank lines only; nothing is parsed until a batch is actually sent
+        lines = [l for l in pending.read_bytes().splitlines(keepends=True) if l.endswith(b"\n") and l.strip()]
+        queued = len(lines)
         max_rows = MAX_ROWS
         while lines and deadline - time.monotonic() > 0.5:
             if len(lines[0]) > MAX_ROW:  # one oversized row must not block the queue
                 _quarantine(state, send, lines.pop(0), "row_too_large", "client_size_check")
                 _write_queue(pending, lines)
                 continue
+            if time.time() < _retry_deadline(state, send):
+                break  # another hook was told to wait while this one was busy
             n = _take(lines, max_rows)
             batch = [_with_session(l, session) for l in lines[:n]]
             res = _post(url, token, b"".join(batch), min(POST_TIMEOUT, deadline - time.monotonic() - 0.2))
@@ -453,9 +497,9 @@ def _send_queue(pending: Path, session: str, url: str, token: str, state: Path, 
                 _backoff(send, res.retry_after if res.status in (429, 503) else None)
                 break
     finally:
-        send.setdefault("queued", {})[session] = len(lines)  # what a reclaimed container would lose, early returns included
-        if send != before:
-            _save_send_state(state, send, before, session)
+        send.setdefault("queued", {})[session] = len(lines) if lines else queued  # what a reclaimed container would lose, early returns included
+        if send != before and not _save_send_state(state, send, before, session) and send.get("retry_until") != before.get("retry_until"):
+            _keep_fallback(state, float(send["retry_until"]))  # the shared state was busy: the next hook still reads the deadline
 
 
 def _sizes(transcript: Path) -> dict:
@@ -558,8 +602,12 @@ def _run(payload: dict, state: Path) -> int:
         lock = _locked(state, session, deadline - 1.0)  # overlapping hooks take turns, within the budget
         if lock:
             with lock:
+                wait = float(os.getenv("TOKENATLAS_CATCHUP_SECONDS", "1.0")) if event in ("Stop", "SessionEnd") else 0.0
+                if event == "SessionEnd":  # the transcript may not be on disk yet: wait for it, leaving time to flush the queue
+                    appear = time.monotonic() + min(wait, max(0.0, deadline - time.monotonic() - 2.0))
+                    while not transcript.is_file() and time.monotonic() < appear:
+                        time.sleep(0.1)
                 if transcript.is_file():
-                    wait = float(os.getenv("TOKENATLAS_CATCHUP_SECONDS", "1.0")) if event in ("Stop", "SessionEnd") else 0.0
                     total = _digest_session(transcript, session, state, min(wait, max(0.0, deadline - time.monotonic() - 2.0)),
                                             deadline - 1.0, event == "SessionEnd")
                 pending = state / f"{session}.pending.jsonl"
