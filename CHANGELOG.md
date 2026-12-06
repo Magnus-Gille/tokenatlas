@@ -6,7 +6,7 @@ All notable changes to this project are documented in this file. The project fol
 
 ### Added
 
-- `tokenatlas top` text output labels a turn that rolls up child sessions over a day or more (`spans N days, includes M child requests from K subagents`, TOKEN-220). Accounting and JSON are unchanged.
+- `tokenatlas top` text output labels a turn that rolls up child sessions over a day or more (`spans N days, includes M child requests from K subagents`, TOKEN-220). Accounting is unchanged; `top --json` gains the additive per-prompt fields `rolled_up_requests` and `rolled_up_subagents`.
 
 ### Fixed
 
