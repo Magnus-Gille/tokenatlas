@@ -7,7 +7,7 @@
 //   node admin/erase.ts --tenant <id> --session <session_id>            > erase.sql
 //   node admin/erase.ts --tenant <id> --token-id <id>                   > erase.sql
 //   node admin/erase.ts --tenant <id> --before 2026-10-01               > erase.sql   (on received_at)
-//   wrangler d1 execute <db> --remote --file erase.sql      # the last statement reports how many rows were erased
+//   wrangler d1 execute <db> --remote --file erase.sql      # wrangler discards the final SELECT: read the count from erase_ops (op_id is in the file)
 import { randomUUID } from "node:crypto";
 import { parseArgs } from "node:util";
 import { isRealDate } from "../src/validate.ts";

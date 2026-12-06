@@ -1,8 +1,8 @@
 -- PREFLIGHT (runs first, so a refusal applies nothing): the service is single-tenant until tenant-local sequencing exists
 -- (events.seq is database-wide and visible in pull envelopes). A database with more than one tenant fails here with
 -- "CHECK constraint failed: single_tenant_required_see_cloud_ingest_README"; see cloud-ingest/README.md (Upgrading).
-DROP TABLE IF EXISTS preflight_single_tenant; -- a refused earlier attempt leaves this table behind; dropping it makes the retry work
-CREATE TABLE preflight_single_tenant (single_tenant_required_see_cloud_ingest_README INTEGER CHECK (single_tenant_required_see_cloud_ingest_README = 1));
+DROP TABLE IF EXISTS preflight_single_tenant; -- a refused earlier attempt leaves this table behind, so drop it first and the retry works
+CREATE TABLE preflight_single_tenant (single_tenant_required_see_cloud_ingest_README INTEGER CONSTRAINT single_tenant_required_see_cloud_ingest_README CHECK (single_tenant_required_see_cloud_ingest_README = 1));
 INSERT INTO preflight_single_tenant SELECT CASE WHEN COUNT(*) > 1 THEN 0 ELSE 1 END FROM tenants;
 DROP TABLE preflight_single_tenant;
 -- Review fixes (TOKEN-206/209/212): a unique id per ingest request (receipts and quota charging no longer key on the clock),

@@ -47,20 +47,24 @@ file when no token was revoked (unknown or already-revoked id), because `wrangle
 ## Upgrading
 
 - Order: run `wrangler d1 migrations apply tokenatlas-ingest --remote` BEFORE `wrangler deploy`. The new Worker reads `write_id`,
-  `deletion_rev`, `deletion_log` and `job_state`, so on an un-migrated database it answers 500 on every request.
+  `deletion_rev`, `deletion_log` and `job_state`, so on an un-migrated database pulls and ingests that insert new rows answer 500 (health, authentication and duplicate-only ingests still work).
 - `0002_review_fixes.sql` starts with a preflight: a database with more than one tenant fails with
   `CHECK constraint failed: single_tenant_required_see_cloud_ingest_README` and nothing is applied. Remove or merge the extra tenants
   (the service is single-tenant until tenant-local sequencing exists) and apply again.
 - The migration backfills `deletion_rev = 1` and a `deletion_log` row for tenants with earlier deletions, so cursors issued before
   the upgrade cannot slip past them.
 - Admin files rely on `wrangler d1 execute --file` stopping at the first failing statement. Atomicity of the file as a whole is
-  not assumed. `erase` deletes the rows first and advances the deletion revision afterwards, so an interleaved reader is either
-  expired or never held a cursor past an undeleted row; each file carries an operation id and a receipt (`erase_ops`), so replaying
+  not assumed. `erase` deletes the rows first and advances the deletion revision afterwards, which narrows (but does not close)
+  the window for an interleaved reader; see the Erase caveat under "Retention and erasure". Each file carries an operation id and a receipt (`erase_ops`), so replaying
   the same file does nothing (a new file, with a new id, is a new operation). A `revoke` or `create-tenant` refusal happens after its
   guard statement only. A refused preflight may leave its small guard table behind; the migration drops it first, so it can be re-applied after fixing the tenant count.
 - The refusal guards use `abs(-9223372036854775808)` ("integer overflow") to fail a file. That is verified only on node:sqlite
   (SQLite 3.54.1). It needs one manual check on staging D1: run `revoke --token-id nosuchtoken1` through
   `wrangler d1 execute --remote --file` and confirm the command reports an error.
+- Staging checklist before production: (a) on a staging database with two tenants, confirm `migrations apply` refuses with
+  `CHECK constraint failed: single_tenant_required_see_cloud_ingest_README`, remove one tenant and re-apply successfully; (b) run
+  one retention pass on `wrangler dev --local` (trigger the scheduled handler) against expired rows and check the log line shows
+  `events_deleted` greater than 0; (c) the `revoke` check above.
 
 Deviations from the design text, in `migrations/sqlite/0001_init.sql` and `0002_review_fixes.sql` (ingest write id, deletion revision, erase operation id, retention cursor): `tokens.source` (the namespace bound into dedupe
 keys) and `tokens.daily_row_cap`, `events.content_hash` (for `duplicate` vs `conflict`).
@@ -97,7 +101,7 @@ Postgres port needs a lock for tombstone-vs-insert and the `json_each` dialect c
   Known windows: a pull between its statements can issue a cursor that skips a row about to be deleted (the later revision bump
   usually expires it, but this is not guaranteed for every interleaving); the receipt (`erase_ops`) can outlive the tombstone TTL,
   so a replay long afterwards is a no-op; a file that fails midway and is replayed can re-tombstone newer rows; `rows_erased` is
-  counted before the delete. Before running it, pause the ingest token and keep the retention cron quiet, and make sure the reader is
-  not mid-sync. Afterwards do a full re-pull (sync-cloud with a fresh cursor) rather than trusting existing cursors.
+  counted before the delete. There is no pause tool: stop ingest by revoking the ingest token (and re-minting
+  one afterwards), and run outside the 03:17 UTC retention cron window. Make sure the reader is not mid-sync. Afterwards do a full re-pull (sync-cloud with a fresh cursor) rather than trusting existing cursors.
 - The cron is configuration only: nothing is deployed by CI, and the trigger starts running when the Worker is deployed.
 - Privacy notice draft: `docs/privacy-cloud-ingest.md`.
