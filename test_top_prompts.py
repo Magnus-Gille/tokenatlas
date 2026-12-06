@@ -528,6 +528,21 @@ class InterruptedTurns(unittest.TestCase):
         self.assertIn(' · spans 3.0 days, includes 1 child request from 1 subagent', render_top(res).splitlines()[1])
         self.assertEqual(p['requests'], 2)
 
+    def test_multi_day_note_counts_only_rolled_up_requests_and_distinct_threads(self):
+        from tokenatlas.__main__ import render_top
+        day = lambda r, n: dict(r, ts=f'2026-01-0{n}T00:00:00+00:00')
+        # orphan subagent (no parent turn): its requests are its own, never "child" requests
+        orphan = [day(ob('a', '00', session='c', turn='t1', kind='subagent', parent='gone', agent='x', out=5), 1),
+                  day(ob('b', '01', session='c', turn='t1', kind='subagent', parent='gone', agent='x', out=5), 4)]
+        res = top_prompts(orphan, TABLE, k=5)
+        self.assertNotIn(' · spans ', render_top(res))
+        # two subagent files without an agent id under one parent turn are two subagents
+        two = [day(ob('a', '00', turn='t1', out=10), 1),
+               dict(day(ob('b', '01', kind='subagent', parent='s', agent='unknown', out=5), 4), sources=['f1.jsonl']),
+               dict(day(ob('c', '02', kind='subagent', parent='s', agent='unknown', out=5), 4), sources=['f2.jsonl'])]
+        res = top_prompts(two, TABLE, k=5)
+        self.assertIn(' · spans 3.0 days, includes 2 child requests from 2 subagents', render_top(res).splitlines()[1])
+
 
 if __name__ == '__main__':
     unittest.main()
