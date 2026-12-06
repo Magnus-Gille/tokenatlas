@@ -46,6 +46,8 @@ FIELDS = {
         'prompts[].duration_s': 'derived',
         'prompts[].requests': 'logged',
         'prompts[].subagent_requests': 'logged',
+        'prompts[].rolled_up_requests': 'logged',
+        'prompts[].rolled_up_subagents': 'logged',
         'prompts[].subagents': 'logged',
         'prompts[].tokens.*': 'logged',
         'prompts[].total_tokens': 'logged',

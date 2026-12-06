@@ -87,10 +87,12 @@ def top_prompts(records, table, k=5, by='cost', keep=None, credit_table=None, as
     if by not in ('cost', 'tokens'):raise ValueError("by must be 'cost' or 'tokens'")
     credit_table = credit_table or credit_rates.packaged()
     assigned = assign_prompts(records) if assigned is None else assigned
-    groups, unattributed = {}, 0
+    groups, rolled, unattributed = {}, {}, 0
     for r, found in zip(records, assigned):
         if keep is not None and ident(r) not in keep:continue
-        if found:groups.setdefault(found[:3], []).append(r)
+        if found:
+            groups.setdefault(found[:3], []).append(r)
+            if found[3] == 'rolled_up':rolled.setdefault(found[:3], []).append(r)
         else:unattributed += 1
     prompts = []
     for (harness, session, turn), rows in groups.items():
@@ -114,6 +116,7 @@ def top_prompts(records, table, k=5, by='cost', keep=None, credit_table=None, as
             'first_ts': first, 'last_ts': last, 'duration_s': (_t(last) - _t(first)).total_seconds(),
             'models': sorted({r['model'] for r in rows if r.get('model')}), 'requests': len(rows),
             'subagent_requests': len(subs), 'subagents': len({(r['session'], r.get('agent')) for r in subs}),
+            'rolled_up_requests': len(rolled.get((harness, session, turn), ())), 'rolled_up_subagents': len({_thread(r) for r in rolled.get((harness, session, turn), ())}),
             'tokens': tokens, 'total_tokens': sum(tokens[c] for c in CLASSES if c != 'reasoning'),
             'cost': sum(priced) if priced else None, 'cost_complete': len(priced) == len(costs),
             'interrupted': bool(stopped), 'stopped_request_at': min(stopped, key=_t) if stopped else None,
