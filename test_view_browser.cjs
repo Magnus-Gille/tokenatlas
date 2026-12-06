@@ -201,7 +201,7 @@ function withView(view, limitHit=null, mutate=null) {
       assert.equal(await oldOnly.page.locator('#cost-facts').count(),0);
       assert.equal(await oldOnly.page.locator('#cache-spend').isVisible(),true,'section stays visible when only the all-history window has data');
       assert.equal(await oldOnly.page.locator('#cs-body article').count(),0);
-      assert.match(await oldOnly.page.locator('#cs-period').innerText(),/No Claude requests in the selected window/);
+      assert.match(await oldOnly.page.locator('#cs-period').innerText(),/No eligible Claude requests in the selected window/);
       const all = oldOnly.page.locator('#cache-spend [data-win="all"]');
       await all.click();
       assert.equal(await all.getAttribute('aria-pressed'),'true');
@@ -216,10 +216,18 @@ function withView(view, limitHit=null, mutate=null) {
       await partial.page.locator('#cache-spend [data-win="all"]').click();
       const card = partial.page.locator('#cs-body article', {hasText:'What if the cache TTL'});
       const text = await card.innerText();
-      assert.match(text,/2 requests could be compared; 1 lack a complete price/);
+      assert.match(text,/Comparable requests: 2\. Excluded requests: 1\./);
       assert.match(text,/comparable requests only/);
       assert.deepEqual(partial.errors,[]);
     } finally {await closeView(partial.context)}
+    const equalSubset = await pageFor({sections:['cache-spend'],defaults:{}}, 1440, null, data=>{
+      for(const w of data.cache_spend.windows)Object.assign(w.ttl_what_if,{priced_requests:2,unpriced_requests:1,cheaper:'equal',saving_1h_vs_5m_usd:0,cost_5m_usd:1,cost_1h_usd:1});
+    });
+    try {
+      await equalSubset.page.locator('#cache-spend [data-win="all"]').click();
+      assert.match(await equalSubset.page.locator('#cs-body article', {hasText:'What if the cache TTL'}).innerText(),/Equal for comparable requests only/);
+      assert.deepEqual(equalSubset.errors,[]);
+    } finally {await closeView(equalSubset.context)}
     const staleView = await pageFor({sections:['subscriptions'],defaults:{}});
     try {
       assert.equal(await staleView.page.locator('#subscriptions').evaluate(n=>n.classList.contains('quota-stale-section')),true,'no fresh reading: the section is marked stale inside a saved view');
