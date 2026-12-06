@@ -1,7 +1,7 @@
 // Cloudflare Worker entrypoint: the only Cloudflare-specific code besides src/d1-adapter.ts. It turns a Request into the
 // core's HttpRequest (capping the body while it reads it), runs the core, and turns the HttpResponse back.
 import { d1Db, type D1Binding } from "../src/d1-adapter.ts";
-import { MAX_BODY_BYTES, errorResponse, handle } from "../src/handler.ts";
+import { CLIENT_VERSION, MAX_BODY_BYTES, errorResponse, handle } from "../src/handler.ts";
 import { purgeExpired } from "../src/retention.ts";
 
 export interface Env {
@@ -31,13 +31,17 @@ async function readCapped(request: Request, limit: number): Promise<string | nul
     all.set(c, at);
     at += c.byteLength;
   }
-  return new TextDecoder().decode(all);
+  return new TextDecoder("utf-8", { fatal: true }).decode(all); // malformed UTF-8 throws (400 bad_body) instead of storing U+FFFD
 }
 
 export async function fetchHandler(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   let body = "";
   if (request.method === "POST" && url.pathname === "/v1/ingest") { // other paths never need a body: do not buffer it
+    if (request.headers.get("x-tokenatlas-client") !== CLIENT_VERSION) { // an old client must see 426 whatever its body size
+      const r = errorResponse(426, "upgrade_required", `send header X-TokenAtlas-Client: ${CLIENT_VERSION}`);
+      return new Response(r.body, { status: r.status, headers: r.headers });
+    }
     let read: string | null;
     try {
       read = await readCapped(request, MAX_BODY_BYTES);

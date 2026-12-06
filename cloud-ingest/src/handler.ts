@@ -84,16 +84,18 @@ const INSERT_CHUNK_BYTES = 64 * 1024; // keeps each statement's bound JSON small
 // the row vanish from the SELECT, so an erased key cannot be resurrected. Dialect note: json_each/json_extract are the
 // SQLite form (D1); the Postgres port uses jsonb_array_elements / ->>.
 const INSERT_SQL =
-  "INSERT INTO events (tenant_id, dedupe_key, source, session_id, rel_path, line_id, request_id, ts, received_at, token_id, schema_ver, content_hash, row_json) " +
-  "SELECT ?, json_extract(j.value, '$.k'), ?, json_extract(j.value, '$.s'), json_extract(j.value, '$.p'), json_extract(j.value, '$.l'), json_extract(j.value, '$.r'), json_extract(j.value, '$.t'), ?, ?, 1, json_extract(j.value, '$.h'), json_extract(j.value, '$.j') " +
+  "INSERT INTO events (tenant_id, dedupe_key, source, session_id, rel_path, line_id, request_id, ts, received_at, token_id, schema_ver, content_hash, row_json, write_id) " +
+  "SELECT ?, json_extract(j.value, '$.k'), ?, json_extract(j.value, '$.s'), json_extract(j.value, '$.p'), json_extract(j.value, '$.l'), json_extract(j.value, '$.r'), json_extract(j.value, '$.t'), ?, ?, 1, json_extract(j.value, '$.h'), json_extract(j.value, '$.j'), ? " +
   "FROM json_each(?) AS j " +
   "WHERE NOT EXISTS (SELECT 1 FROM tombstones WHERE tenant_id = ? AND dedupe_key = json_extract(j.value, '$.k')) " +
+  // keys that already exist must not occupy a LIMIT slot: ON CONFLICT would skip them after the cap was spent on them
+  "AND NOT EXISTS (SELECT 1 FROM events e WHERE e.tenant_id = ? AND e.dedupe_key = json_extract(j.value, '$.k')) " +
   "ORDER BY j.key " +
   "LIMIT (SELECT CASE WHEN ? - COALESCE((SELECT rows FROM quota_day WHERE token_id = ? AND day = ?), 0) > 0 THEN ? - COALESCE((SELECT rows FROM quota_day WHERE token_id = ? AND day = ?), 0) ELSE 0 END) " +
   "ON CONFLICT (tenant_id, dedupe_key) DO NOTHING";
 
 const CHARGE_SQL =
-  "UPDATE quota_day SET rows = rows + (SELECT COUNT(*) FROM events WHERE tenant_id = ? AND token_id = ? AND received_at = ? AND dedupe_key IN (SELECT json_extract(j.value, '$.k') FROM json_each(?) AS j)) " +
+  "UPDATE quota_day SET rows = rows + (SELECT COUNT(*) FROM events WHERE tenant_id = ? AND write_id = ? AND dedupe_key IN (SELECT json_extract(j.value, '$.k') FROM json_each(?) AS j)) " +
   "WHERE token_id = ? AND day = ?";
 
 function chunks(cands: Candidate[]): Candidate[][] {
@@ -126,7 +128,9 @@ async function ingest(deps: Deps, req: HttpRequest): Promise<HttpResponse> {
   const received = deps.clock.now().toISOString();
   const day = received.slice(0, 10);
   const results: { line: number; status: Status; code?: string }[] = lines.map((_, i) => ({ line: i + 1, status: "rejected" as Status }));
-  const seenInBatch = new Map<string, string>(); // key -> content hash of the first occurrence
+  const writeId = crypto.randomUUID(); // unique per request: receipts and quota charges attribute rows by this, never by the clock
+  const valid: { index: number; key: string; hash: string }[] = []; // every valid line, in order
+  const firstOfKey = new Map<string, Candidate>();
   const toCheck: Candidate[] = [];
 
   for (const [i, line] of lines.entries()) {
@@ -138,21 +142,22 @@ async function ingest(deps: Deps, req: HttpRequest): Promise<HttpResponse> {
     const lid = await lineId(v.row as { uuid?: string });
     const key = await dedupeKey(who.tenant, who.source, v.session, v.relPath, lid);
     const hash = await contentHash(v.row);
-    const prior = seenInBatch.get(key);
-    if (prior !== undefined) {
-      results[i] = { line: i + 1, status: prior === hash ? "duplicate" : "conflict" };
-      continue;
-    }
-    seenInBatch.set(key, hash);
-    toCheck.push({ index: i, key, hash, item: { k: key, s: v.session, p: v.relPath, l: lid, r: typeof v.row.requestId === "string" ? v.row.requestId : null, t: v.row.timestamp as string, h: hash, j: JSON.stringify(v.row) } });
+    valid.push({ index: i, key, hash });
+    if (firstOfKey.has(key)) continue; // database work happens once per key; every line is classified at the end
+    const cand: Candidate = { index: i, key, hash, item: { k: key, s: v.session, p: v.relPath, l: lid, r: typeof v.row.requestId === "string" ? v.row.requestId : null, t: v.row.timestamp as string, h: hash, j: JSON.stringify(v.row) } };
+    firstOfKey.set(key, cand);
+    toCheck.push(cand);
   }
 
+  // Per key: what the database holds after this request (a tombstone, a stored hash, or nothing because the cap cut it).
+  const tombstoned = new Set<string>();
+  const stored = new Map<string, string>();
+  const insertedHere = new Set<string>();
   const found = await lookup(deps, who.tenant, toCheck.map((c) => c.key));
   const fresh: Candidate[] = [];
   for (const c of toCheck) {
-    const stored = found.events.get(c.key);
-    if (found.tombstones.has(c.key)) results[c.index] = { line: c.index + 1, status: "suppressed" };
-    else if (stored !== undefined) results[c.index] = { line: c.index + 1, status: stored === c.hash ? "duplicate" : "conflict" };
+    if (found.tombstones.has(c.key)) tombstoned.add(c.key);
+    else if (found.events.has(c.key)) stored.set(c.key, found.events.get(c.key)!);
     else fresh.push(c);
   }
 
@@ -161,30 +166,38 @@ async function ingest(deps: Deps, req: HttpRequest): Promise<HttpResponse> {
     for (const group of chunks(fresh)) {
       const json = JSON.stringify(group.map((c) => c.item));
       const cap = who.dailyCap;
-      stmts.push({ sql: INSERT_SQL, params: [who.tenant, who.source, received, who.tokenId, json, who.tenant, cap, who.tokenId, day, cap, who.tokenId, day] });
+      stmts.push({ sql: INSERT_SQL, params: [who.tenant, who.source, received, who.tokenId, writeId, json, who.tenant, who.tenant, cap, who.tokenId, day, cap, who.tokenId, day] });
       // retries and duplicates are free: only rows this request really inserted are charged
-      stmts.push({ sql: CHARGE_SQL, params: [who.tenant, who.tokenId, received, JSON.stringify(group.map((c) => ({ k: c.key }))), who.tokenId, day] });
+      stmts.push({ sql: CHARGE_SQL, params: [who.tenant, writeId, JSON.stringify(group.map((c) => ({ k: c.key }))), who.tokenId, day] });
     }
     await deps.db.batch(stmts);
-    // which rows landed? (our token, this request's timestamp, our keys)
-    const landed = new Set<string>();
+    // which rows landed? (this request's write id)
     for (let i = 0; i < fresh.length; i += 50) {
       const part = fresh.slice(i, i + 50);
-      const rows = await deps.db.all<{ dedupe_key: string; content_hash: string }>(
-        `SELECT dedupe_key, content_hash FROM events WHERE tenant_id = ? AND token_id = ? AND received_at = ? AND dedupe_key IN (${part.map(() => "?").join(",")})`,
-        [who.tenant, who.tokenId, received, ...part.map((c) => c.key)]);
-      for (const r of rows) if (r.content_hash) landed.add(r.dedupe_key);
+      const rows = await deps.db.all<{ dedupe_key: string }>(
+        `SELECT dedupe_key FROM events WHERE tenant_id = ? AND write_id = ? AND dedupe_key IN (${part.map(() => "?").join(",")})`,
+        [who.tenant, writeId, ...part.map((c) => c.key)]);
+      for (const r of rows) insertedHere.add(r.dedupe_key);
     }
-    const rest = fresh.filter((c) => !landed.has(c.key));
-    for (const c of fresh) if (landed.has(c.key)) results[c.index] = { line: c.index + 1, status: "accepted" };
+    for (const c of fresh) if (insertedHere.has(c.key)) stored.set(c.key, c.hash);
+    const rest = fresh.filter((c) => !insertedHere.has(c.key));
     if (rest.length) {
       // not inserted: cut by the cap, erased in between, or a concurrent writer got there first
       const again = await lookup(deps, who.tenant, rest.map((c) => c.key));
       for (const c of rest) {
-        const stored = again.events.get(c.key);
-        results[c.index] = { line: c.index + 1, status: again.tombstones.has(c.key) ? "suppressed" : stored === undefined ? "quota" : stored === c.hash ? "duplicate" : "conflict" };
+        if (again.tombstones.has(c.key)) tombstoned.add(c.key);
+        else if (again.events.has(c.key)) stored.set(c.key, again.events.get(c.key)!);
       }
     }
+  }
+
+  for (const v of valid) {
+    let status: Status;
+    if (tombstoned.has(v.key)) status = "suppressed";
+    else if (!stored.has(v.key)) status = "quota";
+    else if (insertedHere.has(v.key) && firstOfKey.get(v.key)!.index === v.index) status = "accepted";
+    else status = stored.get(v.key) === v.hash ? "duplicate" : "conflict";
+    results[v.index] = { line: v.index + 1, status };
   }
 
   const counts: Record<string, number> = {};
@@ -192,54 +205,73 @@ async function ingest(deps: Deps, req: HttpRequest): Promise<HttpResponse> {
   return json(200, { results, counts });
 }
 
-async function tenantState(deps: Deps, tenant: string): Promise<{ generation: number; deleted: number }> {
-  const r = (await deps.db.all<{ generation: number; deleted_through_seq: number }>("SELECT generation, deleted_through_seq FROM tenant_state WHERE tenant_id = ?", [tenant]))[0];
-  return { generation: Number(r?.generation ?? 1), deleted: Number(r?.deleted_through_seq ?? 0) };
+interface TenantState {
+  generation: number;
+  deleted: number;
+  rev: number;
+}
+
+async function tenantState(deps: Deps, tenant: string): Promise<TenantState> {
+  const r = (await deps.db.all<{ generation: number; deleted_through_seq: number; deletion_rev: number }>("SELECT generation, deleted_through_seq, deletion_rev FROM tenant_state WHERE tenant_id = ?", [tenant]))[0];
+  return { generation: Number(r?.generation ?? 1), deleted: Number(r?.deleted_through_seq ?? 0), rev: Number(r?.deletion_rev ?? 0) };
 }
 
 async function pull(deps: Deps, req: HttpRequest): Promise<HttpResponse> {
   if (req.method !== "GET") return errorResponse(405, "method_not_allowed", "use GET");
   const who = await authenticate(deps, req.headers.authorization, "read");
   if ("status" in who) return who;
-  const state = await tenantState(deps, who.tenant);
-  let after = 0;
-  if (req.query.after) {
-    const c = decodeCursor(req.query.after);
-    if (!c || c.tenant !== who.tenant) return errorResponse(400, "bad_cursor", "malformed cursor");
-    if (c.generation !== Number(state.generation)) return errorResponse(410, "cursor_reset", "storage was reset: drop the cursor and pull from the start");
-    // A gap exists only when rows were deleted after this cursor was issued (state.deleted moved past what it knew) and beyond its position:
-    // a re-pull from zero issues cursors that already carry the current marker, so it can page through live rows below it.
-    if (c.seq < state.deleted && state.deleted > (c.deleted ?? 0)) return errorResponse(410, "cursor_expired", "rows behind this cursor were deleted: drop the cursor and pull from the start");
-    after = c.seq;
-  }
   const requested = req.query.limit === undefined ? MAX_PULL_ROWS : Number(req.query.limit);
   if (!Number.isInteger(requested) || requested < 1) return errorResponse(400, "bad_limit", "limit must be a positive integer");
   const limit = Math.min(requested, MAX_PULL_ROWS);
-  // Read in small slices so a page never loads much more than the byte cap (rows can be up to 16 KB).
-  const out: string[] = [];
-  let bytes = 0;
-  let last = after;
-  let full = false;
-  while (!full && out.length < limit) {
-    const rows = await deps.db.all<Record<string, SqlValue>>(
-      "SELECT seq, dedupe_key, source, token_id, session_id, rel_path, received_at, row_json FROM events WHERE tenant_id = ? AND seq > ? ORDER BY seq LIMIT ?",
-      [who.tenant, last, Math.min(PULL_SLICE, limit - out.length)],
-    );
-    if (!rows.length) break;
-    for (const r of rows) {
-      const line = JSON.stringify({ seq: Number(r.seq), dedupe_key: r.dedupe_key, source: r.source, token_id: r.token_id, session_id: r.session_id, rel_path: r.rel_path, received_at: r.received_at, row: JSON.parse(String(r.row_json)) });
-      const size = new TextEncoder().encode(line).length + 1;
-      if (out.length && bytes + size > MAX_PULL_BYTES) { full = true; break; } // the next page continues from `last`
-      out.push(line);
-      bytes += size;
-      last = Number(r.seq);
+  const cursor = req.query.after ? decodeCursor(req.query.after) : null;
+  if (req.query.after && (!cursor || cursor.tenant !== who.tenant)) return errorResponse(400, "bad_cursor", "malformed cursor");
+  // Deletions commit atomically and advance deletion_rev, so a page is only trustworthy if the revision is unchanged
+  // after it was read; otherwise the cursor is validated again against the new state (a few attempts, then a retryable 503).
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const state = await tenantState(deps, who.tenant);
+    let after = 0;
+    if (cursor) {
+      if (cursor.generation !== state.generation) return errorResponse(410, "cursor_reset", "storage was reset: drop the cursor and pull from the start");
+      // A gap exists when a deletion committed after this cursor was issued removed a row beyond its position (deleting rows it
+      // already read is harmless). A re-pull from zero issues cursors carrying the current revision, so it is never wedged.
+      // A legacy cursor (no revision) cannot be checked: it is a gap whenever it sits below the deletion marker.
+      if (cursor.rev === undefined) {
+        if (cursor.seq < state.deleted) return errorResponse(410, "cursor_expired", "rows behind this cursor were deleted: drop the cursor and pull from the start");
+      } else if (state.rev !== cursor.rev) {
+        const m = (await deps.db.all<{ m: number | null }>("SELECT MAX(max_seq) AS m FROM deletion_log WHERE tenant_id = ? AND rev > ?", [who.tenant, cursor.rev]))[0]?.m;
+        if (m !== null && m !== undefined && Number(m) > cursor.seq) return errorResponse(410, "cursor_expired", "rows behind this cursor were deleted: drop the cursor and pull from the start");
+      }
+      after = cursor.seq;
     }
+    // Read in small slices so a page never loads much more than the byte cap (rows can be up to 16 KB).
+    const out: string[] = [];
+    let bytes = 0;
+    let last = after;
+    let full = false;
+    while (!full && out.length < limit) {
+      const rows = await deps.db.all<Record<string, SqlValue>>(
+        "SELECT seq, dedupe_key, source, token_id, session_id, rel_path, received_at, row_json FROM events WHERE tenant_id = ? AND seq > ? ORDER BY seq LIMIT ?",
+        [who.tenant, last, Math.min(PULL_SLICE, limit - out.length)],
+      );
+      if (!rows.length) break;
+      for (const r of rows) {
+        const line = JSON.stringify({ seq: Number(r.seq), dedupe_key: r.dedupe_key, source: r.source, token_id: r.token_id, session_id: r.session_id, rel_path: r.rel_path, received_at: r.received_at, row: JSON.parse(String(r.row_json)) });
+        const size = new TextEncoder().encode(line).length + 1;
+        if (out.length && bytes + size > MAX_PULL_BYTES) { full = true; break; } // the next page continues from `last`
+        out.push(line);
+        bytes += size;
+        last = Number(r.seq);
+      }
+    }
+    const after2 = await tenantState(deps, who.tenant);
+    if (after2.rev !== state.rev || after2.generation !== state.generation) continue;
+    return {
+      status: 200,
+      headers: baseHeaders({ "content-type": "application/x-ndjson", "x-next-cursor": encodeCursor({ tenant: who.tenant, generation: state.generation, seq: last, rev: state.rev }) }),
+      body: out.map((l) => l + "\n").join(""),
+    };
   }
-  return {
-    status: 200,
-    headers: baseHeaders({ "content-type": "application/x-ndjson", "x-next-cursor": encodeCursor({ tenant: who.tenant, generation: state.generation, seq: last, deleted: state.deleted }) }),
-    body: out.map((l) => l + "\n").join(""),
-  };
+  return errorResponse(503, "retry", "the tenant changed while reading: retry", { "retry-after": "1" });
 }
 
 export async function handle(deps: Deps, req: HttpRequest): Promise<HttpResponse> {
