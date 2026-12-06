@@ -513,3 +513,37 @@ class CollectSignalWindowTest(CollectBase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+@unittest.skipUnless(POSIX, 'signals and process groups are POSIX only')
+class CollectTimeoutMarkerTest(unittest.TestCase):
+    """_sync tells remote_sync.sh whether a TERM is its own timeout (marker file present) or a cancellation (absent)."""
+
+    def run_sync(self, timeout, cancel):
+        from tokenatlas import collect
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        script = tmp / 'sync.sh'
+        out = tmp / 'out'
+        script.write_text('trap \'[ -e "$TOKENATLAS_SYNC_TIMEOUT_FLAG" ] && echo timeout > "$OUT" || echo cancel > "$OUT"; exit 143\' TERM\n'
+                          'while :; do sleep 0.1; done\n')
+        lock = open(tmp / 'lock', 'a+')
+        self.addCleanup(lock.close)
+        old = signal.signal(signal.SIGTERM, collect._on_signal)
+        self.addCleanup(signal.signal, signal.SIGTERM, old)
+        self.addCleanup(collect._DEFER.update, depth=0, pending=None)
+        if cancel:
+            import threading
+            threading.Timer(0.5, os.kill, (os.getpid(), signal.SIGTERM)).start()
+        with mock.patch.dict(os.environ, {'OUT': str(out)}):
+            try:
+                collect._sync(script, 'a:h', timeout, tmp / 'db', lock.fileno())
+            except collect.Terminated:
+                pass
+        return out.read_text().strip()
+
+    def test_timeout_sets_the_marker(self):
+        self.assertEqual(self.run_sync(1, cancel=False), 'timeout')
+
+    def test_cancellation_does_not(self):
+        self.assertEqual(self.run_sync(30, cancel=True), 'cancel')

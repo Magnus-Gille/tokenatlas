@@ -99,6 +99,15 @@ class RemoteStateTest(unittest.TestCase):
         self.assertEqual(got('/x/one.sqlite3'), ['a', 'legacy'])
         self.assertEqual(got('/x/two.sqlite3'), ['b', 'legacy'])
 
+    def test_per_database_files_are_read_and_win_over_legacy(self):
+        seed(self.home, 'a', f'fails=1\nlast_ok=0\nlast_try={NOW}\nnext_try=0\ndb=/x/one.sqlite3\nhost=h\n')
+        seed(self.home, 'a.0123456789ab', f'fails=4\nlast_ok=0\nlast_try={NOW}\nnext_try=0\ndb=/x/one.sqlite3\nhost=h\n')
+        seed(self.home, 'a.ba9876543210', f'fails=7\nlast_ok=0\nlast_try={NOW}\nnext_try=0\ndb=/x/two.sqlite3\nhost=h\n')
+        one = remote_state.read(self.home, now=NOW, db=Path('/x/one.sqlite3'))
+        two = remote_state.read(self.home, now=NOW, db=Path('/x/two.sqlite3'))
+        self.assertEqual([(e['host'], e['consecutive_failures']) for e in one], [('a', 4)])
+        self.assertEqual([(e['host'], e['consecutive_failures']) for e in two], [('a', 7)])
+
     def test_shared_report_key_ignores_host_failures(self):
         seed(self.home, 'pi', f'fails=3\nlast_ok=0\nlast_try={NOW}\nnext_try=0\n')
         with mock.patch.object(Path, 'home', return_value=self.home), tempfile.TemporaryDirectory() as tmp:

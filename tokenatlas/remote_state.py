@@ -11,6 +11,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 _TAG = re.compile(r'[A-Za-z0-9_-]+')
+_FILE = re.compile(r'([A-Za-z0-9_-]+)(?:\.([0-9a-f]+))?\.sync-state')  # <tag>.sync-state (legacy) or <tag>.<db hash>.sync-state
+
+
+def _posix(path) -> str:
+    """State is written by a bash script with POSIX separators: compare paths in that spelling (Path strings use backslashes on Windows)."""
+    return str(path).replace('\\', '/')
 
 
 def _default_db() -> str:
@@ -38,20 +44,21 @@ def read(home: Path | None = None, now: float | None = None, db: Path | None = N
     """Per-host entries. With ``db``, only state written for that destination database (or legacy state without one)."""
     now = time.time() if now is None else now
     limit = _backoff_max()
-    want = None if db is None else str(Path(db))
-    out = []
+    want = None if db is None else _posix(Path(db))
+    found: dict[str, tuple[bool, dict]] = {}  # tag -> (from a per-database file, entry); a per-database file wins over a legacy one
     try:
         files = sorted(remote_dir(home).glob('*.sync-state'))
     except OSError:
-        return out
+        return []
     for path in files:
-        tag = path.name[:-len('.sync-state')]
-        if not _TAG.fullmatch(tag):
+        match = _FILE.fullmatch(path.name)
+        if not match:
             continue
+        tag, hashed = match.group(1), match.group(2) is not None
         try:
             fields = dict(line.split('=', 1) for line in path.read_text().splitlines() if '=' in line)
             fails, last_ok, last_try, next_try = (int(fields.get(k) or 0) for k in ('fails', 'last_ok', 'last_try', 'next_try'))
-            if want is not None and 'db' in fields and (fields['db'] or _default_db()) != want:  # an empty db is the default database
+            if want is not None and 'db' in fields and _posix(fields['db'] or _default_db()) != want:  # an empty db is the default database
                 continue
             # A deadline beyond the longest back-off is not trusted (clock jump, lowered maximum): remote_sync.sh ignores it too.
             backing = 0 < next_try - now <= limit
@@ -60,8 +67,9 @@ def read(home: Path | None = None, now: float | None = None, db: Path | None = N
                          next_attempt=retry_at if backing else None, backing_off=backing)
         except (OSError, ValueError, OverflowError):
             continue
-        out.append(entry)
-    return out
+        if tag not in found or (hashed and not found[tag][0]):
+            found[tag] = (hashed, entry)
+    return [found[tag][1] for tag in sorted(found)]
 
 
 def failing(entries) -> list[dict]:

@@ -59,8 +59,12 @@ A dead or unauthenticated host should not cost its timeout on every cron run. Af
 failures (default 3; `0` turns the back-off off) the host is skipped for `TOKENATLAS_BACKOFF_BASE` seconds (default 3600),
 doubling with every further failure up to `TOKENATLAS_BACKOFF_MAX` (default 43200). A skipped host prints
 `history: SKIPPED <tag>: N failed syncs in a row, next try after <time> (last success <time>)` and is not counted as a failure.
-`TOKENATLAS_FORCE_SYNC=1` ignores the back-off, and one successful sync clears it. The state is a small file per host,
-`~/.local/state/tokenatlas/remote/<tag>.sync-state`. `tokenatlas doctor` shows it under `remote_sync` (consecutive failures,
+Only `TOKENATLAS_FORCE_SYNC=1` (exactly 1) ignores the back-off, and one successful sync clears it. A host without
+tokenatlas is not a failure and never counts as a success: it keeps its previous last-success time. When `tokenatlas collect`
+stops the sync at its own time limit, that counts as a timeout of the host being synced; a cancellation records nothing. The
+state is a small file per host and destination database, `~/.local/state/tokenatlas/remote/<tag>.<hash>.sync-state`, bound to the
+absolute database path (the default path when none is given) and to the host: state written for another database, or for
+another host behind the same tag, is ignored. `tokenatlas doctor` shows it under `remote_sync` (consecutive failures,
 last success, next attempt) and the report's coverage section flags a host whose syncs keep failing.
 
 Schedule `tokenatlas collect` instead of calling `remote_sync.sh` from cron. The sync script ships inside the
