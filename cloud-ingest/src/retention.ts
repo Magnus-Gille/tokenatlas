@@ -32,7 +32,7 @@ export const TOMBSTONE_SQL = `INSERT INTO tombstones (tenant_id, dedupe_key, del
 // delete, so a reader never holds the new revision while a row it has not read is still to be deleted.
 export const STAGE_SQL = `INSERT INTO purge_stage (batch_id, seq) SELECT ?, seq FROM events WHERE ${BY_SEQS}`;
 export const MARK_SQL = "INSERT INTO tenant_state (tenant_id, generation, deleted_through_seq, deletion_rev) SELECT ?, 1, MAX(seq), 1 FROM purge_stage WHERE batch_id = ? HAVING COUNT(*) > 0 ON CONFLICT (tenant_id) DO UPDATE SET deleted_through_seq = MAX(deleted_through_seq, excluded.deleted_through_seq), deletion_rev = deletion_rev + 1";
-export const LOG_SQL = "INSERT INTO deletion_log (tenant_id, rev, max_seq) SELECT ?, (SELECT deletion_rev FROM tenant_state WHERE tenant_id = ?), MAX(seq) FROM purge_stage WHERE batch_id = ? HAVING COUNT(*) > 0";
+export const LOG_SQL = "INSERT INTO deletion_log (tenant_id, rev, max_seq) SELECT ?, (SELECT deletion_rev FROM tenant_state WHERE tenant_id = ?), MAX(seq) FROM purge_stage WHERE batch_id = ? HAVING COUNT(*) > 0 ON CONFLICT (tenant_id, rev) DO UPDATE SET max_seq = MAX(max_seq, excluded.max_seq)";
 export const UNSTAGE_SQL = "DELETE FROM purge_stage WHERE batch_id = ?";
 export const DELETE_SQL = `DELETE FROM events WHERE ${BY_SEQS}`;
 

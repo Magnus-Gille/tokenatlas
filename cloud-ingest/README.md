@@ -57,7 +57,7 @@ file when no token was revoked (unknown or already-revoked id), because `wrangle
   not assumed. `erase` deletes the rows first and advances the deletion revision afterwards, so an interleaved reader is either
   expired or never held a cursor past an undeleted row; each file carries an operation id and a receipt (`erase_ops`), so replaying
   the same file does nothing (a new file, with a new id, is a new operation). A `revoke` or `create-tenant` refusal happens after its
-  guard statement only. A refused preflight leaves nothing behind and the migration can be re-applied after fixing the tenant count.
+  guard statement only. A refused preflight may leave its small guard table behind; the migration drops it first, so it can be re-applied after fixing the tenant count.
 - The refusal guards use `abs(-9223372036854775808)` ("integer overflow") to fail a file. That is verified only on node:sqlite
   (SQLite 3.54.1). It needs one manual check on staging D1: run `revoke --token-id nosuchtoken1` through
   `wrangler d1 execute --remote --file` and confirm the command reports an error.
@@ -93,5 +93,11 @@ Postgres port needs a lock for tombstone-vs-insert and the `json_each` dialect c
   (503 after 3 tries), and a re-pull from zero is never wedged. Tombstones expire after 30 days, quota counters after 14. Only counts are logged.
 - `node admin/erase.ts --tenant <id> (--session <id> | --token-id <id> | --before YYYY-MM-DD)` prints SQL for
   `wrangler d1 execute`; the last statement selects the stored erased-row count (`wrangler d1 execute --file` discards SELECT results, so read it afterwards with `SELECT rows_erased FROM erase_ops WHERE op_id = '<id in the file>'`). The tombstone time is the database clock at execution, so a stale file does not shorten the replay window. Export is `GET /v1/events`.
+- **Erase is an operator tool for a single-tenant deployment. It is NOT atomic against concurrent pulls, retention or ingest.**
+  Known windows: a pull between its statements can issue a cursor that skips a row about to be deleted (the later revision bump
+  usually expires it, but this is not guaranteed for every interleaving); the receipt (`erase_ops`) can outlive the tombstone TTL,
+  so a replay long afterwards is a no-op; a file that fails midway and is replayed can re-tombstone newer rows; `rows_erased` is
+  counted before the delete. Before running it, pause the ingest token and keep the retention cron quiet, and make sure the reader is
+  not mid-sync. Afterwards do a full re-pull (sync-cloud with a fresh cursor) rather than trusting existing cursors.
 - The cron is configuration only: nothing is deployed by CI, and the trigger starts running when the Worker is deployed.
 - Privacy notice draft: `docs/privacy-cloud-ingest.md`.

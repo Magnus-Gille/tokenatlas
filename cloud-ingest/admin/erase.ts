@@ -53,7 +53,7 @@ export function run(argv: string[], opId = randomUUID()): { sql: string } {
     `INSERT INTO erase_ops (op_id, tenant_id, max_seq, rows_erased) SELECT ${op}, ${t}, COALESCE(MAX(seq), 0), COUNT(*) FROM events WHERE tenant_id = ${t} AND ${mine} ON CONFLICT (op_id) DO NOTHING;`,
     `DELETE FROM events WHERE tenant_id = ${t} AND ${mine};`,
     `INSERT INTO tenant_state (tenant_id, generation, deleted_through_seq, deletion_rev) SELECT ${t}, 1, max_seq, 1 ${receipt} ON CONFLICT (tenant_id) DO UPDATE SET deleted_through_seq = MAX(deleted_through_seq, excluded.deleted_through_seq), deletion_rev = deletion_rev + 1;`,
-    `INSERT INTO deletion_log (tenant_id, rev, max_seq) SELECT ${t}, (SELECT deletion_rev FROM tenant_state WHERE tenant_id = ${t}), max_seq ${receipt};`,
+    `INSERT INTO deletion_log (tenant_id, rev, max_seq) SELECT ${t}, (SELECT deletion_rev FROM tenant_state WHERE tenant_id = ${t}), max_seq ${receipt} ON CONFLICT (tenant_id, rev) DO UPDATE SET max_seq = MAX(max_seq, excluded.max_seq);`, // conservative merge when another writer logged the same revision
     `UPDATE erase_ops SET completed = 1 WHERE op_id = ${op};`,
     `SELECT rows_erased AS erased_rows FROM erase_ops WHERE op_id = ${op};`,
     "",

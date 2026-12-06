@@ -143,6 +143,17 @@ describe("erase ordering and replay", () => {
       assert.equal(next.status, mustExpire ? 410 : 200, `interleaved after statement ${k}`);
     }
   });
+  it("two erases of disjoint targets interleaved at the revision bump merge their log rows instead of colliding", async () => {
+    const t = await setup(90);
+    t.add("t1", daysAgo(5), "s1"); t.add("t1", daysAgo(5), "s2"); t.add("t1", daysAgo(5), "s3");
+    const a = statementsOf(erase(["--tenant", "t1", "--session", "s1"]).sql), b = statementsOf(erase(["--tenant", "t1", "--session", "s3"]).sql);
+    for (const x of a.slice(0, 4)) t.raw.exec(x);
+    for (const x of b.slice(0, 4)) t.raw.exec(x);
+    for (const x of a.slice(4)) t.raw.exec(x);
+    for (const x of b.slice(4)) t.raw.exec(x);
+    assert.equal(count(t.raw, "SELECT count(*) FROM events"), 1);
+    assert.equal(Number((t.raw.prepare("SELECT max_seq m FROM deletion_log WHERE rev = 2").get() as any).m), 3);
+  });
   it("replaying the same erase file is a no-op: rows that arrived since stay", async () => {
     const t = await setup(90);
     t.add("t1", daysAgo(5), "s1");
