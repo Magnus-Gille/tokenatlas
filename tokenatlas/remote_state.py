@@ -20,8 +20,9 @@ def _posix(path) -> str:
 
 
 def _default_db() -> str:
-    from tokenatlas.statusline import default_db
-    return str(default_db())
+    # As remote_sync.sh resolves it: always the new directory name (the CLI moves a pre-rename agentmon directory there on its next run).
+    base = os.environ.get('XDG_STATE_HOME') or str(Path.home() / '.local' / 'state')
+    return str(Path(base) / 'tokenatlas' / 'history.sqlite3')
 
 
 def remote_dir(home: Path | None = None) -> Path:

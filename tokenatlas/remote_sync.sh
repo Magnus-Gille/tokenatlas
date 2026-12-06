@@ -97,8 +97,9 @@ STATE_DIR="$HOME/.local/state/tokenatlas/remote"
 resolve_db() {
     local db="${TOKENATLAS_DB:-${ENERGY_MONITOR_DB:-}}" base
     if [[ -z "$db" ]]; then
+        # Where the CLI's default_db() lands after it migrates a pre-rename agentmon directory: always the new name.
         base="${XDG_STATE_HOME:-$HOME/.local/state}"
-        if [[ -d "$base/agentmon" && ! -e "$base/tokenatlas" ]]; then db="$base/agentmon/history.sqlite3"; else db="$base/tokenatlas/history.sqlite3"; fi
+        db="$base/tokenatlas/history.sqlite3"
     fi
     [[ "$db" != "~/"* ]] || db="$HOME/${db#\~/}"
     [[ "$db" == /* ]] || db="$PWD/$db"
@@ -250,7 +251,10 @@ sync_host() {
 # Run sync_host in a background subshell with a deadline. Returns 124 on timeout.
 # The active worker is tracked in WORKER_PID so a termination signal can clean it up.
 WORKER_PID=""
-ACTIVE_TAG=""
+ACTIVE_TAG=""      # the host whose result is not recorded yet
+WORKER_RC=""       # its exit status once the worker is reaped
+RECORDING=0        # 1 while record_result runs: a signal then only notes its exit code in PENDING_EXIT
+PENDING_EXIT=""
 run_with_deadline() {
     local pid deadline waited=0
     # Under `tokenatlas collect` (TOKENATLAS_SINGLE_GROUP=1) every descendant stays in the collector's process group, which it signals.
@@ -266,6 +270,7 @@ run_with_deadline() {
             sleep 1
             kill_tree "$pid" KILL
             { wait "$pid"; } 2>/dev/null || true
+            WORKER_RC=124
             WORKER_PID=""
             return 124
         fi
@@ -274,6 +279,7 @@ run_with_deadline() {
     done
     local rc=0
     wait "$pid" || rc=$?
+    WORKER_RC="$rc"
     WORKER_PID=""
     return "$rc"
 }
@@ -281,14 +287,17 @@ run_with_deadline() {
 # On TERM/INT/HUP: TERM the worker's process group, give it 2 s, KILL it, reap it, exit 128+signal.
 on_signal() {
     local code="$1" i
+    if [[ "$RECORDING" -eq 1 ]]; then PENDING_EXIT="${PENDING_EXIT:-$code}"; return 0; fi  # the main loop exits right after the write
     trap '' TERM INT HUP
     # A signal between `&` and the WORKER_PID assignment finds it empty: fall back to the job table.
     local w="${WORKER_PID:-$(jobs -p 2>/dev/null | head -n 1)}" wrc=""
     # A worker that already finished (the main loop polls once a second) keeps its real result.
-    if [[ -n "$ACTIVE_TAG" && -n "$w" ]] && ! kill -0 "$w" 2>/dev/null; then
+    if [[ -n "$ACTIVE_TAG" && -n "$WORKER_RC" ]]; then
+        wrc="$WORKER_RC"
+    elif [[ -n "$ACTIVE_TAG" && -n "$w" ]] && ! kill -0 "$w" 2>/dev/null; then
         wrc=0; wait "$w" 2>/dev/null || wrc=$?
-        if [[ "$wrc" -eq 127 || "$wrc" -ge 128 ]]; then wrc=""; fi  # not reapable, or killed by the group signal: unknown
     fi
+    if [[ "$wrc" == 127 || ( -n "$wrc" && "$wrc" -ge 128 ) ]]; then wrc=""; fi  # not reapable, or killed by the group signal: unknown
     if [[ -n "$w" ]]; then
         kill_tree "$w" TERM
         for i in 1 2 3 4 5 6 7 8 9 10; do
@@ -302,6 +311,7 @@ on_signal() {
     if [[ -n "$ACTIVE_TAG" ]]; then
         if [[ -n "$wrc" ]]; then
             record_result "$ACTIVE_TAG" "$wrc"
+            ACTIVE_TAG=""
         elif [[ -n "${TOKENATLAS_SYNC_TIMEOUT_FLAG:-}" && -e "$TOKENATLAS_SYNC_TIMEOUT_FLAG" ]]; then
             # The collector's own deadline reaches us as TERM and leaves this marker first: count a timeout for the host in
             # progress, or a stalled host would never back off. A plain cancellation records nothing.
@@ -326,10 +336,15 @@ for entry in "${REMOTE_HOSTS[@]}"; do
     CUR_HOST="$host"
     if backing_off "$tag"; then continue; fi
     rc=0
-    ACTIVE_TAG="$tag"
+    ACTIVE_TAG="$tag"; WORKER_RC=""
     run_with_deadline "$tag" "$host" || rc=$?
-    ACTIVE_TAG=""
-    record_result "$tag" "$rc"
+    # The result is recorded exactly once, here or (if a signal came first) in on_signal; a signal during the write waits for it.
+    if [[ -n "$ACTIVE_TAG" ]]; then
+        RECORDING=1
+        record_result "$tag" "$rc"
+        ACTIVE_TAG=""; WORKER_RC=""; RECORDING=0
+        if [[ -n "$PENDING_EXIT" ]]; then exit "$PENDING_EXIT"; fi
+    fi
     if [[ $rc -eq 124 ]]; then
         echo "$host: ERROR (timeout after ${HOST_TIMEOUT}s)" >&2
         overall_rc=1

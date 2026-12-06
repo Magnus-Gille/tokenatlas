@@ -511,10 +511,6 @@ class CollectSignalWindowTest(CollectBase):
         proc.wait.assert_called_once()
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 @unittest.skipUnless(POSIX, 'signals and process groups are POSIX only')
 class CollectTimeoutMarkerTest(unittest.TestCase):
     """_sync tells remote_sync.sh whether a TERM is its own timeout (marker file present) or a cancellation (absent)."""
@@ -547,3 +543,12 @@ class CollectTimeoutMarkerTest(unittest.TestCase):
 
     def test_cancellation_does_not(self):
         self.assertEqual(self.run_sync(30, cancel=True), 'cancel')
+
+    def test_unwritable_marker_still_stops_the_group(self):
+        # ENOSPC while creating the marker: the group is still TERMed and reaped (no marker, so the script sees a plain TERM).
+        with mock.patch.object(Path, 'touch', side_effect=OSError(28, 'No space left on device')):
+            self.assertEqual(self.run_sync(1, cancel=False), 'cancel')
+
+
+if __name__ == '__main__':
+    unittest.main()

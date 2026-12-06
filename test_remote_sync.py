@@ -192,6 +192,12 @@ class RemoteSyncTest(unittest.TestCase):
         self.assertEqual([p.name for p in self.state_files('a')], bare)
         self.assertIn(f'db={xdg}/tokenatlas/history.sqlite3\n', self.state_files('a')[0].read_text())
 
+    def test_bare_run_with_only_the_legacy_directory_uses_the_migrated_path(self):
+        self.run_script('a:h1', bodies_override={'ssh': 'exit 255'}, home_files={'.local/state/agentmon/history.sqlite3': ''})
+        text = self.state_files('a')[0].read_text()
+        self.assertIn('/.local/state/tokenatlas/history.sqlite3\n', text)
+        self.assertNotIn('agentmon', text)
+
     def test_force_sync_zero_does_not_bypass_backoff(self):
         future = int(time.time()) + 3600
         files = {self.STATE.format('a'): f'fails=5\nlast_ok=1000\nlast_try=5\nnext_try={future}\n'}
@@ -493,6 +499,21 @@ class RemoteSyncTimeoutTest(unittest.TestCase):
         self.stub('tokenatlas', 'exit 0')
         self.stub('scp', 'touch "${@: -1}"')
         proc = self.start_sync('a:h1')  # the worker is done within ms; the script is in its 1 s poll sleep
+        proc.send_signal(signal.SIGTERM)
+        self.assertEqual(proc.wait(timeout=10), 143)
+        text = self.state_text('a')
+        self.assertIn('fails=0\n', text)
+        self.assertNotIn('last_ok=0\n', text)
+
+    def test_term_while_the_result_is_being_recorded_still_records_it(self):
+        self.stub('ssh', f'echo $$ > "{self.root}/ssh.pid"; exit 0')
+        self.stub('tokenatlas', 'exit 0')
+        self.stub('scp', 'touch "${@: -1}"')
+        flag = self.root / 'slow'
+        self.stub('date', f'[ -e "{flag}" ] && sleep 1.5; exec /bin/date "$@"')  # record_result's clock read is slow once armed
+        proc = self.start_sync('a:h1')
+        flag.touch()
+        time.sleep(0.8)  # the worker is long done; the 1 s poll then enters record_result and stalls in date
         proc.send_signal(signal.SIGTERM)
         self.assertEqual(proc.wait(timeout=10), 143)
         text = self.state_text('a')

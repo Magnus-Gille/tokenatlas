@@ -175,7 +175,10 @@ def _sync(script,hosts,timeout,db,lock_fd):
                 if _DEFER['pending']:_stop_group(proc);return None
                 left=deadline-time.monotonic()
                 if left<=0:
-                    log(f'remote sync: timeout after {timeout}s');flag.touch();_stop_group(proc);return 124
+                    log(f'remote sync: timeout after {timeout}s')
+                    try:flag.touch()
+                    except OSError as exc:log(f'remote sync: cannot mark the timeout: {terminal_safe(exc)}')  # the group must still be stopped
+                    _stop_group(proc);return 124
                 try:return proc.wait(timeout=min(POLL,left))
                 except subprocess.TimeoutExpired:pass
     finally:shutil.rmtree(flag_dir,ignore_errors=True)
