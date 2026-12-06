@@ -160,7 +160,8 @@ def _sync(script,hosts,timeout,db,lock_fd):
     tree is gone even if collect dies). On timeout or a signal: TERM the group, wait longer than the script's own 2 s grace, KILL it."""
     if not script.is_file():log(f'{script} not found');return 127
     # One group: remote_sync.sh must not use job control, so every descendant stays in the group that is signalled.
-    env={**os.environ,'REMOTE_HOSTS_OVERRIDE':hosts,'TOKENATLAS_DB':str(db),'TOKENATLAS_SINGLE_GROUP':'1'}
+    env={**os.environ,'REMOTE_HOSTS_OVERRIDE':hosts,'TOKENATLAS_DB':str(db),'TOKENATLAS_SINGLE_GROUP':'1',
+         'TOKENATLAS_SYNC_DEADLINE':str(int(time.time()+timeout))}  # remote_sync.sh counts a TERM at/after this as a host timeout
     # A signal never interrupts this function: it is noted, the group is stopped, and it is raised on the way out (no bytecode gap in which
     # the sync could be left running without its supervisor).
     with _deferred(),progress.suspend():  # the script prints to the inherited stdout/stderr: no live line may interleave with it

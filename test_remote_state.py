@@ -1,5 +1,6 @@
 """Remote sync back-off state is visible in doctor and in the report (TOKEN-198)."""
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -58,7 +59,8 @@ class RemoteStateTest(unittest.TestCase):
         self.assertEqual(failing, [dict(host='pi', consecutive_failures=2, last_success=None)])
 
     def test_doctor_and_report_carry_the_failing_host(self):
-        seed(self.home, 'pi', f'fails=3\nlast_ok=1795000000\nlast_try={NOW}\nnext_try=4102444800\n')
+        soon = int(time.time()) + 3600
+        seed(self.home, 'pi', f'fails=3\nlast_ok=1795000000\nlast_try={NOW}\nnext_try={soon}\n')
         with mock.patch.object(Path, 'home', return_value=self.home), tempfile.TemporaryDirectory() as tmp:
             with History(Path(tmp) / 'h.sqlite3') as history:
                 status = history.doctor()
@@ -67,12 +69,46 @@ class RemoteStateTest(unittest.TestCase):
             payload = build_report([], status, redact=False)
             self.assertEqual(payload['coverage']['remote_sync'], [dict(host='pi', consecutive_failures=3, last_success='2026-11-18T11:06:40Z')])
             key_failing = coverage_key(status)
-            seed(self.home, 'pi', f'fails=3\nlast_ok=1795000000\nlast_try={NOW + 999}\nnext_try=4102444900\n')
+            seed(self.home, 'pi', f'fails=3\nlast_ok=1795000000\nlast_try={NOW + 999}\nnext_try={soon + 100}\n')
             with History(Path(tmp) / 'h.sqlite3') as history:
                 self.assertEqual(coverage_key(history.doctor()), key_failing)  # a retry that changes only timestamps does not rebuild the report
             seed(self.home, 'pi', 'fails=0\nlast_ok=1795400000\nlast_try=1795400000\nnext_try=0\n')
             with History(Path(tmp) / 'h.sqlite3') as history:
                 self.assertNotEqual(coverage_key(history.doctor()), key_failing)
+
+    def test_out_of_range_timestamp_skips_only_that_host(self):
+        seed(self.home, 'bad', f'fails=1\nlast_ok=0\nlast_try={NOW}\nnext_try=253402300800\n')
+        seed(self.home, 'huge', f'fails=1\nlast_ok=99999999999999999999\nlast_try={NOW}\nnext_try=0\n')
+        seed(self.home, 'good', f'fails=2\nlast_ok=0\nlast_try={NOW}\nnext_try=0\n')
+        self.assertEqual([e['host'] for e in remote_state.read(self.home, now=NOW)], ['good'])
+
+    def test_backing_off_only_within_the_configured_maximum(self):
+        seed(self.home, 'long', f'fails=3\nlast_ok=0\nlast_try={NOW}\nnext_try={NOW + 3600}\n')
+        seed(self.home, 'short', f'fails=3\nlast_ok=0\nlast_try={NOW}\nnext_try={NOW + 2100}\n')
+        by = lambda **kw: {e['host']: e for e in remote_state.read(self.home, now=NOW, **kw)}
+        self.assertEqual((by()['long']['backing_off'], by()['short']['backing_off']), (True, True))
+        with mock.patch.dict('os.environ', {'TOKENATLAS_BACKOFF_MAX': '3000'}):
+            got = by()
+        self.assertEqual((got['long']['backing_off'], got['long']['next_attempt'], got['short']['backing_off']), (False, None, True))
+
+    def test_state_is_read_for_its_own_database(self):
+        seed(self.home, 'a', f'fails=3\nlast_ok=0\nlast_try={NOW}\nnext_try=0\ndb=/x/one.sqlite3\nhost=h\n')
+        seed(self.home, 'b', f'fails=3\nlast_ok=0\nlast_try={NOW}\nnext_try=0\ndb=/x/two.sqlite3\nhost=h\n')
+        seed(self.home, 'legacy', f'fails=1\nlast_ok=0\nlast_try={NOW}\nnext_try=0\n')
+        got = lambda db: sorted(e['host'] for e in remote_state.read(self.home, now=NOW, db=Path(db)))
+        self.assertEqual(got('/x/one.sqlite3'), ['a', 'legacy'])
+        self.assertEqual(got('/x/two.sqlite3'), ['b', 'legacy'])
+
+    def test_shared_report_key_ignores_host_failures(self):
+        seed(self.home, 'pi', f'fails=3\nlast_ok=0\nlast_try={NOW}\nnext_try=0\n')
+        with mock.patch.object(Path, 'home', return_value=self.home), tempfile.TemporaryDirectory() as tmp:
+            with History(Path(tmp) / 'h.sqlite3') as history:
+                before = history.doctor()
+            seed(self.home, 'pi', 'fails=0\nlast_ok=1\nlast_try=1\nnext_try=0\n')
+            with History(Path(tmp) / 'h.sqlite3') as history:
+                after = history.doctor()
+        self.assertEqual(coverage_key(before, redact=True), coverage_key(after, redact=True))
+        self.assertNotEqual(coverage_key(before), coverage_key(after))
 
 
 if __name__ == '__main__':
