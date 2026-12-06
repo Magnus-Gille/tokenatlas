@@ -104,10 +104,19 @@ describe("dedupe key", () => {
 
 describe("cursor", () => {
   it("round-trips and rejects garbage", () => {
-    const c = { tenant: "t1", generation: 2, seq: 42, deleted: 7 };
+    const c = { tenant: "t1", generation: 2, seq: 42, rev: 7 };
     assert.deepEqual(decodeCursor(encodeCursor(c)), c);
-    assert.equal(decodeCursor(encodeCursor({ tenant: "t1", generation: 2, seq: 42 }))?.deleted, 0);
+    assert.equal(decodeCursor(encodeCursor({ tenant: "t1", generation: 2, seq: 42 }))?.rev, 0);
     for (const bad of ["", "!!", "e30", btoa("not json"), "A".repeat(600), encodeCursor({ tenant: "t", generation: 0, seq: 1 }), encodeCursor({ tenant: "t", generation: 1, seq: -1 })]) assert.equal(decodeCursor(bad), null, bad);
+  });
+});
+
+describe("timestamps are real calendar dates", () => {
+  it("rejects Feb 30 and a non-leap Feb 29 and accepts a leap Feb 29", () => {
+    const base = JSON.parse(rows[1]);
+    for (const [ts, ok] of [["2026-02-30T00:00:00Z", false], ["2026-02-29T00:00:00Z", false], ["2028-02-29T00:00:00Z", true], ["2026-04-31T00:00:00Z", false], ["2026-04-30T23:59:59Z", true]] as const) {
+      assert.equal(validateWireRow({ ...base, timestamp: ts }).ok, ok, ts);
+    }
   });
 });
 
@@ -137,7 +146,7 @@ describe("handler behaviours that need operator access", () => {
     };
     const call = (method: string, path: string, token: string, body = "", query: Record<string, string> = {}) =>
       handle({ db, clock }, { method, path, query, headers: { authorization: `Bearer ${token}`, "x-tokenatlas-client": "2" }, body });
-    return { raw, mint, call, setNow: (d: string) => (now = new Date(d)) };
+    return { db, raw, mint, call, setNow: (d: string) => (now = new Date(d)) };
   };
   const body = (...uuids: string[]) => uuids.map((u) => JSON.stringify({ ...JSON.parse(rows[1]), uuid: u })).join("\n") + "\n";
 
@@ -170,7 +179,7 @@ describe("handler behaviours that need operator access", () => {
     await call("POST", "/v1/ingest", i.token, body("gone"));
     const ev = raw.prepare("SELECT dedupe_key FROM events").get() as any;
     raw.prepare("DELETE FROM events").run();
-    raw.prepare("INSERT INTO tombstones VALUES ('t1', ?, '2026-11-21T22:00:00Z')").run(ev.dedupe_key);
+    raw.prepare("INSERT INTO tombstones (tenant_id, dedupe_key, deleted_at) VALUES ('t1', ?, '2026-11-21T22:00:00Z')").run(ev.dedupe_key);
     assert.equal(JSON.parse((await call("POST", "/v1/ingest", i.token, body("gone"))).body).results[0].status, "suppressed");
     assert.equal((await call("GET", "/v1/events", r.token)).body, "");
   });
@@ -179,7 +188,7 @@ describe("handler behaviours that need operator access", () => {
     const i = await mint("ingest"), r = await mint("read");
     await call("POST", "/v1/ingest", i.token, body("a", "b", "c"));
     const cursor = (await call("GET", "/v1/events", r.token, "", { limit: "1" })).headers["x-next-cursor"];
-    raw.prepare("INSERT INTO tenant_state VALUES ('t1', 1, 2)").run();
+    raw.prepare("INSERT INTO tenant_state (tenant_id, generation, deleted_through_seq, deletion_rev) VALUES ('t1', 1, 2, 1)").run();
     const expired = await call("GET", "/v1/events", r.token, "", { after: cursor });
     assert.equal(expired.status, 410);
     assert.equal(JSON.parse(expired.body).error.code, "cursor_expired");
@@ -197,6 +206,65 @@ describe("handler behaviours that need operator access", () => {
     assert.deepEqual(await statuses("a", "d"), ["duplicate", "quota"]);
     setNow("2026-11-22T00:00:01Z");
     assert.deepEqual(await statuses("d"), ["accepted"]);
+  });
+
+  const withCwd = (uuid: string, cwd: string) => JSON.stringify({ ...JSON.parse(rows[1]), uuid, cwd }) + "\n";
+  const statusesOf = (res: { body: string }) => JSON.parse(res.body).results.map((r: any) => r.status);
+  it("concurrent requests with the same key and clock tick: exactly one accepted, the other a conflict, one quota charge", async () => {
+    const { raw, mint, call } = await setup();
+    const a = await mint("ingest"), b = await mint("ingest");
+    const [r1, r2] = await Promise.all([call("POST", "/v1/ingest", a.token, withCwd("x", "/one")), call("POST", "/v1/ingest", a.token, withCwd("x", "/two"))]);
+    assert.deepEqual([...statusesOf(r1), ...statusesOf(r2)].sort(), ["accepted", "conflict"]);
+    assert.equal((raw.prepare("SELECT COUNT(*) c FROM events").get() as any).c, 1);
+    assert.equal((raw.prepare("SELECT SUM(rows) c FROM quota_day").get() as any).c, 1);
+    void b;
+  });
+  it("a repeated key against a stored conflict, a tombstone or an exhausted quota gives every line the right receipt", async () => {
+    const { raw, mint, call } = await setup();
+    const i = await mint("ingest", "t1", "env-a", 1);
+    assert.deepEqual(statusesOf(await call("POST", "/v1/ingest", i.token, withCwd("k", "/A"))), ["accepted"]);
+    assert.deepEqual(statusesOf(await call("POST", "/v1/ingest", i.token, withCwd("k", "/B") + withCwd("k", "/B"))), ["conflict", "conflict"]);
+    assert.deepEqual(statusesOf(await call("POST", "/v1/ingest", i.token, withCwd("k", "/A") + withCwd("k", "/B"))), ["duplicate", "conflict"]);
+    assert.deepEqual(statusesOf(await call("POST", "/v1/ingest", i.token, withCwd("q", "/B") + withCwd("q", "/B"))), ["quota", "quota"]);
+    const key = (raw.prepare("SELECT dedupe_key FROM events").get() as any).dedupe_key;
+    raw.prepare("DELETE FROM events").run();
+    raw.prepare("INSERT INTO tombstones (tenant_id, dedupe_key, deleted_at) VALUES ('t1', ?, '2026-11-21T22:00:00Z')").run(key);
+    assert.deepEqual(statusesOf(await call("POST", "/v1/ingest", i.token, withCwd("k", "/A") + withCwd("k", "/B"))), ["suppressed", "suppressed"]);
+  });
+  it("a key stored by a concurrent writer after the lookup does not eat the last quota slot", async () => {
+    const { db, raw, mint } = await setup();
+    const t1 = await mint("ingest", "t1", "env-a", 2), t2 = await mint("ingest", "t1", "env-a");
+    const clock = { now: () => new Date("2026-11-21T22:00:00Z") };
+    const req = (token: string, uuids: string[]) => ({ method: "POST", path: "/v1/ingest", query: {}, headers: { authorization: `Bearer ${token}`, "x-tokenatlas-client": "2" }, body: body(...uuids) });
+    await handle({ db, clock }, req(t1.token, ["z"]));
+    let injected = false;
+    const racing = { ...db, all: async (sql: string, p?: any) => {
+      const out = await db.all(sql, p);
+      if (!injected && /FROM events WHERE tenant_id = \? AND dedupe_key IN/.test(sql)) { injected = true; await handle({ db, clock }, req(t2.token, ["A"])); }
+      return out;
+    } } as any;
+    const res = await handle({ db: racing, clock }, req(t1.token, ["A", "B"]));
+    assert.deepEqual(statusesOf(res), ["duplicate", "accepted"]);
+    assert.equal((raw.prepare("SELECT COUNT(*) c FROM events").get() as any).c, 3);
+  });
+  it("a deletion that lands between the state read and the page read cannot slip past cursor validation", async () => {
+    const { db, raw, mint } = await setup();
+    const i = await mint("ingest"), r = await mint("read");
+    const clock = { now: () => new Date("2026-11-21T22:00:00Z") };
+    const get = (d: any, query: Record<string, string>) => handle({ db: d, clock }, { method: "GET", path: "/v1/events", query, headers: { authorization: `Bearer ${r.token}` }, body: "" });
+    await handle({ db, clock }, { method: "POST", path: "/v1/ingest", query: {}, headers: { authorization: `Bearer ${i.token}`, "x-tokenatlas-client": "2" }, body: body("a", "b", "c") });
+    const cursor = (await get(db, { limit: "1" })).headers["x-next-cursor"];
+    let injected = false;
+    const racing = { ...db, all: async (sql: string, p?: any) => {
+      const out = await db.all(sql, p);
+      if (!injected && /FROM tenant_state/.test(sql)) {
+        injected = true;
+        raw.exec("INSERT INTO tenant_state (tenant_id, generation, deleted_through_seq, deletion_rev) VALUES ('t1', 1, 2, 1) ON CONFLICT (tenant_id) DO UPDATE SET deleted_through_seq = 2, deletion_rev = deletion_rev + 1; DELETE FROM events WHERE seq = 2");
+      }
+      return out;
+    } } as any;
+    const res = await get(racing, { after: cursor });
+    assert.equal(res.status, 410, res.body);
   });
   it("duplicates inside one request collapse to one row", async () => {
     const { mint, call } = await setup();

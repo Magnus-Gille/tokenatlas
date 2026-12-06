@@ -7,6 +7,9 @@ import { run as admin } from "../admin/tokens.ts";
 import { runContract } from "../contract/suite.ts";
 import { type D1Binding, type D1Statement } from "../src/d1-adapter.ts";
 import { openSqlite } from "../src/sqlite-adapter.ts";
+import { parseToken } from "../src/tokens.ts";
+import { sha256Hex } from "../src/dedupe.ts";
+import { readFileSync } from "node:fs";
 import worker from "../worker/index.ts";
 
 function fakeD1(raw: ReturnType<typeof openSqlite>["raw"]): D1Binding {
@@ -62,16 +65,31 @@ describe("worker entrypoint", () => {
   });
   it("rejects an oversized streamed body without a content-length", async () => {
     const big = new ReadableStream({ start(c) { for (let i = 0; i < 40; i++) c.enqueue(new Uint8Array(8192)); c.close(); } });
-    const res = await worker.fetch(new Request("http://x/v1/ingest", { method: "POST", body: big, duplex: "half" } as any), s.env);
+    const res = await worker.fetch(new Request("http://x/v1/ingest", { method: "POST", headers: { "x-tokenatlas-client": "2" }, body: big, duplex: "half" } as any), s.env);
     assert.equal(res.status, 413);
   });
   it("does not buffer a body for paths that never need one, and a failing body read is a JSON 400", async () => {
     const res = await worker.fetch(new Request("http://x/v1/health", { method: "POST", headers: { "content-length": String(300 * 1024) }, body: "x" }), s.env);
     assert.equal(res.status, 405);
     const broken = new ReadableStream({ start(c) { c.error(new Error("client went away")); } });
-    const bad = await worker.fetch(new Request("http://x/v1/ingest", { method: "POST", body: broken, duplex: "half" } as any), s.env);
+    const bad = await worker.fetch(new Request("http://x/v1/ingest", { method: "POST", headers: { "x-tokenatlas-client": "2" }, body: broken, duplex: "half" } as any), s.env);
     assert.equal(bad.status, 400);
     assert.equal(bad.headers.get("x-tokenatlas-api"), "1");
+  });
+  it("answers 426 before reading or size-checking the body", async () => {
+    const stream = new ReadableStream({ pull(c) { c.enqueue(new Uint8Array(8)); c.close(); } });
+    const res = await worker.fetch(new Request("http://x/v1/ingest", { method: "POST", headers: { "content-length": String(300 * 1024) }, body: stream, duplex: "half" } as any), s.env);
+    assert.equal(res.status, 426);
+    assert.equal(stream.locked, false, "the body stream was never opened for reading");
+  });
+  it("malformed UTF-8 inside a field is a 400, never stored with U+FFFD", async () => {
+    const line = readFileSync(new URL("../fixtures/digest-valid.ndjson", import.meta.url), "utf8").trim().split("\n")[1];
+    const marker = JSON.stringify({ ...JSON.parse(line), session: "utf8chk", cwd: "/AAAA" });
+    const [head, tail] = marker.split("AAAA");
+    const body = Buffer.concat([Buffer.from(head + "A"), Buffer.from([0xff, 0xfe]), Buffer.from("A" + tail + "\n")]);
+    const res = await worker.fetch(new Request("http://x/v1/ingest", { method: "POST", headers: { authorization: `Bearer ${s.ingest}`, "x-tokenatlas-client": "2" }, body }), s.env);
+    assert.equal(res.status, 400);
+    assert.equal((s.raw.prepare("SELECT COUNT(*) c FROM events WHERE session_id = 'utf8chk'").get() as any).c, 0);
   });
   it("answers health and unknown paths with the API header", async () => {
     const ok = await worker.fetch(new Request("http://x/v1/health"), s.env);
@@ -86,13 +104,25 @@ describe("token admin CLI", () => {
     raw.exec((await admin(["create-tenant", "--id", "t9", "--name", "Acme Co", "--retention-days", "30"])).sql);
     const minted = await admin(["mint", "--tenant", "t9", "--scope", "read", "--source", "laptop", "--label", "o'brien laptop".replace("'", "")]);
     assert.ok(minted.secret?.startsWith("tka_read_"));
-    assert.ok(!minted.sql.includes(minted.secret!.split("_").pop()!), "SQL holds the hash, never the secret");
+    const secret = parseToken(minted.secret!)!.secret;
+    assert.ok(!minted.sql.includes(secret), "SQL holds the hash, never the secret");
+    assert.ok(minted.sql.includes(await sha256Hex(secret)), "SQL holds the SHA-256 of the secret");
     raw.exec(minted.sql);
     const id = (raw.prepare("SELECT token_id FROM tokens").get() as any).token_id;
     raw.exec((await admin(["revoke", "--token-id", id])).sql);
     assert.ok((raw.prepare("SELECT revoked_at FROM tokens").get() as any).revoked_at);
-    const missing = (await admin(["revoke", "--token-id", "nosuchtoken1"])).sql;
-    assert.match(missing, /NO TOKEN REVOKED/);
+    // an unknown (or already revoked) id must fail the executed file, since `wrangler d1 execute --file` discards SELECT results
+    const missingSql = (await admin(["revoke", "--token-id", "nosuchtoken1"])).sql;
+    assert.throws(() => raw.exec(missingSql), /integer overflow/);
+    const again = (await admin(["revoke", "--token-id", id])).sql;
+    assert.throws(() => raw.exec(again), /integer overflow/);
+  });
+  it("create-tenant refuses a second tenant (events.seq is database-wide until per-tenant sequencing exists)", async () => {
+    const { raw } = openSqlite();
+    raw.exec((await admin(["create-tenant", "--id", "t1", "--name", "one"])).sql);
+    const second = (await admin(["create-tenant", "--id", "t2", "--name", "two"])).sql;
+    assert.throws(() => raw.exec(second), /integer overflow/);
+    assert.equal((raw.prepare("SELECT COUNT(*) c FROM tenants").get() as any).c, 1);
   });
   it("refuses values that could break out of the SQL", async () => {
     for (const bad of [["create-tenant", "--id", "x'; DROP TABLE tokens;--", "--name", "n"], ["mint", "--tenant", "t1", "--scope", "admin", "--source", "s", "--label", "l"],

@@ -8,12 +8,14 @@
 //   node admin/erase.ts --tenant <id> --token-id <id>                   > erase.sql
 //   node admin/erase.ts --tenant <id> --before 2026-10-01               > erase.sql   (on received_at)
 //   wrangler d1 execute <db> --remote --file erase.sql      # the last statement reports how many rows were erased
+import { randomUUID } from "node:crypto";
 import { parseArgs } from "node:util";
+import { isRealDate } from "../src/validate.ts";
 
 const ID = /^[A-Za-z0-9_-]{1,64}$/;
 const q = (s: string) => `'${s.replace(/'/g, "''")}'`;
 
-export function run(argv: string[], now = new Date()): { sql: string } {
+export function run(argv: string[], _now = new Date(), opId = randomUUID()): { sql: string } {
   const { values } = parseArgs({ args: argv, options: { tenant: { type: "string" }, session: { type: "string" }, "token-id": { type: "string" }, before: { type: "string" } } });
   const tenant = values.tenant;
   if (typeof tenant !== "string" || !ID.test(tenant)) throw new Error("--tenant is required (letters, digits, _ and -)");
@@ -28,19 +30,22 @@ export function run(argv: string[], now = new Date()): { sql: string } {
     where = `token_id = ${q(values["token-id"])}`;
   } else {
     const d = values.before as string;
-    if (!/^\d{4}-\d\d-\d\d$/.test(d) || Number.isNaN(Date.parse(`${d}T00:00:00Z`))) throw new Error("--before must be a date like 2026-10-01");
+    if (!/^\d{4}-\d\d-\d\d$/.test(d) || !isRealDate(d)) throw new Error("--before must be a date like 2026-10-01");
     where = `received_at < ${q(`${d}T00:00:00.000Z`)}`;
   }
   const t = q(tenant);
-  const stamp = q(now.toISOString());
+  // The replay window starts when the file executes, so the tombstone time is the database clock (never the time the file was
+  // generated), and the rows are pinned by this run's operation id instead of by a timestamp.
+  const stamp = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
+  const op = q(opId);
   const scope = `tenant_id = ${t} AND ${where}`;
-  // The rows are pinned by identity: statement 1 tombstones them under this run's timestamp (refreshing older tombstones), and
-  // the later statements only touch events whose key carries that timestamp, so a row ingested while the file runs, even for the
+  // The rows are pinned by identity: statement 1 tombstones them under this operation id (refreshing older tombstones), and
+  // the later statements only touch events whose key carries that id, so a row ingested while the file runs, even for the
   // same session or token, is never deleted without a tombstone.
-  const mine = `dedupe_key IN (SELECT dedupe_key FROM tombstones WHERE tenant_id = ${t} AND deleted_at = ${stamp})`;
+  const mine = `dedupe_key IN (SELECT dedupe_key FROM tombstones WHERE tenant_id = ${t} AND op_id = ${op})`;
   const sql = [
-    `INSERT INTO tombstones (tenant_id, dedupe_key, deleted_at) SELECT tenant_id, dedupe_key, ${stamp} FROM events WHERE ${scope} ON CONFLICT (tenant_id, dedupe_key) DO UPDATE SET deleted_at = excluded.deleted_at;`,
-    `INSERT INTO tenant_state (tenant_id, generation, deleted_through_seq) SELECT ${t}, 1, COALESCE(MAX(seq), 0) FROM events WHERE tenant_id = ${t} AND ${mine} ON CONFLICT (tenant_id) DO UPDATE SET deleted_through_seq = MAX(deleted_through_seq, excluded.deleted_through_seq);`,
+    `INSERT INTO tombstones (tenant_id, dedupe_key, deleted_at, op_id) SELECT tenant_id, dedupe_key, ${stamp}, ${op} FROM events WHERE ${scope} ON CONFLICT (tenant_id, dedupe_key) DO UPDATE SET deleted_at = excluded.deleted_at, op_id = excluded.op_id;`,
+    `INSERT INTO tenant_state (tenant_id, generation, deleted_through_seq, deletion_rev) SELECT ${t}, 1, MAX(seq), 1 FROM events WHERE tenant_id = ${t} AND ${mine} HAVING COUNT(*) > 0 ON CONFLICT (tenant_id) DO UPDATE SET deleted_through_seq = MAX(deleted_through_seq, excluded.deleted_through_seq), deletion_rev = deletion_rev + 1;`,
     `DELETE FROM events WHERE tenant_id = ${t} AND ${mine};`,
     `SELECT changes() AS erased_rows;`,
     "",

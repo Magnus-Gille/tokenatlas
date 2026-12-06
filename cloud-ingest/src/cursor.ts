@@ -4,15 +4,15 @@ export interface Cursor {
   tenant: string;
   generation: number;
   seq: number;
-  /** The tenant's `deleted_through_seq` when the cursor was issued: rows deleted after that are a gap, rows deleted before it are not. */
-  deleted?: number;
+  /** The tenant's `deletion_rev` when the cursor was issued: a deletion committed after that (and beyond this cursor's seq) is a gap. */
+  rev?: number;
 }
 
 const b64 = (s: string) => btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 const unb64 = (s: string) => atob(s.replace(/-/g, "+").replace(/_/g, "/"));
 
 export function encodeCursor(c: Cursor): string {
-  return b64(JSON.stringify({ t: c.tenant, g: c.generation, s: c.seq, d: c.deleted ?? 0 }));
+  return b64(JSON.stringify({ t: c.tenant, g: c.generation, s: c.seq, r: c.rev ?? 0 }));
 }
 
 /** Returns null for anything that is not a well-formed cursor. */
@@ -21,9 +21,9 @@ export function decodeCursor(text: string): Cursor | null {
     if (!/^[A-Za-z0-9_-]{1,512}$/.test(text)) return null;
     const o = JSON.parse(unb64(text));
     if (typeof o?.t !== "string" || !Number.isSafeInteger(o.g) || !Number.isSafeInteger(o.s) || o.g < 1 || o.s < 0) return null;
-    const d = o.d === undefined ? 0 : o.d;
-    if (!Number.isSafeInteger(d) || d < 0) return null;
-    return { tenant: o.t, generation: o.g, seq: o.s, deleted: d };
+    const r = o.r === undefined ? 0 : o.r;
+    if (!Number.isSafeInteger(r) || r < 0) return null;
+    return { tenant: o.t, generation: o.g, seq: o.s, rev: r };
   } catch {
     return null;
   }

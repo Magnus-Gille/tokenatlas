@@ -14,7 +14,7 @@ const daysAgo = (n: number) => new Date(NOW.getTime() - n * 86_400_000).toISOStr
 async function setup(retentionDays = 90) {
   const { db, raw } = openSqlite();
   raw.exec((await admin(["create-tenant", "--id", "t1", "--name", "test", "--retention-days", String(retentionDays)])).sql);
-  raw.exec((await admin(["create-tenant", "--id", "t2", "--name", "other", "--retention-days", "7"])).sql);
+  raw.prepare("INSERT INTO tenants (tenant_id, name, created_at, retention_days) VALUES ('t2', 'other', ?, 7)").run(NOW.toISOString()); // admin create-tenant allows only one
   const read = await admin(["mint", "--tenant", "t1", "--scope", "read", "--source", "mac", "--label", "reader"], NOW);
   raw.exec(read.sql);
   const insert = raw.prepare("INSERT INTO events (tenant_id, dedupe_key, source, session_id, rel_path, line_id, ts, received_at, token_id, content_hash, row_json) VALUES (?,?,?,?,?,?,?,?,?,?,?)");
@@ -67,8 +67,8 @@ describe("retention", () => {
   });
   it("expires tombstones after the replay window and old quota counters", async () => {
     const { raw, deps } = await setup(90);
-    raw.prepare("INSERT INTO tombstones VALUES ('t1','old','" + daysAgo(TOMBSTONE_DAYS + 1) + "')").run();
-    raw.prepare("INSERT INTO tombstones VALUES ('t1','new','" + daysAgo(TOMBSTONE_DAYS - 1) + "')").run();
+    raw.prepare("INSERT INTO tombstones (tenant_id, dedupe_key, deleted_at) VALUES ('t1','old','" + daysAgo(TOMBSTONE_DAYS + 1) + "')").run();
+    raw.prepare("INSERT INTO tombstones (tenant_id, dedupe_key, deleted_at) VALUES ('t1','new','" + daysAgo(TOMBSTONE_DAYS - 1) + "')").run();
     raw.prepare("INSERT INTO quota_day VALUES ('t1','tok1','2026-10-01',5)").run();
     raw.prepare("INSERT INTO quota_day VALUES ('t1','tok1','2026-11-21',5)").run();
     const r = await purgeExpired(deps);
@@ -87,6 +87,24 @@ describe("retention", () => {
   it("the Worker exposes a scheduled handler that runs it", async () => {
     assert.equal(typeof (worker as any).scheduled, "function");
     assert.equal(typeof scheduledHandler, "function");
+  });
+});
+
+describe("retention fairness and drain", () => {
+  it("resumes over tenants so a late tenant is not starved by early empty ones", async () => {
+    const t = await setup(90);
+    for (let i = 0; i < 60; i++) t.raw.prepare("INSERT INTO tenants (tenant_id, name, created_at, retention_days) VALUES (?, 'x', ?, 90)").run(`z${String(i).padStart(3, "0")}`, NOW.toISOString());
+    t.add("z059", daysAgo(200));
+    let deleted = 0;
+    for (let day = 0; day < 4 && !deleted; day++) deleted += (await purgeExpired(t.deps)).eventsDeleted;
+    assert.equal(deleted, 1);
+  });
+  it("drains a tombstone backlog bigger than one batch in a single run", async () => {
+    const t = await setup(90);
+    t.raw.exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 12000) INSERT INTO tombstones (tenant_id, dedupe_key, deleted_at) SELECT 't1', 'k' || i, '${daysAgo(TOMBSTONE_DAYS + 2)}' FROM n`);
+    const r = await purgeExpired(t.deps);
+    assert.equal(r.tombstonesDeleted, 12000);
+    assert.equal(count(t.raw, "SELECT count(*) FROM tombstones"), 0);
   });
 });
 
@@ -114,6 +132,17 @@ describe("erasure script", () => {
     const t = await run(["--tenant", "t1", "--session", "nope"]);
     assert.equal(count(t.raw, "SELECT count(*) FROM events WHERE tenant_id='t1'"), 3);
     assert.match(erase(["--tenant", "t1", "--session", "s1"]).sql, /SELECT changes\(\) AS erased_rows/);
+  });
+  it("the replay window starts when the erase executes, not when the SQL file was generated", async () => {
+    const t = await setup(90);
+    t.add("t1", daysAgo(5), "s1");
+    t.raw.exec(erase(["--tenant", "t1", "--session", "s1"], new Date(NOW.getTime() - 32 * 86_400_000)).sql); // a stale file
+    await purgeExpired({ db: t.db, clock: { now: () => new Date() } });
+    assert.equal(count(t.raw, "SELECT count(*) FROM tombstones"), 1);
+  });
+  it("an impossible --before date is refused instead of selecting a whole month", () => {
+    for (const d of ["2026-02-31", "2026-02-29", "2026-13-01", "2026-04-31"]) assert.throws(() => erase(["--tenant", "t1", "--before", d]), undefined, d);
+    assert.doesNotThrow(() => erase(["--tenant", "t1", "--before", "2028-02-29"]));
   });
   it("refuses unsafe or ambiguous input", () => {
     for (const args of [["--tenant", "t1"], ["--tenant", "t1", "--session", "a", "--before", "2026-01-01"], ["--tenant", "t1", "--session", "a'; DROP TABLE events;--"],
@@ -161,6 +190,15 @@ describe("pulling after deletions", () => {
     t.raw.exec(erase(["--tenant", "t1", "--session", "s1"], NOW).sql);
     t.add("t1", daysAgo(5), "s9");
     assert.equal((await pull(t, early)).status, 410);
+  });
+  it("a second deletion below the previous maximum still invalidates an earlier cursor", async () => {
+    const t = await setup(90);
+    for (const sess of ["s1", "s1", "s3", "s4", "s4", "s6"]) t.add("t1", daysAgo(5), sess);
+    t.raw.exec(erase(["--tenant", "t1", "--session", "s6"], NOW).sql);
+    const cursor = (await pull(t)).next; // seq 2 under the first deletion
+    assert.equal((await pull(t, cursor)).status, 200);
+    t.raw.exec(erase(["--tenant", "t1", "--session", "s3"], NOW).sql);
+    assert.equal((await pull(t, cursor)).status, 410);
   });
   it("an empty tenant after retention gives a cursor that keeps working", async () => {
     const t = await setup(90);

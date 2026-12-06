@@ -17,6 +17,9 @@ function need(values: Record<string, unknown>, key: string, re: RegExp): string 
   if (typeof v !== "string" || !re.test(v)) throw new Error(`--${key} is missing or has characters outside ${re}`);
   return v;
 }
+// `wrangler d1 execute --file` returns only import statistics and discards SELECT results, so a refused operation must make the
+// file itself fail: abs() of the smallest integer raises "integer overflow" in SQLite/D1, which aborts the import with an error.
+const FAIL_IF = (cond: string) => `SELECT abs(-9223372036854775808) WHERE ${cond};`;
 const q = (s: string) => `'${s.replace(/'/g, "''")}'`;
 
 export async function run(argv: string[], now = new Date()): Promise<{ sql: string; secret?: string }> {
@@ -31,7 +34,15 @@ export async function run(argv: string[], now = new Date()): Promise<{ sql: stri
       const days = Number(values["retention-days"] ?? 90);
       if (!Number.isInteger(days) || days < 1 || days > 3650) throw new Error("--retention-days must be 1..3650");
       const id = need(values, "id", ID);
-      return { sql: `INSERT INTO tenants (tenant_id, name, created_at, retention_days) VALUES (${q(id)}, ${q(need(values, "name", TEXT))}, ${q(ts)}, ${days});\nINSERT INTO tenant_state (tenant_id) VALUES (${q(id)}) ON CONFLICT (tenant_id) DO NOTHING;\n` };
+      // Single tenant only: events.seq is one database-wide AUTOINCREMENT that every pull envelope exposes, so a second tenant
+      // would see gaps caused by the first (design requires tenant-local sequencing before then). The guard is atomic with the insert.
+      const name = q(need(values, "name", TEXT)), tid = q(id);
+      return { sql: [
+        `INSERT INTO tenants (tenant_id, name, created_at, retention_days) SELECT ${tid}, ${name}, ${q(ts)}, ${days} WHERE NOT EXISTS (SELECT 1 FROM tenants);`,
+        FAIL_IF("changes() = 0"), // already provisioned: refuse loudly
+        `INSERT INTO tenant_state (tenant_id) VALUES (${tid}) ON CONFLICT (tenant_id) DO NOTHING;`,
+        "",
+      ].join("\n") };
     }
     case "mint": {
       const scope = need(values, "scope", /^(ingest|read)$/) as Scope;
@@ -41,8 +52,11 @@ export async function run(argv: string[], now = new Date()): Promise<{ sql: stri
       const sql = `INSERT INTO tokens (token_id, tenant_id, secret_sha256, scope, source, label, daily_row_cap, created_at) VALUES (${q(t.tokenId)}, ${q(need(values, "tenant", ID))}, ${q(t.secretSha256)}, ${q(scope)}, ${q(need(values, "source", ID))}, ${q(need(values, "label", TEXT))}, ${cap}, ${q(ts)});\n`;
       return { sql, secret: t.token };
     }
-    case "revoke":
-      return { sql: `UPDATE tokens SET revoked_at = ${q(ts)} WHERE token_id = ${q(need(values, "token-id", /^[a-z0-9]{8,32}$/))} AND revoked_at IS NULL;\nSELECT CASE WHEN changes() = 0 THEN 'NO TOKEN REVOKED: unknown id or already revoked' ELSE 'revoked' END AS result;\n` };
+    case "revoke": {
+      const id = q(need(values, "token-id", /^[a-z0-9]{8,32}$/));
+      // fails the executed file when no token was revoked now (unknown id, or already revoked)
+      return { sql: `UPDATE tokens SET revoked_at = ${q(ts)} WHERE token_id = ${id} AND revoked_at IS NULL;\n${FAIL_IF("changes() = 0")}\n` };
+    }
     default:
       throw new Error("usage: tokens.ts create-tenant|mint|revoke (see the header of this file)");
   }

@@ -10,8 +10,11 @@ operator CLI (SQL on stdout, a minted token once on stderr, strict value pattern
 cd cloud-ingest
 npm test                                              # unit tests + the contract suite against the reference implementation
 node contract/run.ts --local                          # same suite, standalone
-node contract/run.ts --url https://ingest.example --ingest-token tka_ingest_... --read-token tka_read_...
+TOKENATLAS_CONTRACT_INGEST_TOKEN=... TOKENATLAS_CONTRACT_READ_TOKEN=... node contract/run.ts --url https://ingest.example
 ```
+
+Tokens are accepted only from the environment (fill them from your secret store; command-line arguments are visible to every
+local process and end up in shell history). The runner refuses a non-HTTPS target except on loopback.
 
 The contract suite (`contract/suite.ts`) is black-box HTTP and uses a fresh session id per run, so it can be pointed at any
 deployment (Cloudflare now, AWS later) with a staging tenant's tokens. Fixtures in `fixtures/` are produced by the
@@ -28,15 +31,20 @@ node admin/tokens.ts mint --tenant <id> --scope ingest --source <env-label> --la
 node admin/tokens.ts mint --tenant <id> --scope read --source mac --label "<text>" > r.sql
 wrangler d1 execute tokenatlas-ingest --remote --file t.sql   # then i.sql, r.sql
 wrangler deploy
-node contract/run.ts --url https://<worker> --ingest-token ... --read-token ...   # staging tenant
+# staging tenant; tokens come from the secret store via the environment, never as arguments:
+TOKENATLAS_CONTRACT_INGEST_TOKEN=... TOKENATLAS_CONTRACT_READ_TOKEN=... node contract/run.ts --url https://<worker>
 ```
 
 No route or custom domain is configured and `workers_dev = false`, so a first deploy is unreachable until the owner decides how to expose it (design section 11 asks for a custom domain from day one; that is a DNS decision). For a throwaway staging deploy set `workers_dev = true`.
 The same suite passes against the real runtime locally: `wrangler d1 migrations apply tokenatlas-ingest --local`, seed with the
-admin CLI and `wrangler d1 execute ... --local --file`, `wrangler dev --local`, then `node contract/run.ts --url http://localhost:8787 ...`.
+admin CLI and `wrangler d1 execute ... --local --file`, `wrangler dev --local`, then `node contract/run.ts --url http://localhost:8787` (tokens in the environment).
 Rate limiting in front of the Worker (design section 4) is a Cloudflare dashboard rule and is not part of this directory.
 
-Deviations from the design text, all in `migrations/sqlite/0001_init.sql`: `tokens.source` (the namespace bound into dedupe
+Single tenant: `events.seq` is one database-wide sequence that pull envelopes expose, so `create-tenant` refuses to provision a
+second tenant (the generated file fails with an error) until tenant-local sequencing exists. `revoke` likewise fails the executed
+file when no token was revoked (unknown or already-revoked id), because `wrangler d1 execute --file` discards SELECT results.
+
+Deviations from the design text, in `migrations/sqlite/0001_init.sql` and `0002_review_fixes.sql` (ingest write id, deletion revision, erase operation id, retention cursor): `tokens.source` (the namespace bound into dedupe
 keys) and `tokens.daily_row_cap`, `events.content_hash` (for `duplicate` vs `conflict`).
 
 Behaviour worth knowing:
@@ -55,9 +63,12 @@ Postgres port needs a lock for tombstone-vs-insert and the `json_each` dialect c
 - `src/retention.ts` + the Worker's `scheduled` handler (`[triggers] crons` in `wrangler.toml`, 03:17 UTC daily) delete events whose
   `received_at` is older than the tenant's `retention_days`. Each batch of up to 500 rows is one transaction: tombstones, the
   `deleted_through_seq` marker (cursors behind it answer 410 and re-pull) and the delete. At most 20 batches per tenant per run;
-  the next day continues (the whole run is capped at 36 database calls so it fits a Worker invocation). Pull cursors carry the
-  deletion marker they were issued under, so only a cursor that predates a deletion gets 410; a re-pull from zero is never wedged by one. Tombstones expire after 30 days, quota counters after 14. Only counts are logged.
+  the next day continues (the whole run is capped at 36 database calls so it fits a Worker invocation). Retention visits tenants in
+  stable order from a persisted cursor (`job_state`), so a run that ends early resumes where it stopped, and tombstone cleanup drains
+  up to 30,000 expired rows per run. Pull cursors carry the tenant's deletion revision (`deletion_rev`, advanced by every committed
+  deletion); a cursor that predates a deletion beyond its position gets 410, and a page is re-read if a deletion lands while it is
+  being read, so a re-pull from zero is never wedged by one. Tombstones expire after 30 days, quota counters after 14. Only counts are logged.
 - `node admin/erase.ts --tenant <id> (--session <id> | --token-id <id> | --before YYYY-MM-DD)` prints SQL for
-  `wrangler d1 execute`; the last statement reports the erased row count. Export is `GET /v1/events`.
+  `wrangler d1 execute`; the last statement selects the erased row count (note: `wrangler d1 execute --file` discards SELECT results, so verify with a count query). The tombstone time is the database clock at execution, so a stale file does not shorten the replay window. Export is `GET /v1/events`.
 - The cron is configuration only: nothing is deployed by CI, and the trigger starts running when the Worker is deployed.
 - Privacy notice draft: `docs/privacy-cloud-ingest.md`.
