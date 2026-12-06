@@ -85,6 +85,11 @@ repo hook did not fire in TOKEN-206). `SessionStart` and `SessionEnd` also flush
   zero-byte queue is rebound automatically; any other read error keeps the binding. `SessionEnd` keeps rescanning until the
   settle window closes (so a half-written line completed late is caught); its `WARNING.txt` entry about stranded queues is
   removed once they are sendable again.
+- An unbound queue never inherits a binding: a drained one loses a leftover `.dest`, one with a backlog is skipped for
+  `<session>_unbound2` and so on. When a queue stays busy, the unread transcript range is deferred to that destination
+  (`<session>.defer`); a hook under another URL/token does not read the session until the first one is back, with a
+  `WARNING.txt` note (`TOKENATLAS_CLOUD_REBIND=1` overrides). If the shared state cannot be locked after a `429`/`503`, the
+  `Retry-After` deadline is kept in `retry_until.<destination>` and read by the next hook.
 - The state directory is created `0700` and its files `0600`. A `401/403` or `426` turns sending off (`<state>/WARNING.txt`) until the token or the script
   changes. All of it is kept in `<state>/send-state.json`, together with how many rows each session still has queued.
 - The hook never exits non-zero and stays inside a 4.5 s budget of the 5 s limit.

@@ -803,6 +803,115 @@ class CloudSendTest(unittest.TestCase):
         cloud_digest.run({**self.payload, "hook_event_name": "SessionEnd"}, self.state)
         self.assertEqual(len(self.server.requests), 0)
 
+    # --- fourth review round ---------------------------------------------------------------------------------------------
+
+    def test_an_unbound_row_never_inherits_a_binding(self):
+        self.state.mkdir()
+        (self.state / "s1_unbound.pending.jsonl").write_text("")  # an adopted queue, drained
+        (self.state / "s1_unbound.dest").write_text("old-destination")
+        cloud_digest.run(self.payload, self.state)  # no URL
+        self.assertFalse((self.state / "s1_unbound.dest").exists())
+        self.assertEqual(len((self.state / "s1_unbound.pending.jsonl").read_text().splitlines()), 3)
+
+    def test_an_unbound_row_skips_a_bound_queue_that_still_has_a_backlog(self):
+        self.seed("s1_unbound", "old-destination")
+        cloud_digest.run(self.payload, self.state)
+        self.assertEqual((self.state / "s1_unbound.dest").read_text(), "old-destination")
+        self.assertEqual(len((self.state / "s1_unbound.pending.jsonl").read_text().splitlines()), 1)
+        self.assertEqual(len((self.state / "s1_unbound2.pending.jsonl").read_text().splitlines()), 3)
+        self.assertFalse((self.state / "s1_unbound2.dest").exists())
+
+    def test_a_checkpoint_from_before_the_hashed_field_survives_the_upgrade(self):
+        import hashlib
+        import os
+        write(self.transcript, [user("u1", "2026-11-20T10:00:00Z", "hi")])
+        size = self.transcript.stat().st_size
+        self.state.mkdir()
+        name = f"s1.{hashlib.sha256(b'').hexdigest()[:8]}.offset"
+        (self.state / name).write_text(json.dumps({"offset": size, "head": cloud_digest._head(self.transcript, min(size, 512))}))
+        self.serve([(429, {}, {"Retry-After": "600"})])
+        with self.transcript.open("a") as fh:
+            fh.write(json.dumps(user("u2", "2026-11-20T10:00:01Z", "again")) + "\n")
+        cloud_digest.run(self.payload, self.state)
+        self.assertEqual([json.loads(l)["uuid"] for l in self.queue()], ["u2"])
+
+    def test_a_deferred_range_is_not_read_for_another_destination(self):
+        import fcntl
+        import os
+        self.serve([(429, {}, {"Retry-After": "600"})])
+        cloud_digest.run(self.payload, self.state)  # destination A holds the first three rows
+        write(self.transcript, ROWS + [assistant("a3", "2026-11-20T10:00:11Z", "req3")])
+        old = cloud_digest.BUDGET
+        cloud_digest.BUDGET = 1.5
+        self.addCleanup(setattr, cloud_digest, "BUDGET", old)
+        os.environ["TOKENATLAS_CLOUD_TOKEN"] = "tka_x_y_b"
+        self.serve([])
+        alt_b = f"s1_{self.dest(token='tka_x_y_b')[:8]}"
+        with (self.state / f"{alt_b}.qlock").open("w") as held:  # destination B's queue is busy: the range is deferred
+            fcntl.flock(held, fcntl.LOCK_EX)
+            self.assertEqual(cloud_digest.run(self.payload, self.state), 0)
+        os.environ["TOKENATLAS_CLOUD_TOKEN"] = "tka_x_y_c"  # then destination C must not take that range
+        self.assertEqual(cloud_digest.run(self.payload, self.state), 0)
+        self.assertFalse((self.state / f"s1_{self.dest(token='tka_x_y_c')[:8]}.pending.jsonl").exists())
+        self.assertIn("deferred", (self.state / "WARNING.txt").read_text())
+        os.environ["TOKENATLAS_CLOUD_TOKEN"] = "tka_x_y_b"  # B comes back and gets it
+        self.assertEqual(cloud_digest.run(self.payload, self.state), 1)
+
+    def test_the_checkpoint_comes_from_the_transcript_that_was_read(self):
+        real = cloud_digest._head
+        cloud_digest._head = lambda *a, **k: (_ for _ in ()).throw(AssertionError("the path was opened again"))
+        self.addCleanup(setattr, cloud_digest, "_head", real)
+        self.assertEqual(cloud_digest.run(self.payload, self.state), 3)
+
+    def test_an_unchanged_empty_queue_does_not_rewrite_the_state(self):
+        self.serve([])
+        self.seed("old", self.dest())
+        (self.state / "old.pending.jsonl").write_text("")
+        (self.state / "send-state.json").write_text(json.dumps({"queued": {"old": 0}}))
+        calls = []
+        real = cloud_digest._save_send_state
+        cloud_digest._save_send_state = lambda *a, **k: calls.append(a) or real(*a, **k)
+        self.addCleanup(setattr, cloud_digest, "_save_send_state", real)
+        cloud_digest.run(self.start, self.state)
+        self.assertEqual(calls, [])
+
+    def test_state_waits_stop_at_the_hook_deadline(self):
+        import fcntl
+        self.state.mkdir()
+        cloud_digest._hook_deadline = time.monotonic() + 0.2
+        self.addCleanup(setattr, cloud_digest, "_hook_deadline", None)
+        with (self.state / ".state.lock").open("w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            start = time.monotonic()
+            cloud_digest._save_send_state(self.state, {"quarantined": 1}, {}, "x")
+        self.assertLess(time.monotonic() - start, 0.7)
+
+    def test_a_failed_state_update_keeps_the_warning(self):
+        import fcntl
+        self.state.mkdir()
+        (self.state / "WARNING.txt").write_text(cloud_digest.STRANDED_NOTE + ": 1 queue(s)\n")
+        old = cloud_digest.STATE_LOCK_WAIT
+        cloud_digest.STATE_LOCK_WAIT = 0.1
+        self.addCleanup(setattr, cloud_digest, "STATE_LOCK_WAIT", old)
+        with (self.state / ".state.lock").open("w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            cloud_digest._report_stranded(self.state, {}, ["x"])
+        self.assertTrue((self.state / "WARNING.txt").exists())
+
+    def test_retry_after_is_kept_per_destination_when_the_state_lock_is_busy(self):
+        import fcntl
+        old = cloud_digest.STATE_LOCK_WAIT
+        cloud_digest.STATE_LOCK_WAIT = 0.1
+        self.addCleanup(setattr, cloud_digest, "STATE_LOCK_WAIT", old)
+        self.serve([(429, {}, {"Retry-After": "600"})])
+        self.state.mkdir()
+        with (self.state / ".state.lock").open("w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            cloud_digest.run(self.payload, self.state)
+        self.assertTrue((self.state / f"retry_until.{self.dest()}").exists())
+        cloud_digest.run({**self.payload, "hook_event_name": "SessionEnd"}, self.state)
+        self.assertEqual(len(self.server.requests), 1)
+
     def test_stranded_queues_are_reported_in_one_state_update(self):
         self.seed("a", "other-1")
         self.seed("b", "other-2")

@@ -35,6 +35,7 @@ except ImportError:  # Windows: no lock, the hook is not meant to run there
     fcntl = None
 
 STATE_LOCK_WAIT = 1.0
+_hook_deadline: float | None = None  # monotonic: the one deadline of the running hook, for every wait on shared state
 STRANDED_NOTE = "queues not sent (another destination or unbound)"
 STATE = Path(os.environ.get("TOKENATLAS_CLOUD_STATE", Path.home() / ".cache" / "tokenatlas-cloud"))
 ROW_KEYS = ("uuid", "timestamp", "sessionId", "requestId", "cwd", "entrypoint", "version", "effort", "gitBranch",
@@ -143,9 +144,17 @@ def digest_row(row: object) -> dict | None:
 
 def new_digest(transcript: Path, offset: int) -> tuple[list[dict], int]:
     """Digest rows from complete lines after ``offset`` and the new offset (a half-written last line is left for later)."""
+    return _scan(transcript, offset)[:2]
+
+
+def _scan(transcript: Path, offset: int) -> tuple[list[dict], int, str, int]:
+    """new_digest plus the checkpoint hash and the number of leading bytes it covers, taken from the same open file."""
     with transcript.open("rb") as fh:
         fh.seek(offset)
         data = fh.read()
+        hashed = min(512, offset + data.rfind(b"\n") + 1)
+        fh.seek(0)
+        head = hashlib.sha256(fh.read(hashed)).hexdigest()[:16]
     complete = data[: data.rfind(b"\n") + 1]
     rows = []
     for line in complete.splitlines():
@@ -155,7 +164,7 @@ def new_digest(transcript: Path, offset: int) -> tuple[list[dict], int]:
             continue
         if digest:
             rows.append(digest)
-    return rows, offset + len(complete)
+    return rows, offset + len(complete), head, hashed
 
 
 import time
@@ -245,7 +254,7 @@ def _read_offset(file: Path, transcript: Path) -> int:
     try:
         saved = json.loads(file.read_text())
         offset, head = int(saved["offset"]), saved["head"]
-        hashed = int(saved.get("hashed", 512))  # how many leading bytes the checkpoint covers (older files: 512)
+        hashed = int(saved.get("hashed", min(offset, 512)))  # leading bytes covered; older checkpoints hashed min(offset, 512)
     except (OSError, ValueError, KeyError, TypeError):
         return 0
     if offset > transcript.stat().st_size or head != _head(transcript, hashed):
@@ -263,26 +272,30 @@ def _load_send_state(state: Path) -> dict:
         return {}
 
 
-def _mutate_state(state: Path, change) -> None:
-    """Apply ``change(now)`` to the send-state file as it is now, under the state lock (waited for at most a second)."""
+def _mutate_state(state: Path, change) -> bool:
+    """Apply ``change(now)`` to the send-state file as it is now, under the state lock (waited for at most a second and
+    never past the hook's deadline). True when the update was written."""
     try:
         with (state / ".state.lock").open("w") as lock:  # a dot name no session id can have
             end = time.monotonic() + STATE_LOCK_WAIT
+            if _hook_deadline is not None:
+                end = min(end, _hook_deadline)
             while fcntl:
                 try:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     break
                 except OSError:
                     if time.monotonic() >= end:
-                        return
+                        return False
                     time.sleep(0.02)
             now = _load_send_state(state)
             change(now)
             tmp = state / f"send-state.json.{os.getpid()}.tmp"
             tmp.write_text(json.dumps(now, separators=(",", ":")))
             os.replace(tmp, state / "send-state.json")
+        return True
     except OSError:
-        pass
+        return False
 
 
 def _retry_floor(send: dict) -> float:
@@ -297,7 +310,7 @@ def _retry_map(send: dict) -> dict:
     return value if isinstance(value, dict) else {}  # an older state file held one number
 
 
-def _save_send_state(state: Path, data: dict, before: dict, session: str) -> None:
+def _save_send_state(state: Path, data: dict, before: dict, session: str) -> bool:
     """Merge this hook's changes into the file as it is now: sessions share it, each only owns what it changed."""
     def change(now: dict) -> None:
         for key in ("backoff_until", "failures", "disabled_for", "last_ok"):
@@ -320,20 +333,7 @@ def _save_send_state(state: Path, data: dict, before: dict, session: str) -> Non
         if session in data.get("queued", {}):
             now.setdefault("queued", {})[session] = data["queued"][session]
 
-    _mutate_state(state, change)
-
-
-def _note_stranded(state: Path, name: str, rows: int | None) -> None:
-    """Record (or, with None, clear) a queue left unsent because it is bound to another destination."""
-    def change(now: dict) -> None:
-        stranded = now.setdefault("stranded", {})
-        if rows is None:
-            stranded.pop(name, None)
-        else:
-            stranded[name] = rows
-            now.setdefault("queued", {})[name] = rows
-
-    _mutate_state(state, change)
+    return _mutate_state(state, change)
 
 
 def _dest_tag(url: str, token: str) -> str:
@@ -415,6 +415,14 @@ def _with_session(line: bytes, session: str) -> bytes:
     return line
 
 
+def _retry_file(state: Path, tag: str) -> float:
+    """The Retry-After deadline kept in retry_until.<tag> when the shared state could not be updated."""
+    try:
+        return float((state / f"retry_until.{tag}").read_text())
+    except (OSError, ValueError):
+        return 0.0
+
+
 def _send_queue(pending: Path, session: str, url: str, token: str, state: Path, deadline: float, last_chance: bool = False) -> None:
     """Send what is queued, within the time budget. Per-line receipts decide what leaves the queue (design section 7)."""
     send = _load_send_state(state)
@@ -425,7 +433,7 @@ def _send_queue(pending: Path, session: str, url: str, token: str, state: Path, 
     try:
         if send.get("disabled_for") in (_token_tag(token), f"426:{CLIENT_PROTOCOL}"):
             return  # the token (or this client) was refused; nothing changes until the token or the script does
-        if time.time() < max(float(_retry_map(send).get(tag, 0)), _retry_floor(send)):
+        if time.time() < max(float(_retry_map(send).get(tag, 0)), _retry_floor(send), _retry_file(state, tag)):
             return  # this destination named a time: even the container's last chance waits for it
         if time.time() < float(send.get("backoff_until", 0)) and not last_chance:
             return  # SessionEnd is the container's last chance, so it tries anyway
@@ -488,7 +496,13 @@ def _send_queue(pending: Path, session: str, url: str, token: str, state: Path, 
                 break
     finally:
         send.setdefault("queued", {})[session] = len(lines)  # what a reclaimed container would lose, early returns included
-        _save_send_state(state, send, before, session)
+        if send != before and not _save_send_state(state, send, before, session):
+            mine, theirs = _retry_map(send).get(tag), _retry_map(before).get(tag)
+            if mine and mine != theirs:  # the shared state is busy: keep the server's deadline where the next hook reads it
+                try:
+                    (state / f"retry_until.{tag}").write_text(str(mine))
+                except OSError:
+                    pass
 
 
 def _sizes(transcript: Path) -> dict:
@@ -518,7 +532,7 @@ def _digest_session(transcript: Path, session: str, state: Path, wait: float, de
             if deadline is not None and time.monotonic() > deadline:
                 return total  # offsets are saved per file: the next hook carries on from here
             offset_file = state / f"{session}.{hashlib.sha256(relative.encode()).hexdigest()[:8]}.offset"
-            rows, offset = new_digest(file, _read_offset(offset_file, file))
+            rows, offset, head, hashed = _scan(file, _read_offset(offset_file, file))
             if rows:
                 spool = state / "projects" / project / (f"{session}.jsonl" if not relative else f"{session}/{relative}")
                 spool.parent.mkdir(parents=True, exist_ok=True)
@@ -526,8 +540,7 @@ def _digest_session(transcript: Path, session: str, state: Path, wait: float, de
                     fh.write("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows))
                 with pending.open("a") as fh:
                     fh.write("".join(json.dumps({**r, "session": session, "_path": relative}, separators=(",", ":")) + "\n" for r in rows))
-            hashed = min(512, offset)  # only bytes already read: appends to a short file must not look like a rewrite
-            offset_file.write_text(json.dumps({"offset": offset, "head": _head(file, hashed), "hashed": hashed}))
+            offset_file.write_text(json.dumps({"offset": offset, "head": head, "hashed": hashed}))
             total += len(rows)
         # The transcript can lag the hook: give the last usage row a moment to land (always at SessionEnd).
         if wait <= 0 or (not final and (attempt or total)) or not _grew(transcript, settle_end, seen):
@@ -636,7 +649,8 @@ def _report_stranded(state: Path, stranded: dict, cleared: list) -> None:
 
     if not stranded and not cleared:
         return
-    _mutate_state(state, change)
+    if not _mutate_state(state, change):
+        return  # the update did not land: keep the existing warning as it is
     if remaining:
         _warn(state, f"{STRANDED_NOTE}: {len(remaining)} queue(s) ({', '.join(sorted(remaining))[:200]}); "
                      "TOKENATLAS_CLOUD_REBIND=1 sends them with the current settings after a token rotation, "
@@ -649,6 +663,47 @@ def _report_stranded(state: Path, stranded: dict, cleared: list) -> None:
             pass
 
 
+def _select_unbound(state: Path, session: str, until: float, stack) -> str | None:
+    """Lock the first unbound queue that carries no binding. A drained queue loses a leftover binding; one that still
+    holds a backlog keeps it and the rows go to the next name, so an unbound row never inherits a binding."""
+    for name in [f"{session[:48]}_unbound"] + [f"{session[:48]}_unbound{i}" for i in range(2, 10)]:
+        lock = _qlocked(state, name, until)
+        if lock is None:
+            return None
+        try:
+            bound = (state / f"{name}.dest").exists()
+            size = (state / f"{name}.pending.jsonl").stat().st_size if (state / f"{name}.pending.jsonl").exists() else 0
+            if bound and size == 0:
+                (state / f"{name}.dest").unlink()
+                bound = False
+            if not bound:
+                stack.enter_context(lock)
+                return name
+        except OSError:
+            lock.close()
+            return None
+        lock.close()
+    return None
+
+
+def _deferred_owner(state: Path, session: str) -> str | None:
+    try:
+        return (state / f"{session}.defer").read_text().strip() or None
+    except OSError:
+        return None
+
+
+def _set_deferred(state: Path, session: str, tag: str | None) -> None:
+    """Remember which destination owns the unread range when its queue was busy; None once the range is read."""
+    try:
+        if tag is None:
+            (state / f"{session}.defer").unlink(missing_ok=True)
+        else:
+            (state / f"{session}.defer").write_text(tag)
+    except OSError:
+        pass
+
+
 def _select_queue(state: Path, session: str, url: str, token: str, until: float, stack) -> str | None:
     """Pick (and lock, on stack) the queue this hook may append to, before anything is read or appended.
 
@@ -656,7 +711,7 @@ def _select_queue(state: Path, session: str, url: str, token: str, until: float,
     when that still holds a backlog for another destination, to a queue of their own (the backlog is never relabelled).
     None when a queue is busy or cannot be claimed: nothing is appended and offsets stay, the next hook retries."""
     if not url:
-        names = [f"{session[:48]}_unbound"]
+        return _select_unbound(state, session, until, stack)
     else:
         names = [session, f"{session[:48]}_{_dest_tag(url, token)[:8]}"]
     stranded = {}
@@ -683,10 +738,12 @@ def run(payload: dict, state: Path = STATE) -> int:
         return _run(payload, state)
     finally:
         os.umask(old)
+        globals()["_hook_deadline"] = None
 
 
 def _run(payload: dict, state: Path) -> int:
-    deadline = time.monotonic() + BUDGET
+    global _hook_deadline
+    deadline = _hook_deadline = time.monotonic() + BUDGET
     event = payload.get("hook_event_name")
     transcript = Path(payload.get("transcript_path") or "")
     session = str(payload.get("session_id") or transcript.stem)
@@ -703,7 +760,15 @@ def _run(payload: dict, state: Path) -> int:
             handled = True
             with lock, contextlib.ExitStack() as held:
                 wait = float(os.getenv("TOKENATLAS_CATCHUP_SECONDS", "1.0")) if event in ("Stop", "SessionEnd") else 0.0
-                name = _select_queue(state, session, url or "", token, deadline - 1.0, held)
+                tag = _dest_tag(url, token) if url else "unbound"
+                owner = _deferred_owner(state, session)
+                if owner and owner != tag and os.getenv("TOKENATLAS_CLOUD_REBIND") != "1":
+                    name = None  # an earlier hook left this range for another destination: do not read it into this one
+                    _warn(state, f"session {session}: unread transcript range deferred for another destination; "
+                                 "it is read when that URL/token is back (TOKENATLAS_CLOUD_REBIND=1 overrides)")
+                else:
+                    name = _select_queue(state, session, url or "", token, deadline - 1.0, held)
+                    _set_deferred(state, session, tag if name is None else None)
                 if name:  # the queue is locked and claimed before anything is read or appended
                     pending = state / f"{name}.pending.jsonl"
                     total = _digest_session(transcript, session, state, min(wait, max(0.0, deadline - time.monotonic() - 2.0)),
