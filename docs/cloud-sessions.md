@@ -42,14 +42,17 @@ record grain is needed: a `cloud` source can be one more Claude root deduplicate
 
 ## Hook configuration for the build ticket
 
+User-level `~/.claude/settings.json` (a committed repo hook did not fire in TOKEN-206), all three events:
+
 ```json
-{"hooks": {"Stop": [{"hooks": [{"type": "command",
-  "command": "python3 \"$CLAUDE_PROJECT_DIR/scripts/cloud_digest.py\"", "timeout": 5}]}]}}
+{"hooks": {
+  "Stop":         [{"hooks": [{"type": "command", "command": "python3 \"$HOME/.claude/tokenatlas/cloud_digest.py\"", "timeout": 5}]}],
+  "SessionStart": [{"hooks": [{"type": "command", "command": "python3 \"$HOME/.claude/tokenatlas/cloud_digest.py\"", "timeout": 5}]}],
+  "SessionEnd":   [{"hooks": [{"type": "command", "command": "python3 \"$HOME/.claude/tokenatlas/cloud_digest.py\"", "timeout": 5}]}]}}
 ```
 
-Every repo that runs cloud sessions needs this file (user-level hooks do not carry over), and the script must be
-available there: vendor `scripts/cloud_digest.py` into the repo (it is not part of the PyPI package), or fetch it in the
-environment's setup script.
+Install `scripts/cloud_digest.py` at `~/.claude/tokenatlas/cloud_digest.py` (it is not part of the PyPI package), for
+example by fetching it in the environment's setup script, which also has to put the settings file in place.
 
 ## Sending to the ingest service (TOKEN-209)
 
@@ -63,8 +66,12 @@ repo hook did not fire in TOKEN-206). `SessionStart` and `SessionEnd` also flush
 - Rows leave the queue only on a per-line receipt of `accepted` or `duplicate`. `conflict`, `rejected`,
   `row_too_large` and `suppressed` are moved to `<state>/quarantine.jsonl` (capped at 1 MB) and counted;
   `quota` and anything unknown stay queued with a 5-minute back-off.
-- `413` halves the batch, then quarantines a single row. `429` honours `Retry-After`; 5xx and timeouts back off
-  (30 s doubling to 1 h). A `401/403` or `426` turns sending off (`<state>/WARNING.txt`) until the token or the script
+- A queue is bound to its ingest destination (URL plus token, `<session>.dest`). `SessionStart`/`SessionEnd` sweep only queues
+  bound to the current destination; queues without a binding (left by the first hook version) need
+  `TOKENATLAS_CLOUD_ADOPT_LEGACY=1`. Old rows missing `session` get it from the queue name. A receipt must carry exactly one
+  result per line number, else the whole batch stays queued.
+- `413` halves the batch, then quarantines a single row. `429`/`503` honour `Retry-After` (seconds or HTTP-date, up to 24 h) as
+  `retry_until`, which even `SessionEnd` respects; other failures back off (30 s doubling to 1 h). A `401/403` or `426` turns sending off (`<state>/WARNING.txt`) until the token or the script
   changes. All of it is kept in `<state>/send-state.json`, together with how many rows each session still has queued.
 - The hook never exits non-zero and stays inside a 4.5 s budget of the 5 s limit.
 
