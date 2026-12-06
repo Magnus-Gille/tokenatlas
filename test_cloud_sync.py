@@ -464,12 +464,27 @@ class CloudSyncTest(unittest.TestCase):
 
     def test_report_redaction_covers_every_cloud_directory_name(self):
         err = ["/x/cloud/projects/cloud/secret-id.jsonl: boom"]
-        for root in ("/x/cloud/projects", "/x/cloud-0123456789abcdef01234567/projects", "/x/cloud-demo_one.db/projects"):
+        for root in ("/x/cloud/projects", "/x/cloud-0123456789abcdef01234567/projects", "/x/cloud-demo_one.db/projects",
+                     "/x/cloud/projects/cloud", "/x/cloud-demo_one.db/projects/cloud/sub"):
             out = cloud_sync.redact_imports([{"root": root, "errors": list(err)}])
             self.assertNotIn("secret-id", json.dumps(out), root)
         for root in ("/home/me/.claude/projects", "/work/cloud-team/local-logs", "/work/cloudflare/projects/x", "/work/cloud-team/local-logs/projects/y"):
             local = [{"root": root, "errors": list(err)}]
             self.assertEqual(cloud_sync.redact_imports(local), local, root)
+
+    def test_a_windows_reparse_point_is_refused_like_a_symlink(self):
+        import types
+        junction = types.SimpleNamespace(st_mode=0o40700, st_uid=getattr(os, "geteuid", lambda: 0)(), st_file_attributes=0x400)
+        with mock.patch.object(cloud_sync.os, "lstat", return_value=junction):
+            with self.assertRaises(PermissionError):
+                cloud_sync._private_dir(self.tmp / "junction")
+
+    def test_concurrent_empty_pulls_never_move_the_timestamps_back(self):
+        self.serve()
+        cloud_sync.pull(self.db, now=5000)  # the later-started pull commits first
+        self.assertEqual((self.state("last_pull_at"), self.state("caught_up_at")), ("5000", "5000"))
+        cloud_sync.pull(self.db, now=1000)  # an earlier-started one commits afterwards
+        self.assertEqual((self.state("last_pull_at"), self.state("caught_up_at")), ("5000", "5000"))
 
     def test_flush_counts_only_what_it_published(self):
         self.serve()

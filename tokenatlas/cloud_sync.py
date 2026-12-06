@@ -220,8 +220,8 @@ def _private_dir(path):
             if os.name != "nt":
                 os.chmod(path, 0o700)  # the umask cannot widen 0700, but be explicit
             return
-    if not stat.S_ISDIR(st.st_mode):
-        raise PermissionError(errno.EPERM, f"{path} is a symlink or not a directory")
+    if not stat.S_ISDIR(st.st_mode) or getattr(st, "st_file_attributes", 0) & 0x400:  # 0x400: a Windows reparse point (junction, mount point)
+        raise PermissionError(errno.EPERM, f"{path} is a symlink, a reparse point or not a directory")
     if os.name == "nt":  # no POSIX owner or mode there; the profile's ACLs apply (history.py makes the same exception)
         return
     if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
@@ -287,6 +287,16 @@ def _state(c, key, default=None):
 
 def _set(c, key, value):
     c.execute("INSERT INTO state VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, str(value)))
+
+
+def _set_max(c, key, value):
+    stored = _state(c, key)
+    try:
+        keep = stored is not None and float(stored) >= float(value)
+    except ValueError:
+        keep = False
+    if not keep:
+        _set(c, key, value)
 
 
 def _ts(value):
@@ -480,12 +490,12 @@ def pull(db, now=None):
                         touched.add(env["session_id"])
                 if next_cursor:
                     _set(c, "cursor", next_cursor)
-                _set(c, "last_pull_at", int(now))
+                _set_max(c, "last_pull_at", int(now))  # concurrent pullers may commit out of start order: the stamps never move back
                 if lines:
                     _set(c, "caught_up", 0)  # rows arrived: the tail may still be on the server until a later pull sees an empty page
                 else:
                     _set(c, "caught_up", 1)
-                    _set(c, "caught_up_at", int(now))  # the quiet window of session_gaps is measured here, not at report time
+                    _set_max(c, "caught_up_at", int(now))  # the quiet window of session_gaps is measured here, not at report time
             result["pages"] += 1
             if not lines:
                 break
@@ -554,7 +564,9 @@ def without_ids(cloud):
 
 def redact_imports(imports):
     """Import entries as a report may carry them: for the cloud root the error text names transcript files, which are session ids."""
-    is_cloud = lambda root: Path(str(root)).name == "projects" and re.fullmatch(r"cloud(-[^/\\]+)?", Path(str(root)).parent.name) is not None  # <dir>/cloud/projects, or an earlier revision's cloud-*/projects
+    def is_cloud(root):  # a `cloud[-x]/projects` pair anywhere in the root's ancestry: <dir>/cloud/projects, its descendants, earlier revisions' cloud-*/projects
+        parts = Path(str(root)).parts
+        return any(parts[i + 1] == "projects" and re.fullmatch(r"cloud(-[^/\\]+)?", parts[i]) for i in range(len(parts) - 1))
     out = []
     for entry in imports or []:
         if isinstance(entry, dict) and is_cloud(entry.get("root")) and entry.get("errors"):
