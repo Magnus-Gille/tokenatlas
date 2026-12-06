@@ -129,7 +129,14 @@ state_get() { # tag key -> value (empty when unknown or written for another data
     state_mine "$1" || return 0
     state_raw "$1" "$2" '[0-9]*'
 }
+# A pre-rename ~/.local/state/agentmon with no tokenatlas directory yet is moved by the CLI's next default run, but only while the new
+# directory does not exist: creating it here (state, snapshots) would strand that history. Until then this script writes nothing there.
+legacy_pending() {
+    local root="${STATE_DIR%/remote}"
+    [[ -d "${root%/*}/agentmon" && ! -e "$root" ]]
+}
 state_put() { # tag fails last_ok last_try next_try
+    legacy_pending && return 0
     { mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR" &&
       printf 'fails=%s\nlast_ok=%s\nlast_try=%s\nnext_try=%s\ndb=%s\nhost=%s\n' "$2" "$3" "$4" "$5" "$DEST_DB" "$CUR_HOST" > "$STATE_DIR/$1.$DB_HASH.sync-state"; } 2>/dev/null || true  # short lines: one write
 }
@@ -196,6 +203,10 @@ sync_history() {
     fi
     if ! command -v tokenatlas >/dev/null 2>&1; then
         echo "  history: ERROR tokenatlas is not installed locally" >&2
+        return 1
+    fi
+    if legacy_pending; then
+        echo "  history: ERROR $tag: old agentmon history not migrated yet; run tokenatlas once, then retry" >&2
         return 1
     fi
     { mkdir -p "$remote_dir" && chmod 700 "$remote_dir"; } || { echo "  history: ERROR cannot create $remote_dir" >&2; return 1; }
@@ -341,7 +352,9 @@ for entry in "${REMOTE_HOSTS[@]}"; do
     # The result is recorded exactly once, here or (if a signal came first) in on_signal; a signal during the write waits for it.
     if [[ -n "$ACTIVE_TAG" ]]; then
         RECORDING=1
-        record_result "$tag" "$rc"
+        # A subshell that ignores TERM/INT/HUP (inherited by date, sed ...): the collector signals the whole group, and a
+        # child killed mid-write would abort the state update under set -e. This shell only notes the signal.
+        ( trap '' TERM INT HUP; record_result "$tag" "$rc" ) || true
         ACTIVE_TAG=""; WORKER_RC=""; RECORDING=0
         if [[ -n "$PENDING_EXIT" ]]; then exit "$PENDING_EXIT"; fi
     fi

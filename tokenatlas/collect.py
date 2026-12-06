@@ -50,6 +50,11 @@ def log(msg):
     with progress.suspend():print(f"{datetime.now().strftime('%Y-%m-%dT%H:%M:%S')} collect: {msg}",file=sys.stderr,flush=True)  # diagnostics never contaminate the machine-readable result
 
 
+def _note(msg):
+    """log() that cannot fail the caller: a diagnostic write error (ENOSPC on the --json diagnostics file) is dropped."""
+    with contextlib.suppress(OSError):log(msg)
+
+
 def _lock(fd):
     """Take the exclusive non-blocking lock; False when another process holds it. The kernel drops it on exit or crash."""
     if os.name=='nt':
@@ -175,10 +180,12 @@ def _sync(script,hosts,timeout,db,lock_fd):
                 if _DEFER['pending']:_stop_group(proc);return None
                 left=deadline-time.monotonic()
                 if left<=0:
-                    log(f'remote sync: timeout after {timeout}s')
-                    try:flag.touch()
-                    except OSError as exc:log(f'remote sync: cannot mark the timeout: {terminal_safe(exc)}')  # the group must still be stopped
-                    _stop_group(proc);return 124
+                    try:  # whatever fails below (a diagnostic write on a full disk, the marker), the group must still be stopped
+                        _note(f'remote sync: timeout after {timeout}s')
+                        try:flag.touch()
+                        except OSError as exc:_note(f'remote sync: cannot mark the timeout: {terminal_safe(exc)}')
+                    finally:_stop_group(proc)
+                    return 124
                 try:return proc.wait(timeout=min(POLL,left))
                 except subprocess.TimeoutExpired:pass
     finally:shutil.rmtree(flag_dir,ignore_errors=True)

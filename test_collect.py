@@ -549,6 +549,11 @@ class CollectTimeoutMarkerTest(unittest.TestCase):
         with mock.patch.object(Path, 'touch', side_effect=OSError(28, 'No space left on device')):
             self.assertEqual(self.run_sync(1, cancel=False), 'cancel')
 
+    def test_failing_diagnostic_write_still_stops_the_group(self):
+        from tokenatlas import collect
+        with mock.patch.object(collect, 'log', side_effect=OSError(28, 'No space left on device')):
+            self.assertEqual(self.run_sync(1, cancel=False), 'timeout')  # marker written, group TERMed and reaped, no exception
+
 
 if __name__ == '__main__':
     unittest.main()

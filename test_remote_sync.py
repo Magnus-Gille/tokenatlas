@@ -2,6 +2,7 @@
 import os
 import signal
 import stat
+import sys
 import subprocess
 import tempfile
 import time
@@ -192,11 +193,17 @@ class RemoteSyncTest(unittest.TestCase):
         self.assertEqual([p.name for p in self.state_files('a')], bare)
         self.assertIn(f'db={xdg}/tokenatlas/history.sqlite3\n', self.state_files('a')[0].read_text())
 
-    def test_bare_run_with_only_the_legacy_directory_uses_the_migrated_path(self):
-        self.run_script('a:h1', bodies_override={'ssh': 'exit 255'}, home_files={'.local/state/agentmon/history.sqlite3': ''})
-        text = self.state_files('a')[0].read_text()
-        self.assertIn('/.local/state/tokenatlas/history.sqlite3\n', text)
-        self.assertNotIn('agentmon', text)
+    def test_sync_does_not_block_the_migration_of_the_legacy_directory(self):
+        for bodies in ({'ssh': 'exit 255'}, {}):  # a failed probe, and a host that would sync
+            self.run_script('a:h1', bodies_override=bodies, home_files={'.local/state/agentmon/history.sqlite3': ''})
+            state = self.home / '.local/state'
+            self.assertFalse((state / 'tokenatlas').exists(), 'the script created the new state directory')
+            env = {k: v for k, v in os.environ.items() if k not in ('XDG_STATE_HOME', 'TOKENATLAS_DB', 'ENERGY_MONITOR_DB')}
+            proc = subprocess.run([sys.executable, '-m', 'tokenatlas', 'doctor'], env={**env, 'HOME': str(self.home)},
+                                  capture_output=True, text=True, cwd=Path(__file__).parent)
+            self.assertIn('moved history from', proc.stderr, proc.stderr)  # the CLI's default run still finds and moves it
+            self.assertTrue((state / 'tokenatlas/history.sqlite3').exists())
+            self.assertFalse((state / 'agentmon').exists())
 
     def test_force_sync_zero_does_not_bypass_backoff(self):
         future = int(time.time()) + 3600
@@ -515,6 +522,21 @@ class RemoteSyncTimeoutTest(unittest.TestCase):
         flag.touch()
         time.sleep(0.8)  # the worker is long done; the 1 s poll then enters record_result and stalls in date
         proc.send_signal(signal.SIGTERM)
+        self.assertEqual(proc.wait(timeout=10), 143)
+        text = self.state_text('a')
+        self.assertIn('fails=0\n', text)
+        self.assertNotIn('last_ok=0\n', text)
+
+    def test_group_term_during_the_clock_read_still_records_the_result(self):
+        self.stub('ssh', f'echo $$ > "{self.root}/ssh.pid"; exit 0')
+        self.stub('tokenatlas', 'exit 0')
+        self.stub('scp', 'touch "${@: -1}"')
+        flag = self.root / 'slow'
+        self.stub('date', f'[ -e "{flag}" ] && sleep 1.5; exec /bin/date "$@"')
+        proc = self.start_sync('a:h1')
+        flag.touch()
+        time.sleep(0.8)
+        os.killpg(proc.pid, signal.SIGTERM)  # what the collector does: the whole group, including the date child
         self.assertEqual(proc.wait(timeout=10), 143)
         text = self.state_text('a')
         self.assertIn('fails=0\n', text)
