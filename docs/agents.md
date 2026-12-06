@@ -104,7 +104,7 @@ Each turn contains:
 - Identity: `harness`, `session`, `turn_id`, `thread_kind`, `machine`,
   `project_id`, `project_label`, `plan` (`unknown`/`mixed` are explicit labels).
 - Timing: `first_ts`, `last_ts`, `duration_s` (observed span, not active time).
-- Work: `models`, `requests`, `subagent_requests`, `subagents`, `tokens`
+- Work: `models`, `requests`, `subagent_requests`, `subagents` (every subagent-thread row in the turn, orphans included), `rolled_up_requests`, `rolled_up_subagents` (only rows bound to a parent turn, subagents counted by distinct thread), `tokens`
   (`fresh_input`, `cache_read`, `cache_write`, `output`, `reasoning`),
   `total_tokens` (excludes reasoning to avoid double counting).
 - Estimates: `cost` (USD priced sum or null), `cost_complete`, `credits`,
