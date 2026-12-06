@@ -43,12 +43,19 @@ export function run(argv: string[], opId = randomUUID()): { sql: string } {
   // the later statements only touch events whose key carries that id, so a row ingested while the file runs, even for the
   // same session or token, is never deleted without a tombstone.
   const mine = `dedupe_key IN (SELECT dedupe_key FROM tombstones WHERE tenant_id = ${t} AND op_id = ${op})`;
+  // Order matters if the file is not applied atomically: rows are deleted BEFORE the revision advances, so a reader can never
+  // hold a cursor stamped with the new revision while a row it has not read is still to be deleted. A reader in between gets
+  // the old revision and is expired by the later bump. The receipt (erase_ops, written once per operation id) makes a replay of
+  // the same file a no-op: its tombstone statement is guarded by the receipt, and the bump/log run only while it is incomplete.
+  const receipt = `FROM erase_ops WHERE op_id = ${op} AND rows_erased > 0 AND completed = 0`;
   const sql = [
-    `INSERT INTO tombstones (tenant_id, dedupe_key, deleted_at, op_id) SELECT tenant_id, dedupe_key, ${stamp}, ${op} FROM events WHERE ${scope} ON CONFLICT (tenant_id, dedupe_key) DO UPDATE SET deleted_at = excluded.deleted_at, op_id = excluded.op_id;`,
-    `INSERT INTO tenant_state (tenant_id, generation, deleted_through_seq, deletion_rev) SELECT ${t}, 1, MAX(seq), 1 FROM events WHERE tenant_id = ${t} AND ${mine} HAVING COUNT(*) > 0 ON CONFLICT (tenant_id) DO UPDATE SET deleted_through_seq = MAX(deleted_through_seq, excluded.deleted_through_seq), deletion_rev = deletion_rev + 1;`,
-    `INSERT INTO deletion_log (tenant_id, rev, max_seq) SELECT ${t}, (SELECT deletion_rev FROM tenant_state WHERE tenant_id = ${t}), MAX(seq) FROM events WHERE tenant_id = ${t} AND ${mine} HAVING COUNT(*) > 0;`,
+    `INSERT INTO tombstones (tenant_id, dedupe_key, deleted_at, op_id) SELECT tenant_id, dedupe_key, ${stamp}, ${op} FROM events WHERE ${scope} AND NOT EXISTS (SELECT 1 FROM erase_ops WHERE op_id = ${op}) ON CONFLICT (tenant_id, dedupe_key) DO UPDATE SET deleted_at = excluded.deleted_at, op_id = excluded.op_id;`,
+    `INSERT INTO erase_ops (op_id, tenant_id, max_seq, rows_erased) SELECT ${op}, ${t}, COALESCE(MAX(seq), 0), COUNT(*) FROM events WHERE tenant_id = ${t} AND ${mine} ON CONFLICT (op_id) DO NOTHING;`,
     `DELETE FROM events WHERE tenant_id = ${t} AND ${mine};`,
-    `SELECT changes() AS erased_rows;`,
+    `INSERT INTO tenant_state (tenant_id, generation, deleted_through_seq, deletion_rev) SELECT ${t}, 1, max_seq, 1 ${receipt} ON CONFLICT (tenant_id) DO UPDATE SET deleted_through_seq = MAX(deleted_through_seq, excluded.deleted_through_seq), deletion_rev = deletion_rev + 1;`,
+    `INSERT INTO deletion_log (tenant_id, rev, max_seq) SELECT ${t}, (SELECT deletion_rev FROM tenant_state WHERE tenant_id = ${t}), max_seq ${receipt};`,
+    `UPDATE erase_ops SET completed = 1 WHERE op_id = ${op};`,
+    `SELECT rows_erased AS erased_rows FROM erase_ops WHERE op_id = ${op};`,
     "",
   ].join("\n");
   return { sql };

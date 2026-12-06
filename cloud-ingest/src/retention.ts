@@ -27,8 +27,13 @@ export interface PurgeResult {
 /** SQL for one retention batch: all three statements act on one explicit list of seq values. (admin/erase.ts pins its rows through tombstones instead.) */
 export const BY_SEQS = "tenant_id = ? AND seq IN (SELECT value FROM json_each(?))";
 export const TOMBSTONE_SQL = `INSERT INTO tombstones (tenant_id, dedupe_key, deleted_at) SELECT tenant_id, dedupe_key, ? FROM events WHERE ${BY_SEQS} ON CONFLICT (tenant_id, dedupe_key) DO NOTHING`;
-export const MARK_SQL = "INSERT INTO tenant_state (tenant_id, generation, deleted_through_seq, deletion_rev) VALUES (?, 1, ?, 1) ON CONFLICT (tenant_id) DO UPDATE SET deleted_through_seq = MAX(deleted_through_seq, excluded.deleted_through_seq), deletion_rev = deletion_rev + 1";
-export const LOG_SQL = "INSERT INTO deletion_log (tenant_id, rev, max_seq) SELECT tenant_id, deletion_rev, ? FROM tenant_state WHERE tenant_id = ?";
+// The seqs that really go are staged first, so the marker, revision and log reflect rows actually deleted by this batch (a row
+// erased between the selection and the batch is not counted, and a batch that deletes nothing writes nothing). They run after the
+// delete, so a reader never holds the new revision while a row it has not read is still to be deleted.
+export const STAGE_SQL = `INSERT INTO purge_stage (batch_id, seq) SELECT ?, seq FROM events WHERE ${BY_SEQS}`;
+export const MARK_SQL = "INSERT INTO tenant_state (tenant_id, generation, deleted_through_seq, deletion_rev) SELECT ?, 1, MAX(seq), 1 FROM purge_stage WHERE batch_id = ? HAVING COUNT(*) > 0 ON CONFLICT (tenant_id) DO UPDATE SET deleted_through_seq = MAX(deleted_through_seq, excluded.deleted_through_seq), deletion_rev = deletion_rev + 1";
+export const LOG_SQL = "INSERT INTO deletion_log (tenant_id, rev, max_seq) SELECT ?, (SELECT deletion_rev FROM tenant_state WHERE tenant_id = ?), MAX(seq) FROM purge_stage WHERE batch_id = ? HAVING COUNT(*) > 0";
+export const UNSTAGE_SQL = "DELETE FROM purge_stage WHERE batch_id = ?";
 export const DELETE_SQL = `DELETE FROM events WHERE ${BY_SEQS}`;
 
 const CURSOR_JOB = "retention_tenant_cursor";
@@ -70,14 +75,17 @@ export async function purgeExpired(deps: Deps): Promise<PurgeResult> {
       if (calls + 1 > MAX_DB_CALLS - 1) { out = true; break; } // found work but no budget to do it: retry this batch next run
       calls++;
       const list = JSON.stringify(seqs);
+      const batchId = crypto.randomUUID();
       const changes = await deps.db.batch([
+        { sql: STAGE_SQL, params: [batchId, t.tenant_id, list] },
         { sql: TOMBSTONE_SQL, params: [now.toISOString(), t.tenant_id, list] },
-        { sql: MARK_SQL, params: [t.tenant_id, Math.max(...seqs)] },
-        { sql: LOG_SQL, params: [Math.max(...seqs), t.tenant_id] },
         { sql: DELETE_SQL, params: [t.tenant_id, list] },
+        { sql: MARK_SQL, params: [t.tenant_id, batchId] },
+        { sql: LOG_SQL, params: [t.tenant_id, t.tenant_id, batchId] },
+        { sql: UNSTAGE_SQL, params: [batchId] },
       ]);
-      result.eventsDeleted += changes[3];
-      worked = true;
+      result.eventsDeleted += changes[2];
+      if (changes[2] > 0) worked = true;
       if (seqs.length < BATCH_ROWS) break;
     }
     if (out) {

@@ -140,6 +140,15 @@ describe("upgrading a populated database with migration 0002", () => {
     const res = await handle({ db, clock: { now: () => new Date("2026-11-21T22:00:00Z") } }, { method: "GET", path: "/v1/events", query: { after: legacy }, headers: { authorization: `Bearer ${t.token}` }, body: "" });
     assert.equal(res.status, 410);
   });
+  it("the preflight can be retried after the tenant count is corrected", () => {
+    const raw = new DatabaseSync(":memory:");
+    raw.exec(sql("0001_init.sql"));
+    raw.exec("INSERT INTO tenants VALUES ('t1','x','2026-01-01T00:00:00Z',90), ('t2','y','2026-01-01T00:00:00Z',90)");
+    assert.throws(() => raw.exec(sql("0002_review_fixes.sql")), /single_tenant_required/);
+    raw.exec("DELETE FROM tenants WHERE tenant_id = 't2'");
+    raw.exec(sql("0002_review_fixes.sql"));
+    assert.equal((raw.prepare("SELECT COUNT(*) c FROM events WHERE write_id IS NULL").get() as any).c, 0);
+  });
   it("refuses to upgrade a database with more than one tenant, with a message that says why", () => {
     const raw = new DatabaseSync(":memory:");
     raw.exec(sql("0001_init.sql"));

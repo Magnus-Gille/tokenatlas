@@ -122,6 +122,63 @@ describe("retention continuation", () => {
   });
 });
 
+describe("erase ordering and replay", () => {
+  const statementsOf = (sql: string) => sql.split(/;\n/).filter((x) => x.trim()).map((x) => x + ";");
+  const pullAs = (t: any, query: Record<string, string>) => handle(t.deps, { method: "GET", path: "/v1/events", query, headers: { authorization: `Bearer ${t.read}` }, body: "" });
+  const revOf = (t: any) => Number((t.raw.prepare("SELECT COALESCE(MAX(deletion_rev),0) r FROM tenant_state").get() as any).r);
+  it("a pull interleaved between any two erase statements never silently skips the erased row", async () => {
+    const n = statementsOf(erase(["--tenant", "t1", "--session", "s2"]).sql).length;
+    for (let k = 0; k <= n; k++) {
+      const t = await setup(90);
+      t.add("t1", daysAgo(5), "s1"); t.add("t1", daysAgo(5), "s2"); t.add("t1", daysAgo(5), "s3");
+      const stmts = statementsOf(erase(["--tenant", "t1", "--session", "s2"]).sql);
+      for (const x of stmts.slice(0, k)) t.raw.exec(x);
+      const issued = await pullAs(t, { limit: "1" });
+      assert.equal(issued.status, 200);
+      const rowPresent = count(t.raw, "SELECT count(*) FROM events WHERE session_id='s2'") > 0;
+      const revThen = revOf(t);
+      for (const x of stmts.slice(k)) t.raw.exec(x);
+      const next = await pullAs(t, { after: issued.headers["x-next-cursor"] });
+      const mustExpire = rowPresent || revThen !== revOf(t);
+      assert.equal(next.status, mustExpire ? 410 : 200, `interleaved after statement ${k}`);
+    }
+  });
+  it("replaying the same erase file is a no-op: rows that arrived since stay", async () => {
+    const t = await setup(90);
+    t.add("t1", daysAgo(5), "s1");
+    const file = erase(["--tenant", "t1", "--session", "s1"]).sql;
+    t.raw.exec(file);
+    t.add("t1", daysAgo(0), "s1"); // a new row of the same session
+    t.raw.exec(file);
+    assert.equal(count(t.raw, "SELECT count(*) FROM events WHERE session_id='s1'"), 1);
+    assert.equal(count(t.raw, "SELECT count(*) FROM tombstones"), 1);
+    assert.equal(revOf(t), 1);
+  });
+  it("the file's last statement reports the stored erased-row count", async () => {
+    const t = await setup(90);
+    t.add("t1", daysAgo(5), "s1"); t.add("t1", daysAgo(5), "s1");
+    const results = statementsOf(erase(["--tenant", "t1", "--session", "s1"]).sql).map((x) => t.raw.prepare(x).all());
+    assert.equal(Number((results[results.length - 1][0] as any).erased_rows), 2);
+  });
+  it("retention that deletes nothing (rows erased in between) does not advance the revision or log", async () => {
+    const t = await setup(90);
+    t.add("t1", daysAgo(200), "s1");
+    let cursor = "";
+    let injected = false;
+    const racing = { ...t.deps, db: { ...t.db, all: async (sql: string, p?: any) => {
+      const out = await t.db.all(sql, p);
+      if (!injected && /FROM events WHERE tenant_id = \? AND received_at/.test(sql)) {
+        injected = true;
+        t.raw.exec(erase(["--tenant", "t1", "--session", "s1"]).sql);
+        cursor = (await pullAs(t, {})).headers["x-next-cursor"];
+      }
+      return out;
+    }, batch: t.db.batch } } as any;
+    await purgeExpired(racing);
+    assert.equal((await pullAs(t, { after: cursor })).status, 200);
+  });
+});
+
 describe("erasure script", () => {
   const run = async (args: string[]) => {
     const t = await setup(90);
@@ -145,7 +202,7 @@ describe("erasure script", () => {
   it("reports how many rows it erased and erases nothing for an unknown session", async () => {
     const t = await run(["--tenant", "t1", "--session", "nope"]);
     assert.equal(count(t.raw, "SELECT count(*) FROM events WHERE tenant_id='t1'"), 3);
-    assert.match(erase(["--tenant", "t1", "--session", "s1"]).sql, /SELECT changes\(\) AS erased_rows/);
+    assert.match(erase(["--tenant", "t1", "--session", "s1"]).sql, /AS erased_rows/);
   });
   it("the replay window starts when the erase executes: the tombstone carries the database clock, not a time baked into the file", async () => {
     const t = await setup(90);

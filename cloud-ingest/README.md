@@ -54,8 +54,10 @@ file when no token was revoked (unknown or already-revoked id), because `wrangle
 - The migration backfills `deletion_rev = 1` and a `deletion_log` row for tenants with earlier deletions, so cursors issued before
   the upgrade cannot slip past them.
 - Admin files rely on `wrangler d1 execute --file` stopping at the first failing statement. Atomicity of the file as a whole is
-  not assumed: `erase` is safe to re-run (its rows are pinned by an operation id), and a `revoke` or `create-tenant` refusal happens
-  after its guard statement only.
+  not assumed. `erase` deletes the rows first and advances the deletion revision afterwards, so an interleaved reader is either
+  expired or never held a cursor past an undeleted row; each file carries an operation id and a receipt (`erase_ops`), so replaying
+  the same file does nothing (a new file, with a new id, is a new operation). A `revoke` or `create-tenant` refusal happens after its
+  guard statement only. A refused preflight leaves nothing behind and the migration can be re-applied after fixing the tenant count.
 - The refusal guards use `abs(-9223372036854775808)` ("integer overflow") to fail a file. That is verified only on node:sqlite
   (SQLite 3.54.1). It needs one manual check on staging D1: run `revoke --token-id nosuchtoken1` through
   `wrangler d1 execute --remote --file` and confirm the command reports an error.
@@ -90,6 +92,6 @@ Postgres port needs a lock for tombstone-vs-insert and the `json_each` dialect c
   (no revision) gets 410 whenever it is below the deletion marker. A page is re-read if a deletion lands while it is being read
   (503 after 3 tries), and a re-pull from zero is never wedged. Tombstones expire after 30 days, quota counters after 14. Only counts are logged.
 - `node admin/erase.ts --tenant <id> (--session <id> | --token-id <id> | --before YYYY-MM-DD)` prints SQL for
-  `wrangler d1 execute`; the last statement selects the erased row count (note: `wrangler d1 execute --file` discards SELECT results, so verify with a count query). The tombstone time is the database clock at execution, so a stale file does not shorten the replay window. Export is `GET /v1/events`.
+  `wrangler d1 execute`; the last statement selects the stored erased-row count (`wrangler d1 execute --file` discards SELECT results, so read it afterwards with `SELECT rows_erased FROM erase_ops WHERE op_id = '<id in the file>'`). The tombstone time is the database clock at execution, so a stale file does not shorten the replay window. Export is `GET /v1/events`.
 - The cron is configuration only: nothing is deployed by CI, and the trigger starts running when the Worker is deployed.
 - Privacy notice draft: `docs/privacy-cloud-ingest.md`.
