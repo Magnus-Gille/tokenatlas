@@ -75,8 +75,15 @@ repo hook did not fire in TOKEN-206). `SessionStart` and `SessionEnd` also flush
 
 - Configure `TOKENATLAS_CLOUD_READ_TOKEN` (a `read` token) and either `TOKENATLAS_CLOUD_URL` (the ingest URL; the events URL is
   derived from it) or `TOKENATLAS_CLOUD_PULL_URL`. `https://` only (plain http only for loopback); redirects are refused.
-- State lives in `cloud/` next to the history database: `events.sqlite3` holds every event once by `dedupe_key`, and the
-  cursor commits in the same transaction as each page. Deleting the directory only means a full re-pull.
+- State lives in `cloud/` next to the history database. Known limitation: two history databases in the same directory share that
+  one cloud store (events, cursor and transcripts), so a report for the second can show cloud coverage it has not imported itself;
+  keep each history database in its own directory. `events.sqlite3` holds every event once by `dedupe_key`, and the cursor commits in the same transaction as
+  each page. The directory is private (0700, owned by you, never a symlink) and its files are 0600. A page that arrives cut
+  short (the connection closed before `Content-Length`) is an error and does not move the cursor.
+- Do not delete the store to recover: it can hold events the service has already expired, and a full re-pull only returns what
+  the service still retains. A busy, full or unwritable store has its own message; for a damaged one, copy the directory aside first.
+  If the transcripts cannot be rebuilt, `sync-cloud` fails and the next run retries; the stored events are never lost.
+- `sync-cloud` exits non-zero when the import is `partial` or `missing`, like `refresh`; `refresh --all --cloud` stays best-effort.
 - A `410` (storage reset or rows deleted) drops the cursor and re-pulls from zero; the event table absorbs the overlap.
   When the last pull is older than `TOKENATLAS_CLOUD_RETENTION_DAYS` (default 90) the result carries a warning.
 - Rows are untrusted: ids and paths are validated, rows are reduced to the same allowlist the hook uses, and a cloud `cwd`
@@ -95,7 +102,8 @@ the rows alone. What can be seen: the hook ships a genuine user prompt and assis
 tool results between them. A session whose last main-transcript row is a prompt, or an assistant row that stopped for
 `tool_use`, ends on a prompt or tool call with nothing after it. That means one of: the person interrupted it, it is still
 running, or its final rows were lost; the rows cannot tell which. `tokenatlas doctor --json` lists those session ids under
-`cloud.incomplete_sessions` (the 20 most recently active); the report shows only the count, never ids.
-Sessions quiet for under 2 hours are not counted (rows ship only at a Stop, so a long turn is silent), nothing is counted until a
-pull has caught up with the server, a lost tail after an intermediate row is invisible, a session that ends cleanly is only
+`cloud.incomplete_sessions` (the 20 most recently active); the report (HTML and `report --json`) shows only the count, never ids.
+A store from before the terminal-pull time was recorded reports no gaps until its next complete pull. Sessions quiet for under 2 hours are not counted (rows ship only at a Stop, so a long turn is silent); the 2 hours are measured at
+the last pull that reached the end of the server's rows, so reopening a report never creates a gap. Any pull that brings rows, or
+restarts from zero after a `410`, withdraws the count until a later pull sees the end again, a lost tail after an intermediate row is invisible, a session that ends cleanly is only
 "no gap seen", and a session that never sent anything cannot be seen at all.
