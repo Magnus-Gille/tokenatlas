@@ -4,18 +4,27 @@ Status: research note, 2026-11-11
 
 ## Confirmed mechanism
 
-`tokenatlas.prompts.assign_prompts` binds a subagent thread to the latest observed
-parent-turn start at or before the thread's first observed row. It follows at most
-eight parent-session links; a cycle prevents binding. `top_prompts` then aggregates
+`tokenatlas.prompts.assign_prompts` binds a subagent thread to the parent turn whose
+start is latest at or before the thread's first observed row. Both sides of that
+comparison are observation timestamps: a turn's start is the earliest retained
+non-subagent observation carrying its turn ID, not the time the prompt was logged.
+A child that reports usage before the parent's first request observation for a
+newer prompt can therefore bind to the preceding turn. It follows at most
+eight parent-session links (`MAX_DEPTH`); at the limit the lookup uses the last session reached. A link to the same session (normal for Claude, where
+child and parent share a session ID) ends traversal and the turn is looked up in
+that session; a session repeated within those eight links (a cycle through distinct sessions) prevents binding. `top_prompts` then aggregates
 bound child observations into that parent prompt. A child with no resolvable parent
 turn can remain an `own_subagent` prompt; an orphan without its own turn is
 unattributed. The aggregate retains request and child-request counts, first/last
 timestamps, duration, and token/cost totals. Its subagent count is a proxy based on
-distinct session/agent pairs and may undercount source files. There is currently no
-warning that a prompt includes a multi-day child span.
+distinct session/agent pairs and may undercount source files. TOKEN-220 added a label to such
+prompts (` · spans N days, includes M child requests from K subagents`).
 
 The collectors derive turn candidates from logged structure. Claude uses genuine
-user rows after excluding metadata, injected-only rows, and tool-result-only rows.
+user rows after excluding metadata, injected-only rows, and tool-result-only rows;
+for files under `subagents/` the collector clears this derived turn, so a request
+there keeps its own turn (and can be an `own_subagent` prompt when parent binding
+fails) only if the row carries an explicit turn ID.
 Codex uses explicit turn identifiers when present and otherwise derives a turn from
 user-message events. These predicates identify a user-like event in a transcript;
 they do not prove that a human typed it or that the event represents an independent
