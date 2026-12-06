@@ -10,6 +10,12 @@ sys.path.insert(0, str(Path(__file__).parent / "scripts"))
 import cloud_digest  # noqa: E402
 from tokenatlas import why  # noqa: E402
 
+try:
+    import fcntl
+except ImportError:  # Windows: the hook runs in Linux containers and its locks degrade to no-ops there
+    fcntl = None
+needs_flock = unittest.skipUnless(fcntl, "needs POSIX fcntl.flock")
+
 USAGE = {"input_tokens": 2, "output_tokens": 50, "cache_read_input_tokens": 1000, "cache_creation_input_tokens": 300,
          "cache_creation": {"ephemeral_5m_input_tokens": 100, "ephemeral_1h_input_tokens": 200},
          "iterations": [{"input_tokens": 2}], "server_tool_use": {"web_search_requests": 0}}
@@ -400,6 +406,7 @@ class CloudSendTest(unittest.TestCase):
         t.join()
         self.assertEqual(total, 2)
 
+    @needs_flock
     def test_a_held_lock_does_not_outlive_the_budget(self):
         import fcntl
         self.state.mkdir()
@@ -413,6 +420,7 @@ class CloudSendTest(unittest.TestCase):
         self.assertTrue(0.4 < time.monotonic() - start < 1.6)  # it polled, then gave up inside the budget
         self.assertFalse((self.state / "s1.pending.jsonl").exists())
 
+    @needs_flock
     def test_a_lock_released_while_polling_is_taken(self):
         import fcntl
         import threading
@@ -494,7 +502,12 @@ class CloudSendTest(unittest.TestCase):
 
         def answer():
             conn, _ = srv.accept()
-            conn.recv(65536)
+            conn.settimeout(0.3)
+            try:  # drain the request first: closing with unread data resets the connection on Windows and drops the answer
+                while conn.recv(65536):
+                    pass
+            except OSError:
+                pass
             conn.sendall(b"HTTP/1.1 429 X\r\nRetry-After: 600\r\nContent-Length: 100\r\n\r\nab")
             conn.close()
 
@@ -575,6 +588,7 @@ class CloudSendTest(unittest.TestCase):
 
     # --- third review round ----------------------------------------------------------------------------------------------
 
+    @needs_flock
     def test_the_state_lock_does_not_alias_a_session_and_is_bounded(self):
         import fcntl
         import threading
@@ -637,6 +651,7 @@ class CloudSendTest(unittest.TestCase):
         cloud_digest.run(self.payload, self.state)
         self.assertEqual([json.loads(l)["uuid"] for l in self.queue()], ["u2"])
 
+    @needs_flock
     def test_state_waits_stop_at_the_hook_deadline(self):
         import fcntl
         self.state.mkdir()
@@ -732,6 +747,7 @@ class CloudSendTest(unittest.TestCase):
         cloud_digest.run(self.payload, self.state)
         self.assertEqual(len(posts), 1)
 
+    @needs_flock
     def test_a_retry_after_survives_a_busy_state_lock(self):
         import fcntl
         old = cloud_digest.STATE_LOCK_WAIT
