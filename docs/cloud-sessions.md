@@ -68,10 +68,18 @@ repo hook did not fire in TOKEN-206). `SessionStart` and `SessionEnd` also flush
   `quota` and anything unknown stay queued with a 5-minute back-off.
 - A queue is bound to its ingest destination (URL plus token, `<session>.dest`). `SessionStart`/`SessionEnd` sweep only queues
   bound to the current destination; queues without a binding (left by the first hook version) need
-  `TOKENATLAS_CLOUD_ADOPT_LEGACY=1`. Old rows missing `session` get it from the queue name. A receipt must carry exactly one
-  result per line number, else the whole batch stays queued.
+  `TOKENATLAS_CLOUD_ADOPT_LEGACY=1`. The binding is checked under the queue's lock and written before anything is sent.
+  A resumed session whose own queue still holds a backlog for another destination (a rotated token) spools new rows to a
+  separate queue (`<session>_<destination>`) and never relabels the old one. Skipped queues are listed in `WARNING.txt`
+  and counted under `stranded` (and `queued`) in `send-state.json`; `TOKENATLAS_CLOUD_REBIND=1` sends them with the current
+  URL and token (use after a deliberate rotation). Old rows missing `session` get it from the queue name (legacy rows are not
+  otherwise re-validated against the receiver: a known limitation). A receipt must carry exactly one result per line number,
+  else the whole batch stays queued.
 - `413` halves the batch, then quarantines a single row. `429`/`503` honour `Retry-After` (seconds or HTTP-date, up to 24 h) as
-  `retry_until`, which even `SessionEnd` respects; other failures back off (30 s doubling to 1 h). A `401/403` or `426` turns sending off (`<state>/WARNING.txt`) until the token or the script
+  `retry_until`, kept per destination and merged with the larger value; even `SessionEnd` respects it. Other failures back
+  off (30 s doubling to 1 h). Only `SessionEnd` always waits for the transcript to settle (`TOKENATLAS_CATCHUP_SECONDS`,
+  default 1 s) and rescans the main and subagent files; `Stop` waits only when it found nothing.
+- The state directory is created `0700` and its files `0600`. A `401/403` or `426` turns sending off (`<state>/WARNING.txt`) until the token or the script
   changes. All of it is kept in `<state>/send-state.json`, together with how many rows each session still has queued.
 - The hook never exits non-zero and stays inside a 4.5 s budget of the 5 s limit.
 

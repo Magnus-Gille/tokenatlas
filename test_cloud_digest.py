@@ -236,6 +236,9 @@ class CloudSendTest(unittest.TestCase):
     def send_state(self):
         return json.loads((self.state / "send-state.json").read_text())
 
+    def retry_until(self, url=None, token="tka_x_y_z"):
+        return self.send_state()["retry_until"][cloud_digest._dest_tag(url or self.server.url, token)]
+
     def test_accepted_rows_leave_the_queue_and_carry_session_and_path(self):
         self.serve([(200, "ok", {})])
         self.assertEqual(cloud_digest.run(self.payload, self.state), 3)
@@ -274,6 +277,8 @@ class CloudSendTest(unittest.TestCase):
         cloud_digest.run(self.payload, self.state)
         self.assertEqual(len(self.server.requests), 1)  # no second attempt
         os.environ["TOKENATLAS_CLOUD_TOKEN"] = "tka_x_y_other"
+        os.environ["TOKENATLAS_CLOUD_REBIND"] = "1"  # the backlog was bound to the rejected token: the owner moves it over
+        self.addCleanup(os.environ.pop, "TOKENATLAS_CLOUD_REBIND", None)
         self.server.script.append((200, "ok", {}))
         cloud_digest.run(self.payload, self.state)
         self.assertEqual(self.queue(), [])
@@ -288,7 +293,7 @@ class CloudSendTest(unittest.TestCase):
     def test_429_honours_retry_after(self):
         self.serve([(429, {}, {"Retry-After": "120"})])
         cloud_digest.run(self.payload, self.state)
-        wait = self.send_state()["backoff_until"] - time.time()
+        wait = self.retry_until() - time.time()
         self.assertTrue(100 < wait <= 120)
         cloud_digest.run(self.payload, self.state)
         self.assertEqual(len(self.server.requests), 1)  # still backing off
@@ -398,7 +403,7 @@ class CloudSendTest(unittest.TestCase):
         self.serve([(200, "ok", {})])
         self.seed("old", "someotherdest")
         self.seed("unk")  # destination unknown: needs explicit adoption
-        start = {**self.payload, "hook_event_name": "SessionStart"}
+        start = self.start
         cloud_digest.run(start, self.state)
         self.assertEqual(len((self.state / "old.pending.jsonl").read_text().splitlines()), 1)
         self.assertEqual(len((self.state / "unk.pending.jsonl").read_text().splitlines()), 1)
@@ -411,7 +416,7 @@ class CloudSendTest(unittest.TestCase):
     def test_sweep_sends_queues_bound_to_the_same_destination(self):
         self.serve([(200, "ok", {})])
         self.seed("old", cloud_digest._dest_tag(self.server.url, "tka_x_y_z"))
-        cloud_digest.run({**self.payload, "hook_event_name": "SessionStart"}, self.state)
+        cloud_digest.run(self.start, self.state)
         self.assertEqual((self.state / "old.pending.jsonl").read_text(), "")
 
     def test_spooling_binds_the_queue_to_the_destination(self):
@@ -441,14 +446,26 @@ class CloudSendTest(unittest.TestCase):
         import fcntl
         self.state.mkdir()
         old = cloud_digest.BUDGET
-        cloud_digest.BUDGET = 0.6
+        cloud_digest.BUDGET = 1.6  # the lock wait is budget - 1.0 s: long enough for the polling loop to run
         self.addCleanup(setattr, cloud_digest, "BUDGET", old)
         with (self.state / "s1.lock").open("w") as held:
             fcntl.flock(held, fcntl.LOCK_EX)
             start = time.monotonic()
             self.assertEqual(cloud_digest.run(self.payload, self.state), 0)
-        self.assertLess(time.monotonic() - start, 1.5)
+        self.assertTrue(0.4 < time.monotonic() - start < 1.6)  # it polled, then gave up inside the budget
         self.assertFalse((self.state / "s1.pending.jsonl").exists())
+
+    def test_a_lock_released_while_polling_is_taken(self):
+        import fcntl
+        import threading
+        self.state.mkdir()
+        old = cloud_digest.BUDGET
+        cloud_digest.BUDGET = 3.0
+        self.addCleanup(setattr, cloud_digest, "BUDGET", old)
+        held = (self.state / "s1.lock").open("w")
+        fcntl.flock(held, fcntl.LOCK_EX)
+        threading.Timer(0.4, held.close).start()
+        self.assertEqual(cloud_digest.run(self.payload, self.state), 3)
 
     def test_receipt_needs_exactly_one_result_per_line_number(self):
         accepted = lambda n: {"line": n, "status": "accepted"}  # noqa: E731
@@ -469,7 +486,7 @@ class CloudSendTest(unittest.TestCase):
     def test_retry_after_longer_than_an_hour_is_honoured_across_session_end(self):
         self.serve([(429, {}, {"Retry-After": "7200"})])
         cloud_digest.run(self.payload, self.state)
-        wait = self.send_state()["retry_until"] - time.time()
+        wait = self.retry_until() - time.time()
         self.assertTrue(7000 < wait <= 7200)
         cloud_digest.run({**self.payload, "hook_event_name": "SessionEnd"}, self.state)
         self.assertEqual(len(self.server.requests), 1)
@@ -478,7 +495,7 @@ class CloudSendTest(unittest.TestCase):
         from email.utils import formatdate
         self.serve([(429, {}, {"Retry-After": formatdate(time.time() + 600, usegmt=True)})])
         cloud_digest.run(self.payload, self.state)
-        wait = self.send_state()["retry_until"] - time.time()
+        wait = self.retry_until() - time.time()
         self.assertTrue(500 < wait <= 601)
 
     def test_labels_follow_the_receiver_rules(self):
@@ -495,6 +512,187 @@ class CloudSendTest(unittest.TestCase):
         write(self.transcript, ROWS + [assistant("a3", "2026-11-20T10:00:11Z", "req3")])
         cloud_digest.run(self.payload, self.state)  # backed off: no send
         self.assertEqual(self.send_state()["queued"]["s1"], 4)
+
+    # --- second review round ---------------------------------------------------------------------------------------------
+
+    @property
+    def start(self):
+        return {**self.payload, "transcript_path": str(self.tmp / "none.jsonl"), "hook_event_name": "SessionStart"}
+
+    def dest(self, url=None, token="tka_x_y_z"):
+        return cloud_digest._dest_tag(url or self.server.url, token)
+
+    def test_a_resumed_session_never_relabels_an_old_backlog(self):
+        import os
+        self.serve([(429, {}, {"Retry-After": "600"})])
+        cloud_digest.run(self.payload, self.state)  # three rows stay queued for destination A
+        first = self.dest()
+        self.assertEqual(len(self.queue()), 3)
+        os.environ["TOKENATLAS_CLOUD_TOKEN"] = "tka_x_y_rotated"
+        self.serve([])
+        write(self.transcript, ROWS + [assistant("a3", "2026-11-20T10:00:11Z", "req3")])
+        cloud_digest.run(self.payload, self.state)
+        sent = [json.loads(l)["uuid"] for _, b in self.server.requests for l in b.splitlines()]
+        self.assertEqual(sent, ["a3"])  # only the new row went to B
+        self.assertEqual(len(self.queue()), 3)  # the old backlog is untouched
+        self.assertEqual((self.state / "s1.dest").read_text(), first)
+
+    def test_the_sweep_rechecks_the_binding_under_the_lock(self):
+        self.serve([(200, "ok", {})])
+        self.seed("old", self.dest())
+        real = cloud_digest._locked
+
+        def swapped(state, name, until=None):
+            lock = real(state, name, until)
+            if name == "old":
+                (state / "old.dest").write_text("changed-meanwhile")
+            return lock
+
+        cloud_digest._locked = swapped
+        self.addCleanup(setattr, cloud_digest, "_locked", real)
+        cloud_digest.run(self.start, self.state)
+        self.assertEqual(len(self.server.requests), 0)
+        self.assertEqual(len((self.state / "old.pending.jsonl").read_text().splitlines()), 1)
+
+    def test_adopting_an_unbound_queue_persists_the_binding_before_sending(self):
+        import os
+        os.environ["TOKENATLAS_CLOUD_ADOPT_LEGACY"] = "1"
+        self.addCleanup(os.environ.pop, "TOKENATLAS_CLOUD_ADOPT_LEGACY", None)
+        self.serve([(200, "ok", {})])
+        self.seed("unk")
+        (self.state / "unk.dest").mkdir()  # the binding cannot be written: no send
+        cloud_digest.run(self.start, self.state)
+        self.assertEqual(len(self.server.requests), 0)
+        (self.state / "unk.dest").rmdir()
+        cloud_digest.run(self.start, self.state)
+        self.assertEqual((self.state / "unk.dest").read_text(), self.dest())
+        self.assertEqual((self.state / "unk.pending.jsonl").read_text(), "")
+
+    def test_token_rotation_warns_counts_and_can_be_overridden(self):
+        import os
+        self.serve([(200, "ok", {})])
+        self.seed("old", "tag-of-the-old-token")
+        start = self.start
+        cloud_digest.run(start, self.state)
+        self.assertEqual(self.send_state()["stranded"], {"old": 1})
+        self.assertIn("TOKENATLAS_CLOUD_REBIND", (self.state / "WARNING.txt").read_text())
+        self.assertEqual(len(self.server.requests), 0)
+        os.environ["TOKENATLAS_CLOUD_REBIND"] = "1"
+        self.addCleanup(os.environ.pop, "TOKENATLAS_CLOUD_REBIND", None)
+        cloud_digest.run(start, self.state)
+        self.assertEqual((self.state / "old.pending.jsonl").read_text(), "")
+        self.assertEqual((self.state / "old.dest").read_text(), self.dest())
+        self.assertNotIn("old", self.send_state().get("stranded", {}))
+
+    def test_non_ascii_labels_are_dropped(self):
+        self.assertNotIn("service_tier", cloud_digest.safe_usage({"service_tier": "café"}))
+        self.assertNotIn("type", cloud_digest._iteration({"type": "café"}))
+        self.assertEqual(cloud_digest.safe_usage({"speed": "fast"})["speed"], "fast")
+
+    def test_retry_until_is_per_destination(self):
+        import os
+        self.serve([(429, {}, {"Retry-After": "600"})])
+        cloud_digest.run(self.payload, self.state)
+        os.environ["TOKENATLAS_CLOUD_TOKEN"] = "tka_x_y_other"  # another destination is not held back by A's 429
+        self.server.script.append((200, "ok", {}))
+        write(self.transcript, ROWS + [assistant("a3", "2026-11-20T10:00:11Z", "req3")])
+        cloud_digest.run(self.payload, self.state)
+        self.assertEqual(len(self.server.requests), 2)
+
+    def test_retry_until_is_merged_with_max(self):
+        self.state.mkdir()
+        cloud_digest._save_send_state(self.state, {"retry_until": {"t": 100.0}}, {}, "a")
+        cloud_digest._save_send_state(self.state, {"retry_until": {"t": 50.0}}, {}, "b")  # a concurrent, shorter deadline
+        self.assertEqual(self.send_state()["retry_until"], {"t": 100.0})
+
+    def test_retry_after_survives_a_broken_error_body(self):
+        import os
+        import socket
+        import threading
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+
+        def answer():
+            conn, _ = srv.accept()
+            conn.recv(65536)
+            conn.sendall(b"HTTP/1.1 429 X\r\nRetry-After: 600\r\nContent-Length: 100\r\n\r\nab")
+            conn.close()
+
+        threading.Thread(target=answer, daemon=True).start()
+        self.addCleanup(srv.close)
+        url = f"http://127.0.0.1:{srv.getsockname()[1]}/v1/ingest"
+        os.environ["TOKENATLAS_CLOUD_URL"] = url
+        cloud_digest.run(self.payload, self.state)
+        self.assertTrue(500 < self.retry_until(url) - time.time() <= 600)
+
+    def test_503_with_retry_after_is_server_directed(self):
+        self.serve([(503, None, {"Retry-After": "900"})])
+        cloud_digest.run(self.payload, self.state)
+        self.assertTrue(800 < self.retry_until() - time.time() <= 900)
+
+    def test_retry_after_digits_must_be_ascii(self):
+        self.assertIsNone(cloud_digest._retry_seconds("٣"))
+        self.assertEqual(cloud_digest._retry_seconds("30"), 30)
+
+    def test_a_stop_that_found_rows_does_not_pay_the_catch_up_wait(self):
+        import os
+        os.environ["TOKENATLAS_CATCHUP_SECONDS"] = "1.5"
+        start = time.monotonic()
+        self.assertEqual(cloud_digest.run(self.payload, self.state), 3)
+        self.assertLess(time.monotonic() - start, 1.0)
+
+    def test_session_end_catches_a_late_subagent_row(self):
+        import os
+        import threading
+        os.environ["TOKENATLAS_CATCHUP_SECONDS"] = "1.5"
+
+        def late():
+            time.sleep(0.4)
+            sub = self.proj / "s1" / "subagents"
+            sub.mkdir(parents=True)
+            write(sub / "agent-late.jsonl", [assistant("w1", "2026-11-20T10:00:08Z", "reqw")])
+
+        t = threading.Thread(target=late)
+        t.start()
+        total = cloud_digest.run({**self.payload, "hook_event_name": "SessionEnd"}, self.state)
+        t.join()
+        self.assertEqual(total, 4)
+
+    def test_a_backed_off_send_does_not_parse_the_queue(self):
+        self.serve([(503, None, {})])
+        cloud_digest.run(self.payload, self.state)
+        calls = []
+        real = cloud_digest._with_session
+        cloud_digest._with_session = lambda *a: calls.append(a) or real(*a)
+        self.addCleanup(setattr, cloud_digest, "_with_session", real)
+        cloud_digest.run(self.payload, self.state)
+        self.assertEqual(calls, [])
+        self.assertEqual(self.send_state()["queued"]["s1"], 3)
+
+    def test_blank_lines_are_not_sent(self):
+        self.serve([(200, "ok", {})])
+        self.state.mkdir()
+        pend = self.state / "s1.pending.jsonl"
+        pend.write_text('\n{"uuid":"o1","session":"s1","_path":""}\n\n')
+        cloud_digest._send_queue(pend, "s1", self.server.url, "tka_x_y_z", self.state, time.monotonic() + 4)
+        self.assertEqual(self.server.requests[0][1].count(b"\n"), 1)
+
+    def test_a_boolean_line_number_is_not_a_receipt(self):
+        self.serve([(200, {"results": [{"line": True, "status": "accepted"}, {"line": 2, "status": "accepted"},
+                                       {"line": 3, "status": "accepted"}]}, {})])
+        cloud_digest.run(self.payload, self.state)
+        self.assertEqual(len(self.queue()), 3)
+
+    def test_state_is_private(self):
+        import stat
+        self.state.mkdir()
+        self.state.chmod(0o755)
+        self.serve([(503, None, {})])
+        cloud_digest.run(self.payload, self.state)
+        self.assertEqual(stat.S_IMODE(self.state.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((self.state / "s1.pending.jsonl").stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE((self.state / "send-state.json").stat().st_mode), 0o600)
 
 
 if __name__ == "__main__":

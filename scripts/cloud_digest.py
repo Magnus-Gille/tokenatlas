@@ -39,8 +39,8 @@ ROW_KEYS = ("uuid", "timestamp", "sessionId", "requestId", "cwd", "entrypoint", 
 MESSAGE_KEYS = ("id", "model", "role", "stop_reason", "turn_id", "turnId")
 COUNTERS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
 LABELS = ("service_tier", "speed", "inference_geo", "type")
-LABEL = re.compile(r"[\w.\-]{1,32}")  # the receiver's LABEL and TAG rules (cloud-ingest/src/validate.ts)
-TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:\-\[\]]{0,63}")
+LABEL = re.compile(r"[\w.\-]{1,32}", re.ASCII)  # the receiver's LABEL and TAG rules (cloud-ingest/src/validate.ts): JS \w is ASCII
+TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:\-\[\]]{0,63}", re.ASCII)
 _REMINDERS_ONLY = re.compile(r"\s*(?:<system-reminder>.*?</system-reminder>\s*)+", re.S)
 _TOOL_RESULTS = ("tool_result", "tool_use_result")
 
@@ -190,7 +190,7 @@ def _retry_seconds(value) -> int | None:
     if not isinstance(value, str) or not value.strip():
         return None
     value = value.strip()
-    if value.isdigit():
+    if value.isascii() and value.isdigit():
         return int(value)
     try:
         when = parsedate_to_datetime(value)
@@ -215,8 +215,8 @@ def _post(url: str, token: str, body: bytes, timeout: float = POST_TIMEOUT) -> P
         retry = _retry_seconds(exc.headers.get("Retry-After") if exc.headers else None)
         try:
             return PostResult(exc.code, retry, exc.read(1024 * 1024))
-        except OSError:
-            return PostResult(exc.code)
+        except (OSError, http.client.HTTPException):  # a body cut short still leaves the status and Retry-After
+            return PostResult(exc.code, retry)
     except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):  # a redirect left unfollowed, a dropped connection, a timeout
         return PostResult()
 
@@ -259,27 +259,58 @@ def _load_send_state(state: Path) -> dict:
         return {}
 
 
-def _save_send_state(state: Path, data: dict, before: dict, session: str) -> None:
-    """Merge this hook's changes into the file as it is now: sessions share it, each only owns what it changed."""
+def _mutate_state(state: Path, change) -> None:
+    """Apply ``change(now)`` to the send-state file as it is now, under the state lock."""
     try:
         with (state / "send-state.lock").open("w") as lock:
             if fcntl:
                 fcntl.flock(lock, fcntl.LOCK_EX)
             now = _load_send_state(state)
-            for key in ("backoff_until", "retry_until", "failures", "disabled_for", "last_ok"):
-                if data.get(key) != before.get(key):
-                    if data.get(key) is None:
-                        now.pop(key, None)
-                    else:
-                        now[key] = data[key]
-            now["quarantined"] = int(now.get("quarantined", 0)) + int(data.get("quarantined", 0)) - int(before.get("quarantined", 0))
-            if session in data.get("queued", {}):
-                now.setdefault("queued", {})[session] = data["queued"][session]
+            change(now)
             tmp = state / f"send-state.json.{os.getpid()}.tmp"
             tmp.write_text(json.dumps(now, separators=(",", ":")))
             os.replace(tmp, state / "send-state.json")
     except OSError:
         pass
+
+
+def _retry_map(send: dict) -> dict:
+    value = send.get("retry_until")
+    return value if isinstance(value, dict) else {}  # an older state file held one number
+
+
+def _save_send_state(state: Path, data: dict, before: dict, session: str) -> None:
+    """Merge this hook's changes into the file as it is now: sessions share it, each only owns what it changed."""
+    def change(now: dict) -> None:
+        for key in ("backoff_until", "failures", "disabled_for", "last_ok"):
+            if data.get(key) != before.get(key):
+                if data.get(key) is None:
+                    now.pop(key, None)
+                else:
+                    now[key] = data[key]
+        theirs = dict(_retry_map(now))
+        for tag, until in _retry_map(data).items():  # server-directed deadlines only ever grow, per destination
+            if until != _retry_map(before).get(tag):
+                theirs[tag] = max(float(theirs.get(tag, 0)), float(until))
+        now["retry_until"] = theirs
+        now["quarantined"] = int(now.get("quarantined", 0)) + int(data.get("quarantined", 0)) - int(before.get("quarantined", 0))
+        if session in data.get("queued", {}):
+            now.setdefault("queued", {})[session] = data["queued"][session]
+
+    _mutate_state(state, change)
+
+
+def _note_stranded(state: Path, name: str, rows: int | None) -> None:
+    """Record (or, with None, clear) a queue left unsent because it is bound to another destination."""
+    def change(now: dict) -> None:
+        stranded = now.setdefault("stranded", {})
+        if rows is None:
+            stranded.pop(name, None)
+        else:
+            stranded[name] = rows
+            now.setdefault("queued", {})[name] = rows
+
+    _mutate_state(state, change)
 
 
 def _dest_tag(url: str, token: str) -> str:
@@ -313,14 +344,15 @@ def _quarantine(state: Path, send: dict, line: bytes, status: str, code: str | N
 MAX_RETRY_AFTER = 24 * 3600
 
 
-def _backoff(send: dict, retry_after: int | None) -> None:
+def _backoff(send: dict, retry_after: int | None, tag: str = "", fixed: int | None = None) -> None:
     send["failures"] = int(send.get("failures", 0)) + 1
-    if retry_after is not None:  # the server said when: kept apart from our own back-off, SessionEnd must not skip it
+    if retry_after is not None:  # the server said when: kept per destination and apart from our own back-off
         until = time.time() + min(max(retry_after, 1), MAX_RETRY_AFTER)
-        send["retry_until"] = max(float(send.get("retry_until", 0)), until)
-        send["backoff_until"] = max(float(send.get("backoff_until", 0)), until)
+        retry = dict(_retry_map(send))
+        retry[tag] = max(float(retry.get(tag, 0)), until)
+        send["retry_until"] = retry
         return
-    send["backoff_until"] = time.time() + min(30 * 2 ** (send["failures"] - 1), 3600)
+    send["backoff_until"] = time.time() + (fixed if fixed is not None else min(30 * 2 ** (send["failures"] - 1), 3600))
 
 
 def _from_worker(res: PostResult) -> bool:
@@ -364,12 +396,14 @@ def _send_queue(pending: Path, session: str, url: str, token: str, state: Path, 
     """Send what is queued, within the time budget. Per-line receipts decide what leaves the queue (design section 7)."""
     send = _load_send_state(state)
     before = json.loads(json.dumps(send))
-    lines = [_with_session(l, session) for l in pending.read_bytes().splitlines(keepends=True) if l.endswith(b"\n")] if pending.exists() else []
+    tag = _dest_tag(url, token)
+    # complete, non-blank lines only; nothing is parsed until a batch is actually sent
+    lines = [l for l in pending.read_bytes().splitlines(keepends=True) if l.endswith(b"\n") and l.strip()] if pending.exists() else []
     try:
         if send.get("disabled_for") in (_token_tag(token), f"426:{CLIENT_PROTOCOL}"):
             return  # the token (or this client) was refused; nothing changes until the token or the script does
-        if time.time() < float(send.get("retry_until", 0)):
-            return  # the server named a time: even the container's last chance waits for it
+        if time.time() < float(_retry_map(send).get(tag, 0)):
+            return  # this destination named a time: even the container's last chance waits for it
         if time.time() < float(send.get("backoff_until", 0)) and not last_chance:
             return  # SessionEnd is the container's last chance, so it tries anyway
         max_rows = MAX_ROWS
@@ -379,7 +413,7 @@ def _send_queue(pending: Path, session: str, url: str, token: str, state: Path, 
                 _write_queue(pending, lines)
                 continue
             n = _take(lines, max_rows)
-            batch = lines[:n]
+            batch = [_with_session(l, session) for l in lines[:n]]
             res = _post(url, token, b"".join(batch), min(POST_TIMEOUT, deadline - time.monotonic() - 0.2))
             if res.status == 200:
                 try:
@@ -406,7 +440,7 @@ def _send_queue(pending: Path, session: str, url: str, token: str, state: Path, 
                 lines = kept + lines[n:]
                 _write_queue(pending, lines)
                 if kept:
-                    _backoff(send, 300)  # quota: do not hammer until the next window
+                    _backoff(send, None, tag, fixed=300)  # quota: do not hammer until the next window
                     break
                 send["failures"], send["last_ok"] = 0, time.time()
             elif res.status == 413:
@@ -427,18 +461,34 @@ def _send_queue(pending: Path, session: str, url: str, token: str, state: Path, 
                 _warn(state, "ingest endpoint requires a newer cloud_digest.py (HTTP 426); sending is off until it is updated")
                 break
             else:  # 429, 5xx, timeout, refusal: keep everything and wait
-                _backoff(send, res.retry_after if res.status in (429, 503) else None)
+                _backoff(send, res.retry_after if res.status in (429, 503) else None, tag)
                 break
     finally:
         send.setdefault("queued", {})[session] = len(lines)  # what a reclaimed container would lose, early returns included
         _save_send_state(state, send, before, session)
 
 
-def _digest_session(transcript: Path, session: str, state: Path, wait: float, deadline: float | None = None) -> int:
-    """Digest new transcript lines (main, subagents, workflow subagents) into the spool and the pending queue."""
+def _sizes(transcript: Path) -> dict:
+    out = {}
+    for _, file in _files(transcript):
+        try:
+            out[file] = file.stat().st_size
+        except OSError:
+            pass
+    return out
+
+
+def _digest_session(transcript: Path, session: str, state: Path, wait: float, deadline: float | None = None,
+                    pending: Path | None = None, final: bool = False) -> int:
+    """Digest new transcript lines (main, subagents, workflow subagents) into the spool and the pending queue.
+
+    ``final`` (SessionEnd) is the last chance: it always lets the transcript settle and rescans every file when any of
+    them grew, including during the first pass. Other hooks only wait when the first pass found nothing."""
     project = transcript.parent.name or "project"
-    total, pending = 0, state / f"{session}.pending.jsonl"
+    total = 0
+    pending = pending or state / f"{session}.pending.jsonl"
     for attempt in range(2):
+        seen = _sizes(transcript)  # taken before reading, so a row appended mid-pass counts as growth
         for relative, file in _files(transcript):
             if deadline is not None and time.monotonic() > deadline:
                 return total  # offsets are saved per file: the next hook carries on from here
@@ -453,20 +503,21 @@ def _digest_session(transcript: Path, session: str, state: Path, wait: float, de
                     fh.write("".join(json.dumps({**r, "session": session, "_path": relative}, separators=(",", ":")) + "\n" for r in rows))
             offset_file.write_text(json.dumps({"offset": offset, "head": _head(file)}))
             total += len(rows)
-        # The transcript can lag the hook: a final hook gives the last usage row a moment to land, even after a first find.
-        if attempt or wait <= 0 or not _grew(transcript, wait):
+        # The transcript can lag the hook: give the last usage row a moment to land (always at SessionEnd).
+        if attempt or wait <= 0 or (total and not final) or not _grew(transcript, wait, seen):
             break
     return total
 
 
-def _grew(transcript: Path, wait: float) -> bool:
-    size = transcript.stat().st_size
+def _grew(transcript: Path, wait: float, seen: dict) -> bool:
+    """True once any transcript file differs from the sizes ``seen`` before the pass (checked at once, then polled)."""
     end = time.monotonic() + wait
-    while time.monotonic() < end:
-        time.sleep(0.1)
-        if transcript.stat().st_size != size:
+    while True:
+        if _sizes(transcript) != seen:
             return True
-    return False
+        if time.monotonic() >= end:
+            return False
+        time.sleep(0.1)
 
 
 def _locked(state: Path, session: str, until: float | None = None):
@@ -484,60 +535,127 @@ def _locked(state: Path, session: str, until: float | None = None):
     return lock
 
 
-def _bind(state: Path, session: str, url: str, token: str) -> None:
+def _queue_rows(path: Path) -> int:
     try:
-        (state / f"{session}.dest").write_text(_dest_tag(url, token))
+        return sum(1 for l in path.read_bytes().splitlines(keepends=True) if l.endswith(b"\n") and l.strip())
     except OSError:
-        pass
+        return 0
 
 
-def _adopted(state: Path, name: str, url: str, token: str) -> bool:
-    """A leftover queue is swept only when bound to this destination (or the owner opted in to adopting unbound ones)."""
+def _claim(state: Path, name: str, url: str, token: str) -> bool:
+    """May this queue be sent with the current URL and token? Call under the queue's lock.
+
+    Yes when it is bound to this destination, when it is empty (it is bound now), or when the owner overrides:
+    TOKENATLAS_CLOUD_REBIND=1 takes over any queue (a rotated token), TOKENATLAS_CLOUD_ADOPT_LEGACY=1 only unbound ones.
+    A takeover is written down before anything is sent; if it cannot be written the queue is not sent."""
+    want = _dest_tag(url, token)
+    dest = state / f"{name}.dest"
     try:
-        return (state / f"{name}.dest").read_text().strip() == _dest_tag(url, token)
+        bound = dest.read_text().strip()
     except OSError:
-        return os.environ.get("TOKENATLAS_CLOUD_ADOPT_LEGACY") == "1"
+        bound = None
+    if bound == want:
+        return True
+    pending = state / f"{name}.pending.jsonl"
+    if not _queue_rows(pending):
+        allowed = True  # nothing to relabel
+    elif bound is None:
+        allowed = os.environ.get("TOKENATLAS_CLOUD_ADOPT_LEGACY") == "1" or os.environ.get("TOKENATLAS_CLOUD_REBIND") == "1"
+    else:
+        allowed = os.environ.get("TOKENATLAS_CLOUD_REBIND") == "1"
+    if not allowed:
+        return False
+    try:
+        dest.write_text(want)
+    except OSError:
+        return False
+    return True
+
+
+def _claimed(state: Path, name: str, url: str, token: str) -> bool:
+    ok = _claim(state, name, url, token)
+    if ok and name in _load_send_state(state).get("stranded", {}):
+        _note_stranded(state, name, None)
+    return ok
+
+
+def _queue_for(state: Path, session: str, url: str, token: str) -> tuple[str, bool]:
+    """(queue this session spools to, whether it may be sent with the current settings).
+
+    Its own queue, unless that one still holds a backlog for another destination: then new rows go to a queue of their
+    own and the old backlog is left alone (and reported), never relabelled."""
+    if not url:
+        return session, False
+    if _claimed(state, session, url, token):
+        return session, True
+    _warn_stranded(state, [session])
+    alt = f"{session[:48]}_{_dest_tag(url, token)[:8]}"
+    return alt, _claimed(state, alt, url, token)
+
+
+def _warn_stranded(state: Path, names: list[str]) -> None:
+    for name in names:
+        _note_stranded(state, name, _queue_rows(state / f"{name}.pending.jsonl"))
+    _warn(state, f"{len(names)} queue(s) bound to another ingest URL/token were not sent ({', '.join(names)[:200]}); "
+                 "set TOKENATLAS_CLOUD_REBIND=1 to send them with the current settings after a token rotation")
 
 
 def run(payload: dict, state: Path = STATE) -> int:
-    """Handle one hook payload (Stop by default); returns the number of digest rows queued."""
+    """Handle one hook payload (Stop by default); returns the number of digest rows queued. Files it makes are 0600."""
+    old = os.umask(0o077)
+    try:
+        return _run(payload, state)
+    finally:
+        os.umask(old)
+
+
+def _run(payload: dict, state: Path) -> int:
     deadline = time.monotonic() + BUDGET
     event = payload.get("hook_event_name")
     transcript = Path(payload.get("transcript_path") or "")
     session = str(payload.get("session_id") or transcript.stem)
     url, token = os.environ.get("TOKENATLAS_CLOUD_URL"), os.environ.get("TOKENATLAS_CLOUD_TOKEN", "")
     total, handled = 0, False
-    state.mkdir(parents=True, exist_ok=True)
+    state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(state, 0o700)  # the queue holds usage, working directories and branches
+    except OSError:
+        pass
     if transcript.is_file() and SESSION_ID.fullmatch(session):
         lock = _locked(state, session, deadline - 1.0)  # overlapping hooks take turns, within the budget
         if lock:
             handled = True
             with lock:
                 wait = float(os.environ.get("TOKENATLAS_CATCHUP_SECONDS", "1.0")) if event in ("Stop", "SessionEnd") else 0.0
-                total = _digest_session(transcript, session, state, min(wait, max(0.0, deadline - time.monotonic() - 2.0)), deadline - 1.0)
-                pending = state / f"{session}.pending.jsonl"
-                if url:  # this session's own queue is bound to the settings it runs under
-                    _bind(state, session, url, token)
-                if url and pending.exists() and pending.stat().st_size:
+                name, sendable = _queue_for(state, session, url or "", token)  # the binding is checked before anything is appended
+                pending = state / f"{name}.pending.jsonl"
+                total = _digest_session(transcript, session, state, min(wait, max(0.0, deadline - time.monotonic() - 2.0)),
+                                        deadline - 1.0, pending, event == "SessionEnd")
+                if url and sendable and pending.exists() and pending.stat().st_size:
                     try:
-                        _send_queue(pending, session, url, token, state, deadline, event == "SessionEnd")
+                        _send_queue(pending, name, url, token, state, deadline, event == "SessionEnd")
                     except Exception:  # noqa: BLE001 - offline or refused: keep the lines queued
                         pass
     if url and event in ("SessionStart", "SessionEnd"):
-        # A resumed or ending container flushes the queues other sessions left behind.
+        # A resumed or ending container flushes the queues other sessions left behind, if they belong to this destination.
+        skipped = []
         for other in sorted(state.glob("*.pending.jsonl")):
             name = other.name[: -len(".pending.jsonl")]
             if (name == session and handled) or not SESSION_ID.fullmatch(name) or time.monotonic() > deadline - 0.5:
                 continue
-            if not _adopted(state, name, url, token):
-                continue  # another or unknown destination: never send it with these credentials
             lock = _locked(state, name)
             if lock:
                 with lock:
+                    if not _claimed(state, name, url, token):  # checked under the lock: the binding may have just changed
+                        if _queue_rows(other):
+                            skipped.append(name)
+                        continue
                     try:
                         _send_queue(other, name, url, token, state, deadline, event == "SessionEnd")
                     except Exception:  # noqa: BLE001
                         pass
+        if skipped:
+            _warn_stranded(state, skipped)
     return total
 
 
