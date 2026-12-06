@@ -49,8 +49,13 @@ _REMINDERS_ONLY = re.compile(r"\s*(?:<system-reminder>.*?</system-reminder>\s*)+
 _TOOL_RESULTS = ("tool_result", "tool_use_result")
 
 
+MAX_COUNTER = 2**53 - 1  # the receiver's Number.MAX_SAFE_INTEGER
+MAX_ITERATIONS = 64
+ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", re.ASCII)  # the receiver's ID rule
+
+
 def _count(value):
-    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+    return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= MAX_COUNTER else None
 
 
 def _counters(source: object, keys=COUNTERS) -> dict:
@@ -82,7 +87,7 @@ def safe_usage(usage: dict) -> dict:
         value = usage.get(key)
         if isinstance(value, str) and LABEL.fullmatch(value):
             out[key] = value
-    iterations = [_iteration(i) for i in usage.get("iterations", []) if isinstance(i, dict)] if isinstance(usage.get("iterations"), list) else []
+    iterations = [_iteration(i) for i in usage["iterations"][:MAX_ITERATIONS] if isinstance(i, dict)] if isinstance(usage.get("iterations"), list) else []
     if iterations:
         out["iterations"] = iterations
     return out
@@ -124,6 +129,14 @@ def digest_row(row: object) -> dict | None:
         return None
     message = row.get("message") if isinstance(row.get("message"), dict) else {}
     out = {k: row[k] for k in ROW_KEYS if isinstance(row.get(k), (str, bool)) and row.get(k) is not None}
+    for key in ("uuid", "sessionId"):  # the receiver would refuse the row: nothing to send
+        if key in out and not (isinstance(out[key], str) and ID.fullmatch(out[key])):
+            return None
+    for key in ("requestId", "parentSessionId", "agentId", "turn_id", "turnId"):  # optional ids: dropped when invalid
+        if key in out and not (isinstance(out[key], str) and ID.fullmatch(out[key])):
+            del out[key]
+    if "isSidechain" in out and not isinstance(out["isSidechain"], bool):
+        del out["isSidechain"]
     for key in ROW_TAGS:  # optional labels: dropped when the receiver would reject the whole row for them
         if isinstance(out.get(key), str) and not TAG.fullmatch(out[key]):
             del out[key]
@@ -133,9 +146,9 @@ def digest_row(row: object) -> dict | None:
     if row.get("type") == "assistant" and isinstance(message.get("usage"), dict):
         out["type"] = "assistant"
         out["message"] = {k: message[k] for k in MESSAGE_KEYS if isinstance(message.get(k), str)}
-        for key in ("model", "role", "stop_reason"):  # a value the receiver would refuse costs the row: drop the label
-            if key in out["message"] and not TAG.fullmatch(out["message"][key]):
-                del out["message"][key]  # e.g. "<synthetic>" error rows
+        for key, rule in (("model", TAG), ("role", TAG), ("stop_reason", TAG), ("id", ID), ("turn_id", ID), ("turnId", ID)):
+            if key in out["message"] and not rule.fullmatch(out["message"][key]):
+                del out["message"][key]  # a value the receiver would refuse costs the row: drop it, e.g. "<synthetic>" models
         out["message"]["usage"] = safe_usage(message["usage"])
         return out
     if _genuine_user(row):
@@ -220,7 +233,7 @@ def _retry_seconds(value) -> int | None:
         return None
     value = value.strip()
     if value.isascii() and value.isdigit():
-        return int(value)
+        return int(value) if len(value) <= 10 else MAX_RETRY_AFTER  # a longer number is far past the cap (and int() has a size limit)
     try:
         when = parsedate_to_datetime(value)
         if when.tzinfo is None:
@@ -426,7 +439,7 @@ def _send_queue(pending: Path, session: str, url: str, token: str, state: Path, 
     """Send what is queued, within the time budget. Per-line receipts decide what leaves the queue (design section 7)."""
     send = _load_send_state(state)
     before = json.loads(json.dumps(send))
-    lines, queued = [], _count_rows(pending)  # the queue is read only once sending is allowed
+    lines, queued, read = [], _count_rows(pending), False  # the queue is read only once sending is allowed
     try:
         if send.get("disabled_for") in (_token_tag(token), f"426:{CLIENT_PROTOCOL}"):
             return  # the token (or this client) was refused; nothing changes until the token or the script does
@@ -436,7 +449,7 @@ def _send_queue(pending: Path, session: str, url: str, token: str, state: Path, 
             return  # SessionEnd is the container's last chance, so it tries anyway
         # complete, non-blank lines only; nothing is parsed until a batch is actually sent
         lines = [l for l in pending.read_bytes().splitlines(keepends=True) if l.endswith(b"\n") and l.strip()]
-        queued = len(lines)
+        read = True
         max_rows = MAX_ROWS
         while lines and deadline - time.monotonic() > 0.5:
             if len(lines[0]) > MAX_ROW:  # one oversized row must not block the queue
@@ -497,7 +510,7 @@ def _send_queue(pending: Path, session: str, url: str, token: str, state: Path, 
                 _backoff(send, res.retry_after if res.status in (429, 503) else None)
                 break
     finally:
-        send.setdefault("queued", {})[session] = len(lines) if lines else queued  # what a reclaimed container would lose, early returns included
+        send.setdefault("queued", {})[session] = len(lines) if read else queued  # what a reclaimed container would lose, early returns included
         if send != before and not _save_send_state(state, send, before, session) and send.get("retry_until") != before.get("retry_until"):
             _keep_fallback(state, float(send["retry_until"]))  # the shared state was busy: the next hook still reads the deadline
 
@@ -533,18 +546,21 @@ def _digest_session(transcript: Path, session: str, state: Path, wait: float, de
                 saved = json.loads(offset_file.read_text())
             except (OSError, ValueError):
                 saved = None
-            rows, offset, head, hashed = _scan(file, saved)
-            if rows:
-                spool = state / "projects" / project / (f"{session}.jsonl" if not relative else f"{session}/{relative}")
-                spool.parent.mkdir(parents=True, exist_ok=True)
-                with spool.open("a") as fh:
-                    fh.write("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows))
-                with pending.open("a") as fh:
-                    fh.write("".join(json.dumps({**r, "session": session, "_path": relative}, separators=(",", ":")) + "\n" for r in rows))
-            offset_file.write_text(json.dumps({"offset": offset, "head": head, "hashed": hashed}))
+            try:  # one unreadable or vanished file must not stop the others (its offset stays, the next hook retries)
+                rows, offset, head, hashed = _scan(file, saved)
+                if rows:
+                    spool = state / "projects" / project / (f"{session}.jsonl" if not relative else f"{session}/{relative}")
+                    spool.parent.mkdir(parents=True, exist_ok=True)
+                    with spool.open("a") as fh:
+                        fh.write("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows))
+                    with pending.open("a") as fh:
+                        fh.write("".join(json.dumps({**r, "session": session, "_path": relative}, separators=(",", ":")) + "\n" for r in rows))
+                offset_file.write_text(json.dumps({"offset": offset, "head": head, "hashed": hashed}))
+            except OSError:
+                continue
             total += len(rows)
         # The transcript can lag the hook: give the last usage row a moment to land (always at SessionEnd).
-        if wait <= 0 or (not final and (attempt or total)) or not _grew(transcript, settle_end, seen):
+        if wait <= 0 or time.monotonic() >= settle_end or (not final and (attempt or total)) or not _grew(transcript, settle_end, seen):
             break
     return total
 
@@ -607,15 +623,17 @@ def _run(payload: dict, state: Path) -> int:
                     appear = time.monotonic() + min(wait, max(0.0, deadline - time.monotonic() - 2.0))
                     while not transcript.is_file() and time.monotonic() < appear:
                         time.sleep(0.1)
-                if transcript.is_file():
-                    total = _digest_session(transcript, session, state, min(wait, max(0.0, deadline - time.monotonic() - 2.0)),
-                                            deadline - 1.0, event == "SessionEnd")
-                pending = state / f"{session}.pending.jsonl"
-                if url and pending.exists() and pending.stat().st_size:
-                    try:
-                        _send_queue(pending, session, url, token, state, deadline, event == "SessionEnd")
-                    except Exception:  # noqa: BLE001 - offline or refused: keep the lines queued
-                        pass
+                try:
+                    if transcript.is_file():
+                        total = _digest_session(transcript, session, state, min(wait, max(0.0, deadline - time.monotonic() - 2.0)),
+                                                deadline - 1.0, event == "SessionEnd")
+                finally:  # whatever the digest did, what is already queued still goes out
+                    pending = state / f"{session}.pending.jsonl"
+                    if url and pending.exists() and pending.stat().st_size:
+                        try:
+                            _send_queue(pending, session, url, token, state, deadline, event == "SessionEnd")
+                        except Exception:  # noqa: BLE001 - offline or refused: keep the lines queued
+                            pass
     return total
 
 

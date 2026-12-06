@@ -772,6 +772,86 @@ class CloudSendTest(unittest.TestCase):
         total = cloud_digest.run({**self.payload, "hook_event_name": "SessionEnd"}, self.state)
         self.assertEqual(total, 3)
 
+    def test_queued_is_zero_after_a_clean_flush(self):
+        self.serve([(200, "ok", {})])
+        cloud_digest.run(self.payload, self.state)
+        self.assertEqual(self.queue(), [])
+        self.assertEqual(self.send_state()["queued"]["s1"], 0)
+
+    def test_an_unreadable_subagent_file_does_not_stop_the_rest(self):
+        sub = self.proj / "s1" / "subagents"
+        sub.mkdir(parents=True)
+        write(sub / "agent-bad.jsonl", [assistant("b1", "2026-11-20T10:00:08Z", "reqb")])
+        write(sub / "agent-ok.jsonl", [assistant("o1", "2026-11-20T10:00:09Z", "reqo")])
+        (sub / "agent-bad.jsonl").chmod(0)
+        self.addCleanup((sub / "agent-bad.jsonl").chmod, 0o600)
+        self.serve([(200, "ok", {})])
+        self.assertEqual(cloud_digest.run(self.payload, self.state), 4)  # the three main rows and the readable agent
+        self.assertEqual(self.queue(), [])
+
+    def test_the_queue_is_sent_even_when_the_digest_raises(self):
+        self.serve([(200, "ok", {})])
+        self.state.mkdir()
+        (self.state / "s1.pending.jsonl").write_text('{"uuid":"o1","_path":""}\n')
+        real = cloud_digest._digest_session
+        cloud_digest._digest_session = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom"))
+        self.addCleanup(setattr, cloud_digest, "_digest_session", real)
+        with self.assertRaises(RuntimeError):
+            cloud_digest.run(self.payload, self.state)
+        self.assertEqual(self.queue(), [])
+
+    def test_a_huge_retry_after_is_clamped_not_an_error(self):
+        self.assertEqual(cloud_digest._retry_seconds("9" * 5000), cloud_digest.MAX_RETRY_AFTER)
+
+    def test_session_end_stops_rescanning_at_the_settle_window(self):
+        import os
+        import threading
+        os.environ["TOKENATLAS_CATCHUP_SECONDS"] = "0.5"
+        stop = threading.Event()
+
+        def grow():
+            while not stop.is_set():
+                with self.transcript.open("a") as fh:
+                    fh.write('{"type":"attachment"}\n')
+                time.sleep(0.05)
+
+        real = cloud_digest._scan
+        cloud_digest._scan = lambda *a, **k: (time.sleep(0.15), real(*a, **k))[1]  # the file grows during every pass
+        self.addCleanup(setattr, cloud_digest, "_scan", real)
+        t = threading.Thread(target=grow)
+        t.start()
+        self.addCleanup(t.join)
+        self.addCleanup(stop.set)
+        start = time.monotonic()
+        cloud_digest.run({**self.payload, "hook_event_name": "SessionEnd"}, self.state)
+        self.assertLess(time.monotonic() - start, 2.0)
+
+    def test_ids_the_receiver_would_refuse(self):
+        def row(**extra):
+            r = assistant("a1", "2026-11-20T10:00:05Z", "req1")
+            r.update(extra)
+            return r
+
+        for key in ("requestId", "parentSessionId", "agentId", "turn_id", "turnId"):  # optional ids: dropped, row kept
+            out = cloud_digest.digest_row(row(**{key: "bad id!"}))
+            self.assertIsNotNone(out)
+            self.assertNotIn(key, out)
+        for key in ("uuid", "sessionId"):  # required identity: no row
+            self.assertIsNone(cloud_digest.digest_row(row(**{key: "bad id!"})))
+        r = row()
+        r["message"] = {**r["message"], "id": "bad id!", "turnId": "x" * 70}
+        out = cloud_digest.digest_row(r)
+        self.assertNotIn("id", out["message"])
+        self.assertNotIn("turnId", out["message"])
+        self.assertNotIn("isSidechain", cloud_digest.digest_row(row(isSidechain="yes")))
+        self.assertTrue(cloud_digest.digest_row(row(isSidechain=True))["isSidechain"])
+
+    def test_counters_and_iterations_follow_the_receiver_limits(self):
+        usage = cloud_digest.safe_usage({"input_tokens": 2**53, "output_tokens": 2**53 - 1, "iterations": [{"input_tokens": 1}] * 70})
+        self.assertNotIn("input_tokens", usage)
+        self.assertEqual(usage["output_tokens"], 2**53 - 1)
+        self.assertEqual(len(usage["iterations"]), 64)
+
 
 if __name__ == "__main__":
     unittest.main()

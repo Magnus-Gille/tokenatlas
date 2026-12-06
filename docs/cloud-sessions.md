@@ -74,7 +74,8 @@ repo hook did not fire in TOKEN-206). Every event digests the new transcript lin
   receiver (known limitation). A receipt must carry exactly one result per line number, else the whole batch stays queued.
 - `413` halves the batch, then quarantines a single row. `429`/`503` honour `Retry-After` (seconds or HTTP-date, up to 24 h) as one
   `retry_until` in `send-state.json`, merged with the larger value; even `SessionEnd` respects it. Other failures back
-  off (30 s doubling to 1 h). Waits for the session lock and for the shared state stop at the hook's deadline.
+  off (30 s doubling to 1 h). `retry_until` is global across all sessions that share the state directory; when the shared state
+  cannot be locked, the deadline is kept in `<state>/retry_until.fallback` (max-merged) and read by the next hook. Waits for the session lock and for the shared state stop at the hook's deadline.
 - Only `SessionEnd` always waits for the transcript to settle (`TOKENATLAS_CATCHUP_SECONDS`, default 1 s) and keeps rescanning
   the main and subagent files while they grow (a half-written line completed late is caught); `Stop` waits only when it
   found nothing. The transcript checkpoint (offset plus a hash of the leading bytes read) is validated, read and renewed
