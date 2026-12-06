@@ -5,7 +5,7 @@ export interface Cursor {
   generation: number;
   seq: number;
   /** The tenant's `deletion_rev` when the cursor was issued: a deletion committed after that (and beyond this cursor's seq) is a gap. */
-  rev?: number;
+  rev?: number; // absent on cursors issued by the pre-revision encoder
 }
 
 const b64 = (s: string) => btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
@@ -21,8 +21,8 @@ export function decodeCursor(text: string): Cursor | null {
     if (!/^[A-Za-z0-9_-]{1,512}$/.test(text)) return null;
     const o = JSON.parse(unb64(text));
     if (typeof o?.t !== "string" || !Number.isSafeInteger(o.g) || !Number.isSafeInteger(o.s) || o.g < 1 || o.s < 0) return null;
-    const r = o.r === undefined ? 0 : o.r;
-    if (!Number.isSafeInteger(r) || r < 0) return null;
+    const r = o.r; // undefined: issued before revisions existed
+    if (r !== undefined && (!Number.isSafeInteger(r) || r < 0)) return null;
     return { tenant: o.t, generation: o.g, seq: o.s, rev: r };
   } catch {
     return null;

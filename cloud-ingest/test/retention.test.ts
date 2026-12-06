@@ -96,7 +96,7 @@ describe("retention fairness and drain", () => {
     for (let i = 0; i < 60; i++) t.raw.prepare("INSERT INTO tenants (tenant_id, name, created_at, retention_days) VALUES (?, 'x', ?, 90)").run(`z${String(i).padStart(3, "0")}`, NOW.toISOString());
     t.add("z059", daysAgo(200));
     let deleted = 0;
-    for (let day = 0; day < 4 && !deleted; day++) deleted += (await purgeExpired(t.deps)).eventsDeleted;
+    for (let day = 0; day < 6 && !deleted; day++) deleted += (await purgeExpired(t.deps)).eventsDeleted;
     assert.equal(deleted, 1);
   });
   it("drains a tombstone backlog bigger than one batch in a single run", async () => {
@@ -108,11 +108,25 @@ describe("retention fairness and drain", () => {
   });
 });
 
+describe("retention continuation", () => {
+  it("a heavy tenant that exhausts the budget does not starve a later tenant with one expired row", async () => {
+    const t = await setup(90);
+    for (let i = 0; i < 30_000; i++) t.add("t1", daysAgo(200));
+    t.add("t2", daysAgo(30));
+    const run = async () => (await purgeExpired(t.deps)).eventsDeleted;
+    await run();
+    await run();
+    assert.equal(count(t.raw, "SELECT count(*) FROM events WHERE tenant_id='t2'"), 0, "the later tenant is served by the second run");
+    for (let i = 0; i < 10 && count(t.raw, "SELECT count(*) FROM events") > 0; i++) await run();
+    assert.equal(count(t.raw, "SELECT count(*) FROM events"), 0, "the heavy tenant is returned to on wraparound");
+  });
+});
+
 describe("erasure script", () => {
   const run = async (args: string[]) => {
     const t = await setup(90);
     t.add("t1", daysAgo(5), "s1", "tokaaaa1"); t.add("t1", daysAgo(5), "s2", "tokaaaa1"); t.add("t1", daysAgo(50), "s2", "tokbbbb2"); t.add("t2", daysAgo(5), "s1", "tokaaaa1");
-    t.raw.exec(erase(args, NOW).sql);
+    t.raw.exec(erase(args).sql);
     return t;
   };
   it("erases one session inside one tenant, with tombstones and the cursor marker", async () => {
@@ -133,12 +147,14 @@ describe("erasure script", () => {
     assert.equal(count(t.raw, "SELECT count(*) FROM events WHERE tenant_id='t1'"), 3);
     assert.match(erase(["--tenant", "t1", "--session", "s1"]).sql, /SELECT changes\(\) AS erased_rows/);
   });
-  it("the replay window starts when the erase executes, not when the SQL file was generated", async () => {
+  it("the replay window starts when the erase executes: the tombstone carries the database clock, not a time baked into the file", async () => {
     const t = await setup(90);
     t.add("t1", daysAgo(5), "s1");
-    t.raw.exec(erase(["--tenant", "t1", "--session", "s1"], new Date(NOW.getTime() - 32 * 86_400_000)).sql); // a stale file
-    await purgeExpired({ db: t.db, clock: { now: () => new Date() } });
-    assert.equal(count(t.raw, "SELECT count(*) FROM tombstones"), 1);
+    const file = erase(["--tenant", "t1", "--session", "s1"]).sql;
+    assert.ok(!/\d{4}-\d{2}-\d{2}T/.test(file), "no timestamp literal in the file");
+    t.raw.exec(file);
+    const stamp = (t.raw.prepare("SELECT deleted_at d FROM tombstones").get() as any).d;
+    assert.ok(Math.abs(Date.now() - Date.parse(stamp)) < 60_000, stamp);
   });
   it("an impossible --before date is refused instead of selecting a whole month", () => {
     for (const d of ["2026-02-31", "2026-02-29", "2026-13-01", "2026-04-31"]) assert.throws(() => erase(["--tenant", "t1", "--before", d]), undefined, d);
@@ -171,14 +187,14 @@ describe("pulling after deletions", () => {
     for (let i = 0; i < 4; i++) t.add("t1", daysAgo(5), "s1");
     t.add("t1", daysAgo(5), "s2");
     for (let i = 0; i < 4; i++) t.add("t1", daysAgo(5), "s3");
-    t.raw.exec(erase(["--tenant", "t1", "--session", "s2"], NOW).sql);
+    t.raw.exec(erase(["--tenant", "t1", "--session", "s2"]).sql);
     assert.equal((await drain(t)).total, 8);
   });
   it("deleting the tail leaves a cursor that stays valid for the next sync", async () => {
     const t = await setup(90);
     for (let i = 0; i < 3; i++) t.add("t1", daysAgo(5), "s1");
     t.add("t1", daysAgo(5), "s2");
-    t.raw.exec(erase(["--tenant", "t1", "--session", "s2"], NOW).sql);
+    t.raw.exec(erase(["--tenant", "t1", "--session", "s2"]).sql);
     const first = await drain(t);
     assert.equal(first.total, 3);
     assert.equal((await pull(t, first.cursor)).status, 200);
@@ -187,17 +203,17 @@ describe("pulling after deletions", () => {
     const t = await setup(90);
     for (let i = 0; i < 4; i++) t.add("t1", daysAgo(5), "s1");
     const early = (await pull(t)).next;
-    t.raw.exec(erase(["--tenant", "t1", "--session", "s1"], NOW).sql);
+    t.raw.exec(erase(["--tenant", "t1", "--session", "s1"]).sql);
     t.add("t1", daysAgo(5), "s9");
     assert.equal((await pull(t, early)).status, 410);
   });
   it("a second deletion below the previous maximum still invalidates an earlier cursor", async () => {
     const t = await setup(90);
     for (const sess of ["s1", "s1", "s3", "s4", "s4", "s6"]) t.add("t1", daysAgo(5), sess);
-    t.raw.exec(erase(["--tenant", "t1", "--session", "s6"], NOW).sql);
+    t.raw.exec(erase(["--tenant", "t1", "--session", "s6"]).sql);
     const cursor = (await pull(t)).next; // seq 2 under the first deletion
     assert.equal((await pull(t, cursor)).status, 200);
-    t.raw.exec(erase(["--tenant", "t1", "--session", "s3"], NOW).sql);
+    t.raw.exec(erase(["--tenant", "t1", "--session", "s3"]).sql);
     assert.equal((await pull(t, cursor)).status, 410);
   });
   it("an empty tenant after retention gives a cursor that keeps working", async () => {
@@ -238,7 +254,7 @@ describe("robustness", () => {
   it("erasure only deletes rows it tombstoned: a row that arrives while the file runs survives", async () => {
     const t = await setup(90);
     t.add("t1", daysAgo(5), "s1");
-    const statements = erase(["--tenant", "t1", "--session", "s1"], NOW).sql.split(/;\n/).filter((x) => x.trim());
+    const statements = erase(["--tenant", "t1", "--session", "s1"]).sql.split(/;\n/).filter((x) => x.trim());
     t.raw.exec(statements[0] + ";");
     t.add("t1", daysAgo(0), "s1"); // ingested between statement 1 and the delete
     for (const x of statements.slice(1)) t.raw.exec(x + ";");

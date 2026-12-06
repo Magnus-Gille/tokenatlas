@@ -15,7 +15,7 @@ import { isRealDate } from "../src/validate.ts";
 const ID = /^[A-Za-z0-9_-]{1,64}$/;
 const q = (s: string) => `'${s.replace(/'/g, "''")}'`;
 
-export function run(argv: string[], _now = new Date(), opId = randomUUID()): { sql: string } {
+export function run(argv: string[], opId = randomUUID()): { sql: string } {
   const { values } = parseArgs({ args: argv, options: { tenant: { type: "string" }, session: { type: "string" }, "token-id": { type: "string" }, before: { type: "string" } } });
   const tenant = values.tenant;
   if (typeof tenant !== "string" || !ID.test(tenant)) throw new Error("--tenant is required (letters, digits, _ and -)");
@@ -46,6 +46,7 @@ export function run(argv: string[], _now = new Date(), opId = randomUUID()): { s
   const sql = [
     `INSERT INTO tombstones (tenant_id, dedupe_key, deleted_at, op_id) SELECT tenant_id, dedupe_key, ${stamp}, ${op} FROM events WHERE ${scope} ON CONFLICT (tenant_id, dedupe_key) DO UPDATE SET deleted_at = excluded.deleted_at, op_id = excluded.op_id;`,
     `INSERT INTO tenant_state (tenant_id, generation, deleted_through_seq, deletion_rev) SELECT ${t}, 1, MAX(seq), 1 FROM events WHERE tenant_id = ${t} AND ${mine} HAVING COUNT(*) > 0 ON CONFLICT (tenant_id) DO UPDATE SET deleted_through_seq = MAX(deleted_through_seq, excluded.deleted_through_seq), deletion_rev = deletion_rev + 1;`,
+    `INSERT INTO deletion_log (tenant_id, rev, max_seq) SELECT ${t}, (SELECT deletion_rev FROM tenant_state WHERE tenant_id = ${t}), MAX(seq) FROM events WHERE tenant_id = ${t} AND ${mine} HAVING COUNT(*) > 0;`,
     `DELETE FROM events WHERE tenant_id = ${t} AND ${mine};`,
     `SELECT changes() AS erased_rows;`,
     "",

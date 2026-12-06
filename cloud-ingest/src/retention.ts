@@ -9,7 +9,6 @@
 import type { Deps } from "./ports.ts";
 
 export const BATCH_ROWS = 500;
-export const MAX_BATCHES_PER_TENANT = 20;
 export const TOMBSTONE_DAYS = 30;
 export const QUOTA_DAYS = 14;
 export const TOMBSTONE_BATCH = 5000;
@@ -29,6 +28,7 @@ export interface PurgeResult {
 export const BY_SEQS = "tenant_id = ? AND seq IN (SELECT value FROM json_each(?))";
 export const TOMBSTONE_SQL = `INSERT INTO tombstones (tenant_id, dedupe_key, deleted_at) SELECT tenant_id, dedupe_key, ? FROM events WHERE ${BY_SEQS} ON CONFLICT (tenant_id, dedupe_key) DO NOTHING`;
 export const MARK_SQL = "INSERT INTO tenant_state (tenant_id, generation, deleted_through_seq, deletion_rev) VALUES (?, 1, ?, 1) ON CONFLICT (tenant_id) DO UPDATE SET deleted_through_seq = MAX(deleted_through_seq, excluded.deleted_through_seq), deletion_rev = deletion_rev + 1";
+export const LOG_SQL = "INSERT INTO deletion_log (tenant_id, rev, max_seq) SELECT tenant_id, deletion_rev, ? FROM tenant_state WHERE tenant_id = ?";
 export const DELETE_SQL = `DELETE FROM events WHERE ${BY_SEQS}`;
 
 const CURSOR_JOB = "retention_tenant_cursor";
@@ -48,43 +48,49 @@ export async function purgeExpired(deps: Deps): Promise<PurgeResult> {
   }
   calls++;
   await deps.db.batch([{ sql: "DELETE FROM quota_day WHERE day < ?", params: [new Date(now.getTime() - QUOTA_DAYS * DAY_MS).toISOString().slice(0, 10)] }]);
-  // Tenants are visited in a stable order from a persisted continuation cursor, so a run that ends early resumes where it stopped.
+  // Tenants are visited in a stable circle: first those after the saved cursor, then (wrapping round) those up to and including it.
+  // The cursor is the last tenant that got work this run, so a tenant that used up the budget is revisited only after the others.
   calls++;
   const saved = (await deps.db.all<{ value: string }>("SELECT value FROM job_state WHERE name = ?", [CURSOR_JOB]))[0]?.value ?? "";
   calls++;
-  const tenants = await deps.db.all<{ tenant_id: string; retention_days: number }>("SELECT tenant_id, retention_days FROM tenants WHERE tenant_id > ? ORDER BY tenant_id LIMIT ?", [saved, MAX_DB_CALLS]);
-  let doneThrough = saved; // last tenant fully handled this run
-  let finished = true;
+  const tenants = await deps.db.all<{ tenant_id: string; retention_days: number }>("SELECT tenant_id, retention_days FROM tenants ORDER BY (tenant_id <= ?), tenant_id LIMIT ?", [saved, MAX_DB_CALLS]);
+  let last = saved;
+  let finished = tenants.length < MAX_DB_CALLS; // false when more tenants exist than one run lists
   for (const t of tenants) {
+    result.tenants++;
     const days = Number(t.retention_days);
-    if (!Number.isInteger(days) || days < 1 || days > MAX_RETENTION_DAYS) { doneThrough = t.tenant_id; result.tenants++; continue; } // a corrupt setting must never delete everything
+    if (!Number.isInteger(days) || days < 1 || days > MAX_RETENTION_DAYS) { last = t.tenant_id; continue; } // a corrupt setting must never delete everything
     const cutoff = new Date(now.getTime() - days * DAY_MS).toISOString();
-    let tenantDone = true;
-    for (let batch = 0; ; batch++) {
-      if (batch >= MAX_BATCHES_PER_TENANT) { result.moreToDo = true; break; } // this tenant has more; the next full pass continues it
-      if (calls + 1 + 1 > MAX_DB_CALLS - 1) { tenantDone = false; break; } // keep room for the cursor save
+    let worked = false, out = false; // worked: at least one batch of this tenant was deleted
+    for (;;) {
+      if (calls + 1 > MAX_DB_CALLS - 1) { out = true; break; } // budget (keeping one call for the cursor save)
       calls++;
       const seqs = (await deps.db.all<{ seq: number }>("SELECT seq FROM events WHERE tenant_id = ? AND received_at < ? ORDER BY seq LIMIT ?", [t.tenant_id, cutoff, BATCH_ROWS])).map((r) => Number(r.seq));
       if (!seqs.length) break;
-      if (calls + 1 > MAX_DB_CALLS - 1) { tenantDone = false; break; }
+      if (calls + 1 > MAX_DB_CALLS - 1) { out = true; break; } // found work but no budget to do it: retry this batch next run
       calls++;
       const list = JSON.stringify(seqs);
       const changes = await deps.db.batch([
         { sql: TOMBSTONE_SQL, params: [now.toISOString(), t.tenant_id, list] },
         { sql: MARK_SQL, params: [t.tenant_id, Math.max(...seqs)] },
+        { sql: LOG_SQL, params: [Math.max(...seqs), t.tenant_id] },
         { sql: DELETE_SQL, params: [t.tenant_id, list] },
       ]);
-      result.eventsDeleted += changes[2];
+      result.eventsDeleted += changes[3];
+      worked = true;
       if (seqs.length < BATCH_ROWS) break;
     }
-    if (!tenantDone) { finished = false; break; }
-    doneThrough = t.tenant_id;
-    result.tenants++;
+    if (out) {
+      finished = false;
+      result.moreToDo = true;
+      if (worked) last = t.tenant_id; // partly done: the next run goes on after it and returns to it on wraparound; untouched: it goes first next run
+      break;
+    }
+    last = t.tenant_id;
   }
-  if (tenants.length >= MAX_DB_CALLS) finished = false; // more tenants than one run lists
-  if (!finished) result.moreToDo = true;
-  const next = finished ? "" : doneThrough;
+  const next = finished ? "" : last;
   if (next !== saved) await deps.db.batch([{ sql: "INSERT INTO job_state (name, value) VALUES (?, ?) ON CONFLICT (name) DO UPDATE SET value = excluded.value", params: [CURSOR_JOB, next] }]);
+  if (!finished) result.moreToDo = true;
   deps.log?.("retention", { tenants: String(result.tenants), events_deleted: String(result.eventsDeleted), tombstones_deleted: String(result.tombstonesDeleted), more: String(result.moreToDo) });
   return result;
 }

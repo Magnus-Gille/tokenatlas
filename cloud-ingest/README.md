@@ -44,6 +44,22 @@ Single tenant: `events.seq` is one database-wide sequence that pull envelopes ex
 second tenant (the generated file fails with an error) until tenant-local sequencing exists. `revoke` likewise fails the executed
 file when no token was revoked (unknown or already-revoked id), because `wrangler d1 execute --file` discards SELECT results.
 
+## Upgrading
+
+- Order: run `wrangler d1 migrations apply tokenatlas-ingest --remote` BEFORE `wrangler deploy`. The new Worker reads `write_id`,
+  `deletion_rev`, `deletion_log` and `job_state`, so on an un-migrated database it answers 500 on every request.
+- `0002_review_fixes.sql` starts with a preflight: a database with more than one tenant fails with
+  `CHECK constraint failed: single_tenant_required_see_cloud_ingest_README` and nothing is applied. Remove or merge the extra tenants
+  (the service is single-tenant until tenant-local sequencing exists) and apply again.
+- The migration backfills `deletion_rev = 1` and a `deletion_log` row for tenants with earlier deletions, so cursors issued before
+  the upgrade cannot slip past them.
+- Admin files rely on `wrangler d1 execute --file` stopping at the first failing statement. Atomicity of the file as a whole is
+  not assumed: `erase` is safe to re-run (its rows are pinned by an operation id), and a `revoke` or `create-tenant` refusal happens
+  after its guard statement only.
+- The refusal guards use `abs(-9223372036854775808)` ("integer overflow") to fail a file. That is verified only on node:sqlite
+  (SQLite 3.54.1). It needs one manual check on staging D1: run `revoke --token-id nosuchtoken1` through
+  `wrangler d1 execute --remote --file` and confirm the command reports an error.
+
 Deviations from the design text, in `migrations/sqlite/0001_init.sql` and `0002_review_fixes.sql` (ingest write id, deletion revision, erase operation id, retention cursor): `tokens.source` (the namespace bound into dedupe
 keys) and `tokens.daily_row_cap`, `events.content_hash` (for `duplicate` vs `conflict`).
 
@@ -62,12 +78,17 @@ Postgres port needs a lock for tombstone-vs-insert and the `json_each` dialect c
 
 - `src/retention.ts` + the Worker's `scheduled` handler (`[triggers] crons` in `wrangler.toml`, 03:17 UTC daily) delete events whose
   `received_at` is older than the tenant's `retention_days`. Each batch of up to 500 rows is one transaction: tombstones, the
-  `deleted_through_seq` marker (cursors behind it answer 410 and re-pull) and the delete. At most 20 batches per tenant per run;
-  the next day continues (the whole run is capped at 36 database calls so it fits a Worker invocation). Retention visits tenants in
-  stable order from a persisted cursor (`job_state`), so a run that ends early resumes where it stopped, and tombstone cleanup drains
-  up to 30,000 expired rows per run. Pull cursors carry the tenant's deletion revision (`deletion_rev`, advanced by every committed
-  deletion); a cursor that predates a deletion beyond its position gets 410, and a page is re-read if a deletion lands while it is
-  being read, so a re-pull from zero is never wedged by one. Tombstones expire after 30 days, quota counters after 14. Only counts are logged.
+  `deleted_through_seq` marker, the deletion revision and log (below) and the delete. A run is capped at 36 database calls so it
+  fits a Worker invocation; the budget is charged as calls happen. Tenants are visited as a circle from a persisted cursor
+  (`job_state`): a run goes through the tenants after the cursor, then wraps round to those up to it. A tenant that used up the
+  budget after deleting something saves itself as the cursor, so the next run serves the other tenants first and returns to it on
+  wraparound; a tenant that was reached but had no budget left goes first next run. Tombstone cleanup drains up to 30,000 expired
+  rows per run.
+- Cursors carry the tenant's deletion revision (`deletion_rev`, advanced by every committed deletion). `deletion_log` records, per
+  revision, the highest seq deleted. A cursor gets 410 only when a deletion after its revision removed a row beyond its position
+  (seq greater than the cursor's); deleting rows it already read does not force a re-pull. A cursor from before revisions existed
+  (no revision) gets 410 whenever it is below the deletion marker. A page is re-read if a deletion lands while it is being read
+  (503 after 3 tries), and a re-pull from zero is never wedged. Tombstones expire after 30 days, quota counters after 14. Only counts are logged.
 - `node admin/erase.ts --tenant <id> (--session <id> | --token-id <id> | --before YYYY-MM-DD)` prints SQL for
   `wrangler d1 execute`; the last statement selects the erased row count (note: `wrangler d1 execute --file` discards SELECT results, so verify with a count query). The tombstone time is the database clock at execution, so a stale file does not shorten the replay window. Export is `GET /v1/events`.
 - The cron is configuration only: nothing is deployed by CI, and the trigger starts running when the Worker is deployed.

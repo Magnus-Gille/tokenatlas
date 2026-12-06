@@ -7,6 +7,7 @@ import { validateLine, validateWireRow } from "../src/validate.ts";
 import { handle } from "../src/handler.ts";
 import { openSqlite } from "../src/sqlite-adapter.ts";
 import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 
 const rows = readFileSync(new URL("../fixtures/digest-valid.ndjson", import.meta.url), "utf8").trim().split("\n");
 
@@ -120,6 +121,34 @@ describe("timestamps are real calendar dates", () => {
   });
 });
 
+describe("upgrading a populated database with migration 0002", () => {
+  const dir = new URL("../migrations/sqlite/", import.meta.url);
+  const sql = (n: string) => readFileSync(new URL(n, dir), "utf8");
+  it("backfills the deletion revision and log so a pre-migration deletion is still a gap for legacy cursors", async () => {
+    const raw = new DatabaseSync(":memory:");
+    raw.exec(sql("0001_init.sql"));
+    raw.exec("INSERT INTO tenants VALUES ('t1','x','2026-01-01T00:00:00Z',90); INSERT INTO tenant_state VALUES ('t1', 1, 5)");
+    for (let n = 1; n <= 8; n++) raw.prepare("INSERT INTO events (tenant_id, dedupe_key, source, session_id, line_id, ts, received_at, token_id, content_hash, row_json) VALUES ('t1', ?, 's', 's1', ?, 't', 't', 'tok', 'h', '{}')").run(`k${n}`, `l${n}`);
+    raw.exec(sql("0002_review_fixes.sql"));
+    assert.equal((raw.prepare("SELECT deletion_rev r FROM tenant_state").get() as any).r, 1);
+    assert.equal((raw.prepare("SELECT max_seq m FROM deletion_log WHERE tenant_id = 't1' AND rev = 1").get() as any).m, 5);
+    assert.equal((raw.prepare("SELECT COUNT(*) c FROM events WHERE write_id IS NULL").get() as any).c, 8);
+    const t = await mintToken("read");
+    raw.prepare("INSERT INTO tokens (token_id, tenant_id, secret_sha256, scope, source, label, created_at) VALUES (?, 't1', ?, 'read', 's', 'l', 'x')").run(t.tokenId, t.secretSha256);
+    const db = { all: async (q: string, p: any[] = []) => raw.prepare(q).all(...p) as any[], batch: async () => [] as number[] };
+    const legacy = btoa(JSON.stringify({ t: "t1", g: 1, s: 2, d: 0 })).replace(/=+$/, "");
+    const res = await handle({ db, clock: { now: () => new Date("2026-11-21T22:00:00Z") } }, { method: "GET", path: "/v1/events", query: { after: legacy }, headers: { authorization: `Bearer ${t.token}` }, body: "" });
+    assert.equal(res.status, 410);
+  });
+  it("refuses to upgrade a database with more than one tenant, with a message that says why", () => {
+    const raw = new DatabaseSync(":memory:");
+    raw.exec(sql("0001_init.sql"));
+    raw.exec("INSERT INTO tenants VALUES ('t1','x','2026-01-01T00:00:00Z',90), ('t2','y','2026-01-01T00:00:00Z',90)");
+    assert.throws(() => raw.exec(sql("0002_review_fixes.sql")), /single_tenant_required/);
+    assert.throws(() => raw.prepare("SELECT write_id FROM events").all(), /no such column/, "nothing of 0002 was applied");
+  });
+});
+
 describe("tokens", () => {
   it("mint and parse", async () => {
     const t = await mintToken("ingest");
@@ -189,6 +218,7 @@ describe("handler behaviours that need operator access", () => {
     await call("POST", "/v1/ingest", i.token, body("a", "b", "c"));
     const cursor = (await call("GET", "/v1/events", r.token, "", { limit: "1" })).headers["x-next-cursor"];
     raw.prepare("INSERT INTO tenant_state (tenant_id, generation, deleted_through_seq, deletion_rev) VALUES ('t1', 1, 2, 1)").run();
+    raw.prepare("INSERT INTO deletion_log (tenant_id, rev, max_seq) VALUES ('t1', 1, 2)").run();
     const expired = await call("GET", "/v1/events", r.token, "", { after: cursor });
     assert.equal(expired.status, 410);
     assert.equal(JSON.parse(expired.body).error.code, "cursor_expired");
@@ -259,12 +289,50 @@ describe("handler behaviours that need operator access", () => {
       const out = await db.all(sql, p);
       if (!injected && /FROM tenant_state/.test(sql)) {
         injected = true;
-        raw.exec("INSERT INTO tenant_state (tenant_id, generation, deleted_through_seq, deletion_rev) VALUES ('t1', 1, 2, 1) ON CONFLICT (tenant_id) DO UPDATE SET deleted_through_seq = 2, deletion_rev = deletion_rev + 1; DELETE FROM events WHERE seq = 2");
+        raw.exec("INSERT INTO tenant_state (tenant_id, generation, deleted_through_seq, deletion_rev) VALUES ('t1', 1, 2, 1) ON CONFLICT (tenant_id) DO UPDATE SET deleted_through_seq = 2, deletion_rev = deletion_rev + 1; INSERT INTO deletion_log (tenant_id, rev, max_seq) SELECT 't1', deletion_rev, 2 FROM tenant_state WHERE tenant_id = 't1'; DELETE FROM events WHERE seq = 2");
       }
       return out;
     } } as any;
     const res = await get(racing, { after: cursor });
     assert.equal(res.status, 410, res.body);
+  });
+
+  // what retention/erase commit, by hand: marker, revision, the per-revision log, and the delete
+  const deleteSeq = (raw: any, seq: number) => raw.exec(
+    `INSERT INTO tenant_state (tenant_id, generation, deleted_through_seq, deletion_rev) VALUES ('t1', 1, ${seq}, 1) ON CONFLICT (tenant_id) DO UPDATE SET deleted_through_seq = MAX(deleted_through_seq, ${seq}), deletion_rev = deletion_rev + 1;
+     INSERT INTO deletion_log (tenant_id, rev, max_seq) SELECT 't1', deletion_rev, ${seq} FROM tenant_state WHERE tenant_id = 't1'; DELETE FROM events WHERE seq = ${seq};`);
+  const legacyCursor = (seq: number) => btoa(JSON.stringify({ t: "t1", g: 1, s: seq, d: 0 })).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  it("a legacy cursor (no revision) is refused with 410 when rows below the deletion marker may have been deleted", async () => {
+    const { raw, mint, call } = await setup();
+    const i = await mint("ingest"), r = await mint("read");
+    await call("POST", "/v1/ingest", i.token, body("a", "b", "c"));
+    raw.exec("INSERT INTO tenant_state (tenant_id, generation, deleted_through_seq, deletion_rev) VALUES ('t1', 1, 5, 0)"); // as left by an un-backfilled upgrade
+    assert.equal((await call("GET", "/v1/events", r.token, "", { after: legacyCursor(2) })).status, 410);
+    assert.equal((await call("GET", "/v1/events", r.token, "", { after: legacyCursor(7) })).status, 200);
+  });
+  it("deleting an already-read row does not force a re-pull; deleting an unread row does", async () => {
+    const { raw, mint, call } = await setup();
+    const i = await mint("ingest"), r = await mint("read");
+    await call("POST", "/v1/ingest", i.token, body("a", "b", "c", "d"));
+    const cursor = (await call("GET", "/v1/events", r.token, "", { limit: "2" })).headers["x-next-cursor"]; // read seq 1-2
+    deleteSeq(raw, 1);
+    const behind = await call("GET", "/v1/events", r.token, "", { after: cursor });
+    assert.equal(behind.status, 200);
+    assert.deepEqual(behind.body.trim().split("\n").map((l) => JSON.parse(l).seq), [3, 4]);
+    deleteSeq(raw, 4);
+    assert.equal((await call("GET", "/v1/events", r.token, "", { after: cursor })).status, 410);
+  });
+  it("answers 503 when the tenant keeps changing under a pull", async () => {
+    const { db, raw, mint } = await setup();
+    const r = await mint("read");
+    raw.exec("INSERT INTO tenant_state (tenant_id) VALUES ('t1')");
+    const churn = { ...db, all: async (sql: string, p?: any) => {
+      const out = await db.all(sql, p);
+      if (/FROM tenant_state/.test(sql)) raw.exec("UPDATE tenant_state SET deletion_rev = deletion_rev + 1");
+      return out;
+    } } as any;
+    const res = await handle({ db: churn, clock: { now: () => new Date("2026-11-21T22:00:00Z") } }, { method: "GET", path: "/v1/events", query: {}, headers: { authorization: `Bearer ${r.token}` }, body: "" });
+    assert.equal(res.status, 503);
   });
   it("duplicates inside one request collapse to one row", async () => {
     const { mint, call } = await setup();

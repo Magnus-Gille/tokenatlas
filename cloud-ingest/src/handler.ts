@@ -232,9 +232,15 @@ async function pull(deps: Deps, req: HttpRequest): Promise<HttpResponse> {
     let after = 0;
     if (cursor) {
       if (cursor.generation !== state.generation) return errorResponse(410, "cursor_reset", "storage was reset: drop the cursor and pull from the start");
-      // A gap exists when a deletion committed after this cursor was issued (the revision moved) and rows up to `deleted` are not all behind it:
-      // a re-pull from zero issues cursors that already carry the current revision, so it can page through live rows below the marker.
-      if (cursor.seq < state.deleted && state.rev !== (cursor.rev ?? 0)) return errorResponse(410, "cursor_expired", "rows behind this cursor were deleted: drop the cursor and pull from the start");
+      // A gap exists when a deletion committed after this cursor was issued removed a row beyond its position (deleting rows it
+      // already read is harmless). A re-pull from zero issues cursors carrying the current revision, so it is never wedged.
+      // A legacy cursor (no revision) cannot be checked: it is a gap whenever it sits below the deletion marker.
+      if (cursor.rev === undefined) {
+        if (cursor.seq < state.deleted) return errorResponse(410, "cursor_expired", "rows behind this cursor were deleted: drop the cursor and pull from the start");
+      } else if (state.rev !== cursor.rev) {
+        const m = (await deps.db.all<{ m: number | null }>("SELECT MAX(max_seq) AS m FROM deletion_log WHERE tenant_id = ? AND rev > ?", [who.tenant, cursor.rev]))[0]?.m;
+        if (m !== null && m !== undefined && Number(m) > cursor.seq) return errorResponse(410, "cursor_expired", "rows behind this cursor were deleted: drop the cursor and pull from the start");
+      }
       after = cursor.seq;
     }
     // Read in small slices so a page never loads much more than the byte cap (rows can be up to 16 KB).
