@@ -21,7 +21,7 @@ function withView(view, limitHit=null, mutate=null) {
   });
 }
 (async () => {
-  const browser = await playwright[process.env.BROWSER_NAME || 'chromium'].launch({headless:true});
+  const browser = await playwright[process.env.BROWSER || process.env.BROWSER_NAME || 'chromium'].launch({headless:true});
   const opened = [];
   const cleanupErrors = [];
   async function pageFor(view, width=1440, limitHit=null, mutate=null) {
