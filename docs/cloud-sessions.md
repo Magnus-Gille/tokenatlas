@@ -79,6 +79,12 @@ repo hook did not fire in TOKEN-206). `SessionStart` and `SessionEnd` also flush
   `retry_until`, kept per destination and merged with the larger value; even `SessionEnd` respects it. Other failures back
   off (30 s doubling to 1 h). Only `SessionEnd` always waits for the transcript to settle (`TOKENATLAS_CATCHUP_SECONDS`,
   default 1 s) and rescans the main and subagent files; `Stop` waits only when it found nothing.
+- Each queue has its own lock (`<queue>.qlock`), taken before the hook claims, appends to or sends from it; a busy queue
+  leaves the transcript offsets unchanged so the next hook retries. Rows spooled while no URL is set go to
+  `<session>_unbound` and, like any unbound queue, are sent only after `TOKENATLAS_CLOUD_ADOPT_LEGACY=1`. Only a missing or
+  zero-byte queue is rebound automatically; any other read error keeps the binding. `SessionEnd` keeps rescanning until the
+  settle window closes (so a half-written line completed late is caught); its `WARNING.txt` entry about stranded queues is
+  removed once they are sendable again.
 - The state directory is created `0700` and its files `0600`. A `401/403` or `426` turns sending off (`<state>/WARNING.txt`) until the token or the script
   changes. All of it is kept in `<state>/send-state.json`, together with how many rows each session still has queued.
 - The hook never exits non-zero and stays inside a 4.5 s budget of the 5 s limit.
