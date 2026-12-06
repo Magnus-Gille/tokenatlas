@@ -10,6 +10,7 @@ All notable changes to this project are documented in this file. The project fol
 
 ### Fixed
 
+- Remote sync back-off (Codex and Fable review of #207): state is kept per destination database and bound to the host behind the tag; a host without tokenatlas no longer counts as a successful sync; a `collect` time-limit stop is recorded as a timeout of the active host while a cancellation records nothing; one out-of-range timestamp no longer breaks `doctor` or the report; `backing_off` honours `TOKENATLAS_BACKOFF_MAX`; `TOKENATLAS_FORCE_SYNC` must be exactly `1`; a never-synced host shows `never`; shared reports are no longer rebuilt for host failures they do not show.
 - The multi-day `top` note counts only requests actually rolled up from child sessions and distinct subagent threads: an orphan subagent's own requests are no longer called children, and two subagent files without an agent id count as two (Codex review of #230).
 
 ## [1.32.0] - 2026-12-04

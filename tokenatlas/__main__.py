@@ -859,7 +859,7 @@ def _main(argv=None):
                     if budget_token:spec['budget_token']=budget_token
                     if not args.shared:spec['dest']=str(path.absolute())  # a private report names its file: a moved copy is rebuilt, never reused
                     store_token=None if args.shared else _store_token(args.db)
-                    state=report_state(history.revision,history.machine,spec,coverage_key(source_status),history.revision_token,store_token,datetime.now(ZoneInfo('UTC')).date().isoformat(),_quota_token(args.db))
+                    state=report_state(history.revision,history.machine,spec,coverage_key(source_status,redact=args.shared),history.revision_token,store_token,datetime.now(ZoneInfo('UTC')).date().isoformat(),_quota_token(args.db))
                 if path.exists() and read_report_state(path)==state:
                     result={'html':str(path.resolve()),'skipped':True,'reason':'unchanged'}
                 else:
@@ -1044,7 +1044,7 @@ def _main(argv=None):
                         if budget_token:spec['budget_token']=budget_token
                         if args.private:spec['dest']=str(path.absolute())  # as in open: a private report names its file
                         store_token=None if not args.private else _store_token(args.db)
-                        state=report_state(history.revision,history.machine,spec,coverage_key(source_status),history.revision_token,store_token,datetime.now(ZoneInfo('UTC')).date().isoformat(),_quota_token(args.db))
+                        state=report_state(history.revision,history.machine,spec,coverage_key(source_status,redact=not args.private),history.revision_token,store_token,datetime.now(ZoneInfo('UTC')).date().isoformat(),_quota_token(args.db))
                     if path.exists() and (args.if_changed or max_age is not None):
                         found=read_report_state(path)
                         age=time.time()-path.stat().st_mtime
