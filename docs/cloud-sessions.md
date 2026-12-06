@@ -59,37 +59,26 @@ example by fetching it in the environment's setup script, which also has to put 
 Set `TOKENATLAS_CLOUD_URL` (the `/v1/ingest` endpoint, `https://` or loopback only) and `TOKENATLAS_CLOUD_TOKEN`
 (`tka_...`, minted with `cloud-ingest/admin/tokens.ts`). Without a URL the hook only spools. Registered events:
 `Stop`, `SessionStart` and `SessionEnd` (a user-level hook in `~/.claude/settings.json` fires for all three; a committed
-repo hook did not fire in TOKEN-206). `SessionStart` and `SessionEnd` also flush queues other sessions left behind.
+repo hook did not fire in TOKEN-206). Every event digests the new transcript lines and flushes only the current session's own queue.
 
 - Each queued row carries `session` and `_path` (`""`, `subagents/agent-*.jsonl` or
   `subagents/workflows/wf_*/agent-*.jsonl`), and is sent with `X-TokenAtlas-Client: 2`.
 - Rows leave the queue only on a per-line receipt of `accepted` or `duplicate`. `conflict`, `rejected`,
   `row_too_large` and `suppressed` are moved to `<state>/quarantine.jsonl` (capped at 1 MB) and counted;
   `quota` and anything unknown stay queued with a 5-minute back-off.
-- A queue is bound to its ingest destination (URL plus token, `<session>.dest`). `SessionStart`/`SessionEnd` sweep only queues
-  bound to the current destination; queues without a binding (left by the first hook version) need
-  `TOKENATLAS_CLOUD_ADOPT_LEGACY=1`. The binding is checked under the queue's lock and written before anything is sent.
-  A resumed session whose own queue still holds a backlog for another destination (a rotated token) spools new rows to a
-  separate queue (`<session>_<destination>`) and never relabels the old one. Skipped queues are listed in `WARNING.txt`
-  and counted under `stranded` (and `queued`) in `send-state.json`; `TOKENATLAS_CLOUD_REBIND=1` sends them with the current
-  URL and token (use after a deliberate rotation). Old rows missing `session` get it from the queue name (legacy rows are not
-  otherwise re-validated against the receiver: a known limitation). A receipt must carry exactly one result per line number,
-  else the whole batch stays queued.
-- `413` halves the batch, then quarantines a single row. `429`/`503` honour `Retry-After` (seconds or HTTP-date, up to 24 h) as
-  `retry_until`, kept per destination and merged with the larger value; even `SessionEnd` respects it. Other failures back
-  off (30 s doubling to 1 h). Only `SessionEnd` always waits for the transcript to settle (`TOKENATLAS_CATCHUP_SECONDS`,
-  default 1 s) and rescans the main and subagent files; `Stop` waits only when it found nothing.
-- Each queue has its own lock (`<queue>.qlock`), taken before the hook claims, appends to or sends from it; a busy queue
-  leaves the transcript offsets unchanged so the next hook retries. Rows spooled while no URL is set go to
-  `<session>_unbound` and, like any unbound queue, are sent only after `TOKENATLAS_CLOUD_ADOPT_LEGACY=1`. Only a missing or
-  zero-byte queue is rebound automatically; any other read error keeps the binding. `SessionEnd` keeps rescanning until the
-  settle window closes (so a half-written line completed late is caught); its `WARNING.txt` entry about stranded queues is
-  removed once they are sendable again.
-- An unbound queue never inherits a binding: a drained one loses a leftover `.dest`, one with a backlog is skipped for
-  `<session>_unbound2` and so on. When a queue stays busy, the unread transcript range is deferred to that destination
-  (`<session>.defer`); a hook under another URL/token does not read the session until the first one is back, with a
-  `WARNING.txt` note (`TOKENATLAS_CLOUD_REBIND=1` overrides). If the shared state cannot be locked after a `429`/`503`, the
-  `Retry-After` deadline is kept in `retry_until.<destination>` and read by the next hook.
+- **A queue is only ever filled and sent by its own session** (`<state>/<session id>.pending.jsonl`, the id validated). The hook
+  never reads or sends another session's queue, so a URL or token change mid-session sends that session's own rows to the
+  destination its owner chose, which is the intended behaviour. Queues of crashed or abandoned sessions are not recovered
+  automatically; they stay in the state directory (an operator can resume that session or delete the file).
+- Old rows missing `session` (first hook version) get it from the queue name; they are not otherwise re-validated against the
+  receiver (known limitation). A receipt must carry exactly one result per line number, else the whole batch stays queued.
+- `413` halves the batch, then quarantines a single row. `429`/`503` honour `Retry-After` (seconds or HTTP-date, up to 24 h) as one
+  `retry_until` in `send-state.json`, merged with the larger value; even `SessionEnd` respects it. Other failures back
+  off (30 s doubling to 1 h). Waits for the session lock and for the shared state stop at the hook's deadline.
+- Only `SessionEnd` always waits for the transcript to settle (`TOKENATLAS_CATCHUP_SECONDS`, default 1 s) and keeps rescanning
+  the main and subagent files while they grow (a half-written line completed late is caught); `Stop` waits only when it
+  found nothing. The transcript checkpoint (offset plus a hash of the leading bytes read) is validated, read and renewed
+  through one open file; checkpoints from before the hash length was recorded are still accepted.
 - The state directory is created `0700` and its files `0600`. A `401/403` or `426` turns sending off (`<state>/WARNING.txt`) until the token or the script
   changes. All of it is kept in `<state>/send-state.json`, together with how many rows each session still has queued.
 - The hook never exits non-zero and stays inside a 4.5 s budget of the 5 s limit.
