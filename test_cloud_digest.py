@@ -44,7 +44,7 @@ ROWS = [
 
 
 def write(path, rows):
-    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    path.write_bytes("".join(json.dumps(r) + "\n" for r in rows).encode())  # bytes: Windows text mode would turn \n into \r\n
 
 
 class CloudDigestTest(unittest.TestCase):
@@ -576,6 +576,7 @@ class CloudSendTest(unittest.TestCase):
         cloud_digest.run(self.payload, self.state)
         self.assertEqual(len(self.queue()), 3)
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX mode bits")
     def test_state_is_private(self):
         import stat
         self.state.mkdir()
@@ -720,7 +721,7 @@ class CloudSendTest(unittest.TestCase):
         second = json.dumps(user("u2", "2026-11-20T10:00:01Z", "again")) + "\n"
         partial = second[:20]  # half a line was in the file when the old hook hashed min(size, 512) bytes
         saved = {"offset": len(first), "head": hashlib.sha256((first + partial).encode()).hexdigest()[:16]}
-        self.transcript.write_text(first + second)
+        self.transcript.write_bytes((first + second).encode())
         rows, offset, _, _ = cloud_digest._scan(self.transcript, saved)
         self.assertEqual(([r["type"] for r in rows], offset), (["user"], len(first + second)))
 
@@ -797,10 +798,8 @@ class CloudSendTest(unittest.TestCase):
     def test_an_unreadable_subagent_file_does_not_stop_the_rest(self):
         sub = self.proj / "s1" / "subagents"
         sub.mkdir(parents=True)
-        write(sub / "agent-bad.jsonl", [assistant("b1", "2026-11-20T10:00:08Z", "reqb")])
         write(sub / "agent-ok.jsonl", [assistant("o1", "2026-11-20T10:00:09Z", "reqo")])
-        (sub / "agent-bad.jsonl").chmod(0)
-        self.addCleanup((sub / "agent-bad.jsonl").chmod, 0o600)
+        (sub / "agent-bad.jsonl").mkdir()  # opening a directory fails with OSError on every platform
         self.serve([(200, "ok", {})])
         self.assertEqual(cloud_digest.run(self.payload, self.state), 4)  # the three main rows and the readable agent
         self.assertEqual(self.queue(), [])
