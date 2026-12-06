@@ -75,8 +75,9 @@ repo hook did not fire in TOKEN-206). `SessionStart` and `SessionEnd` also flush
 
 - Configure `TOKENATLAS_CLOUD_READ_TOKEN` (a `read` token) and either `TOKENATLAS_CLOUD_URL` (the ingest URL; the events URL is
   derived from it) or `TOKENATLAS_CLOUD_PULL_URL`. `https://` only (plain http only for loopback); redirects are refused.
-- State lives next to the history database, one store per database: `cloud/` for the default `history.sqlite3`, `cloud-<file name>/`
-  for any other `--db`. `events.sqlite3` holds every event once by `dedupe_key`, and the cursor commits in the same transaction as
+- State lives next to the history database, one store per database: `cloud/` for the default `history.sqlite3`, `cloud-<digest of the file name>/`
+  for any other `--db`. An older shared `cloud/` is adopted (renamed) by a custom database only when no other database file sits beside it;
+  otherwise it is left alone and `doctor --json` says so (`cloud_legacy_store`). `events.sqlite3` holds every event once by `dedupe_key`, and the cursor commits in the same transaction as
   each page. The directory is private (0700, owned by you, never a symlink) and its files are 0600. A page that arrives cut
   short (the connection closed before `Content-Length`) is an error and does not move the cursor.
 - Do not delete the store to recover: it can hold events the service has already expired, and a full re-pull only returns what
@@ -102,7 +103,7 @@ tool results between them. A session whose last main-transcript row is a prompt,
 `tool_use`, ends on a prompt or tool call with nothing after it. That means one of: the person interrupted it, it is still
 running, or its final rows were lost; the rows cannot tell which. `tokenatlas doctor --json` lists those session ids under
 `cloud.incomplete_sessions` (the 20 most recently active); the report (HTML and `report --json`) shows only the count, never ids.
-Sessions quiet for under 2 hours are not counted (rows ship only at a Stop, so a long turn is silent); the 2 hours are measured at
+A store from before the terminal-pull time was recorded reports no gaps until its next complete pull. Sessions quiet for under 2 hours are not counted (rows ship only at a Stop, so a long turn is silent); the 2 hours are measured at
 the last pull that reached the end of the server's rows, so reopening a report never creates a gap. Any pull that brings rows, or
 restarts from zero after a `410`, withdraws the count until a later pull sees the end again, a lost tail after an intermediate row is invisible, a session that ends cleanly is only
 "no gap seen", and a session that never sent anything cannot be seen at all.

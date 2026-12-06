@@ -342,7 +342,7 @@ class CloudSyncTest(unittest.TestCase):
         c.close()
         self.assertEqual(cloud_sync.pull(self.db)["sessions_rebuilt"], 1)  # retried by the next pull
 
-    def test_a_rebuild_never_clears_a_marker_for_events_it_did_not_write(self):
+    def test_an_older_rebuild_cannot_publish_over_a_newer_one(self):
         self.serve()
         cloud_sync.pull(self.db)
         folder = cloud_sync.directory(self.db)
@@ -355,27 +355,128 @@ class CloudSyncTest(unittest.TestCase):
         real = os.replace
         fired = []
 
+        def newer():  # a second puller stores a newer event and rebuilds, all while the first rebuild sits before its replace
+            c = cloud_sync._open(folder)
+            with c:
+                cloud_sync._store_event(c, env, row, 1)
+            cloud_sync._flush(c, folder)
+            c.close()
+
+        threads = []
+
         def replace(a, b):
-            if not fired:  # a second puller commits a newer event while the first has read but not yet cleared its marker
+            if not fired:
                 fired.append(1)
-                other = cloud_sync._open(folder)
-                with other:
-                    cloud_sync._store_event(other, env, row, 1)
-                other.close()
+                t = threading.Thread(target=newer)
+                threads.append(t)
+                t.start()
+                t.join(1.5)  # serialized publication keeps it waiting; unserialized it finishes (and publishes) first
             return real(a, b)
 
         with mock.patch.object(cloud_sync.os, "replace", replace):
             cloud_sync._flush(first, folder)
-        self.assertEqual(first.execute("SELECT COUNT(*) FROM dirty WHERE session_id=?", (session,)).fetchone()[0], 1)
-        cloud_sync._flush(first, folder)
+        threads[0].join(30)
+        self.assertFalse(threads[0].is_alive())
         first.close()
         self.assertEqual(cloud_sync.status(self.db)["events"], len(self.events) + 1)
         text = (folder / "projects" / "cloud" / f"{session}.jsonl").read_text()
         self.assertEqual(len(text.splitlines()), sum(1 for e in self.events if e["session_id"] == session and not e["rel_path"]) + 1)
+        c = sqlite3.connect(folder / "events.sqlite3")
+        self.assertEqual(c.execute("SELECT COUNT(*) FROM dirty").fetchone()[0], 0)
+        c.close()
+
+    def test_store_directories_do_not_collide_for_similar_database_names(self):
+        a, b = self.tmp / "demo one.db", self.tmp / "demo_one.db"
+        self.assertNotEqual(cloud_sync.directory(a), cloud_sync.directory(b))
+        self.assertEqual(cloud_sync.directory(self.tmp / "history.sqlite3").name, "cloud")
+
+    def test_the_store_works_where_fchmod_does_not_exist(self):
+        self.serve()
+        saved = os.fchmod
+        del os.fchmod  # native Windows Python before 3.13
+        try:
+            self.assertEqual(cloud_sync.pull(self.db)["events_new"], len(self.events))
+        finally:
+            os.fchmod = saved
+
+    def seed_legacy(self):
+        """A store as the previous release wrote it: <dir>/cloud/, whatever the database file was called."""
+        self.serve()
+        cloud_sync.pull(self.tmp / "history.sqlite3")
+        self.total = len(self.events)
+        self.service.events.clear()  # everything expired upstream
+
+    def test_a_legacy_store_is_adopted_by_the_only_custom_database(self):
+        custom = self.tmp / "work.db"
+        self.seed_legacy()
+        self.assertEqual(cloud_sync.status(custom)["events"], self.total)  # visible before the next pull
+        result = cloud_sync.pull(custom)
+        self.assertEqual(result["events"], self.total)  # the expired events survive the move
+        self.assertFalse((self.tmp / "cloud").exists())
+        self.assertTrue(cloud_sync.directory(custom).is_dir())
+
+    def test_an_ambiguous_legacy_store_is_left_alone_and_reported(self):
+        custom = self.tmp / "work.db"
+        self.seed_legacy()
+        (self.tmp / "history.sqlite3").write_bytes(b"")  # the default database also lives here and keeps cloud/
+        self.assertIsNone(cloud_sync.status(custom))
+        self.assertIn("cloud", cloud_sync.legacy_note(custom))
+        cloud_sync.pull(custom)
+        self.assertTrue((self.tmp / "cloud").is_dir())
+        self.assertEqual(cloud_sync.status(self.tmp / "history.sqlite3")["events"], self.total)
+
+    def test_a_cursor_the_worker_would_reject_is_refused_and_the_old_cursor_survives(self):
+        self.serve()
+        cloud_sync.pull(self.db)
+        good = self.state("cursor")
+        enc = lambda raw: base64.urlsafe_b64encode(raw).decode().rstrip("=")
+        self.events.append({**self.events[1], "seq": 5000, "dedupe_key": "c" * 64})
+        for raw in (b"{}", b'{"g":1,"s":"bad"}', b'{"t":"t1","g":0,"s":1}', b'{"t":"t1","g":1,"s":-1}', b'{"t":"t1","g":1,"s":1,"d":"x"}', b'{"t":5,"g":1,"s":1}'):
+            self.service.cursor_override = enc(raw)
+            with self.assertRaisesRegex(cloud_sync.CloudSyncError, "cursor", msg=raw):
+                cloud_sync.pull(self.db)
+            self.assertEqual(self.state("cursor"), good, raw)
+        self.service.cursor_override = enc(b'{"t":"t1","g":1,"s":5000,"d":0}')
+        cloud_sync.pull(self.db)  # a cursor with the optional d is fine
+
+    def test_report_json_import_diagnostics_do_not_name_cloud_sessions(self):
+        self.serve()
+        env = {**os.environ, "TOKENATLAS_NO_BROWSER": "1"}
+        run = lambda *a: subprocess.run([sys.executable, "-m", "tokenatlas", "--db", str(self.db), *a], capture_output=True, text=True, env=env,
+                                        cwd=Path(__file__).parent)
+        self.assertEqual(run("sync-cloud", "--json").returncode, 0)
+        secret = "recognizable-import-error-session"
+        c = sqlite3.connect(self.db)
+        root = str(cloud_sync.directory(self.db) / "projects")
+        row = c.execute("SELECT harness, root, data FROM imports WHERE root=?", (root,)).fetchone()
+        self.assertIsNotNone(row)
+        data = json.loads(row[2])
+        data["errors"] = [f"{root}/cloud/{secret}.jsonl: ValueError: boom"]
+        c.execute("UPDATE imports SET data=? WHERE root=?", (json.dumps(data), root))
+        c.commit()
+        c.close()
+        report = run("report", "--json")
+        self.assertEqual(report.returncode, 0, report.stderr)
+        self.assertNotIn(secret, report.stdout)
+        self.assertIn(secret, run("doctor", "--json").stdout)
+
+    def test_private_dir_rechecks_after_losing_the_creation_race(self):
+        target = self.tmp / "race"
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir()
+
+        def lose(path, mode=0o777):
+            os.symlink(elsewhere, path)  # someone else won the race with a symlink
+            raise FileExistsError(17, "exists", str(path))
+
+        with mock.patch.object(cloud_sync.os, "mkdir", lose):
+            with self.assertRaises(PermissionError):
+                cloud_sync._private_dir(target)
 
     def test_two_history_databases_in_one_directory_keep_separate_cloud_stores(self):
         self.serve()
         other = self.tmp / "other.sqlite3"
+        self.db.write_bytes(b"")  # the default database exists beside it, as it does once any command has run
         cloud_sync.pull(self.db)
         self.assertEqual(cloud_sync.directory(self.db).name, "cloud")  # the default database keeps its existing store
         self.assertNotEqual(cloud_sync.directory(other), cloud_sync.directory(self.db))
@@ -542,6 +643,12 @@ class SessionGapTest(unittest.TestCase):
         coverage = build_report([], {"cloud": cloud})["coverage"]["cloud"]
         self.assertEqual(coverage["incomplete"], 1)
         self.assertNotIn("secret-session", json.dumps(coverage))
+
+    def test_a_legacy_store_without_caught_up_at_reports_nothing(self):
+        self.add("s", "user", received="2020-01-01T00:00:00Z")
+        self.c.execute("DELETE FROM state WHERE key='caught_up_at'")
+        cloud_sync._set(self.c, "last_pull_at", int(self.NOW))
+        self.assertEqual(cloud_sync.session_gaps(self.c), [])
 
     def test_a_store_without_a_terminal_pull_time_counts_nothing(self):
         self.add("s", "user")

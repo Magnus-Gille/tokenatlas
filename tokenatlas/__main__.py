@@ -1021,6 +1021,7 @@ def _main(argv=None):
             elif args.command=='doctor':
                 history.connection.execute('BEGIN')
                 result=history.doctor()
+                if cloud_sync.legacy_note(args.db):result['cloud_legacy_store']=cloud_sync.legacy_note(args.db)
                 now = datetime.now(timezone.utc)
                 recent=history.records(start=now - timedelta(days=30), end=now)
                 result['pricing']=pricing.diagnostics(recent,pricing.load_prices(args.prices), now=now)
@@ -1084,7 +1085,7 @@ def _main(argv=None):
                 else:
                     with progress.step('Summarize'):result=summarize(records,args.granularity,args.timezone)
                 result['window']={'start':args.start,'end':args.end}
-                result['source_status']=dict(source_status,cloud=cloud_sync.without_ids(source_status.get('cloud'))) if source_status.get('cloud') else source_status  # counts and times only: session ids stay in doctor --json
+                result['source_status']=dict(source_status,cloud=cloud_sync.without_ids(source_status.get('cloud')),imports=cloud_sync.redact_imports(source_status.get('imports')))  # no cloud session ids (gap list, transcript names in import errors): they stay in doctor --json
                 if args.records:result['records']=records
                 if args.html:
                     texts,ctx=_visible(history,args.db,universe,assigned=whole_assigned,table=table) if args.private else (None,None)

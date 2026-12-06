@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import calendar
 import errno
+import hashlib
 import http.client
 import json
 import os
@@ -195,8 +196,54 @@ def _get(url, token):
 def directory(db):
     """The cloud store of one history database: the default database keeps `cloud/`, any other file gets its own sibling directory."""
     path = Path(db).expanduser()
-    name = "cloud" if path.name == DEFAULT_DB_NAME else "cloud-" + re.sub(r"[^\w.\-]", "_", path.name)
-    return path.parent / name
+    if path.name == DEFAULT_DB_NAME:
+        return path.parent / "cloud"
+    return path.parent / ("cloud-" + hashlib.sha256(path.name.encode("utf-8", "surrogateescape")).hexdigest()[:24])  # a digest never collides on look-alike names
+
+
+SQLITE_SUFFIXES = (".sqlite3", ".sqlite", ".db")
+
+
+def _legacy_owner_is_unambiguous(db):
+    """The release before per-database stores kept one `cloud/` next to whatever database was used. It can move to a custom database
+    only when no other database file sits beside it (the default `history.sqlite3` included, which keeps `cloud/`)."""
+    path = Path(db).expanduser()
+    try:
+        return not any(p.suffix in SQLITE_SUFFIXES and p.name != path.name and p.is_file() for p in path.parent.iterdir())
+    except OSError:
+        return False
+
+
+def _legacy(db):
+    path = Path(db).expanduser()
+    legacy = path.parent / "cloud"
+    if path.name == DEFAULT_DB_NAME or directory(db).exists() or not legacy.is_dir() or legacy.is_symlink():
+        return None
+    return legacy
+
+
+def _adoptable(db):
+    legacy = _legacy(db)
+    return legacy if legacy is not None and _legacy_owner_is_unambiguous(db) else None
+
+
+def legacy_note(db):
+    """A sentence for doctor when an older shared `cloud/` store exists that this database did not adopt, else None."""
+    legacy = _legacy(db)
+    if legacy is None or _adoptable(db) is not None:
+        return None
+    return (f"an older cloud store at {legacy} belongs to the default history database (or is ambiguous); this database starts empty. "
+            f"Run sync-cloud with the default database, or copy the directory to {directory(db)} yourself if it is yours")
+
+
+def _adopt(db):
+    """Move an unambiguous legacy store to this database's directory (an atomic rename; nothing is copied or deleted)."""
+    legacy = _adoptable(db)
+    if legacy is not None:
+        try:
+            os.rename(legacy, directory(db))
+        except OSError:
+            pass  # another process adopted it first, or it cannot move: the normal open below decides
 
 
 def _private_dir(path):
@@ -204,11 +251,18 @@ def _private_dir(path):
     try:
         st = os.lstat(path)
     except FileNotFoundError:
-        os.mkdir(path, 0o700)
-        os.chmod(path, 0o700)  # the umask cannot widen 0700, but be explicit
-        return
+        try:
+            os.mkdir(path, 0o700)
+        except FileExistsError:  # lost a creation race: whatever now sits there gets the same checks
+            st = os.lstat(path)
+        else:
+            if os.name != "nt":
+                os.chmod(path, 0o700)  # the umask cannot widen 0700, but be explicit
+            return
     if not stat.S_ISDIR(st.st_mode):
         raise PermissionError(errno.EPERM, f"{path} is a symlink or not a directory")
+    if os.name == "nt":  # no POSIX owner or mode there; the profile's ACLs apply (history.py makes the same exception)
+        return
     if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
         raise PermissionError(errno.EPERM, f"{path} is owned by another user")
     if st.st_mode & 0o077:
@@ -235,7 +289,8 @@ def _open(folder):
             raise PermissionError(errno.EPERM, f"{database} is a symlink") from None
         raise
     try:
-        os.fchmod(fd, 0o600)
+        if os.name != "nt" and hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
     finally:
         os.close(fd)
     c = sqlite3.connect(database, timeout=30)
@@ -283,19 +338,20 @@ def _ts(value):
 
 
 def _generation(cursor):
-    """The generation inside an opaque cursor, for ordering only: 0 when it carries none, CloudSyncError when it is malformed."""
+    """The generation inside an opaque cursor, for ordering only: 0 for no cursor, CloudSyncError when it is not one the Worker would
+    accept (cloud-ingest/src/cursor.ts: string t, integers g >= 1 and s >= 0, optional integer d >= 0)."""
     if not cursor:
         return 0
+    bad = CloudSyncError("the cloud service sent a malformed cursor")
     try:
         decoded = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
     except (ValueError, TypeError, RecursionError):
-        raise CloudSyncError("the cloud service sent a malformed cursor") from None
-    if not isinstance(decoded, dict):
-        raise CloudSyncError("the cloud service sent a malformed cursor")
-    g = decoded.get("g", 0)
-    if not (isinstance(g, int) and not isinstance(g, bool) and 0 <= g < INT_LIMIT):
-        raise CloudSyncError("the cloud service sent a malformed cursor")
-    return g
+        raise bad from None
+    integer = lambda v, low: isinstance(v, int) and not isinstance(v, bool) and low <= v < INT_LIMIT
+    if not (isinstance(decoded, dict) and isinstance(decoded.get("t"), str) and integer(decoded.get("g"), 1) and integer(decoded.get("s"), 0)
+            and integer(decoded.get("d", 0), 0)):
+        raise bad
+    return decoded["g"]
 
 
 def _store_event(c, env, row, generation):
@@ -332,17 +388,26 @@ def _write_private(target, rows):
 def _write_root(c, folder, sessions):
     """Rebuild the transcripts of the given (session, revision) pairs from the stored events, in delivery order.
 
-    A session's dirty marker is cleared only when its revision is still the one read before the rows were: an event that a
-    concurrent pull stored meanwhile keeps the marker, so the next flush rewrites the transcript."""
+    Each session is rebuilt under the store's write lock (BEGIN IMMEDIATE), from the marker check through the file replacement to the
+    marker deletion: no other puller can store an event or publish a transcript in between, so an older rebuild can never land
+    over a newer one, and a marker is only cleared for rows that were written. Another writer's finished work shows as no marker."""
     root = folder / "projects" / "cloud"
-    for session, rev in sorted(sessions):
-        paths = [r[0] for r in c.execute("SELECT DISTINCT rel_path FROM events WHERE session_id=?", (session,))]
-        for rel in paths:
-            target = root / (f"{session}.jsonl" if not rel else f"{session}/{rel}")
-            _private_dirs(folder, target.parent)
-            _write_private(target, c.execute("SELECT row FROM events WHERE session_id=? AND rel_path=? ORDER BY generation, seq", (session, rel)))
-        with c:
-            c.execute("DELETE FROM dirty WHERE session_id=? AND rev=?", (session, rev))
+    for session in sorted(s for s, _ in sessions):
+        c.execute("BEGIN IMMEDIATE")
+        try:
+            if c.execute("SELECT 1 FROM dirty WHERE session_id=?", (session,)).fetchone() is None:
+                c.rollback()  # somebody else rebuilt it already
+                continue
+            paths = [r[0] for r in c.execute("SELECT DISTINCT rel_path FROM events WHERE session_id=?", (session,))]
+            for rel in paths:
+                target = root / (f"{session}.jsonl" if not rel else f"{session}/{rel}")
+                _private_dirs(folder, target.parent)
+                _write_private(target, c.execute("SELECT row FROM events WHERE session_id=? AND rel_path=? ORDER BY generation, seq", (session, rel)))
+            c.execute("DELETE FROM dirty WHERE session_id=?", (session,))
+            c.commit()
+        except BaseException:
+            c.rollback()
+            raise
     return root
 
 
@@ -381,6 +446,7 @@ def pull(db, now=None):
     url, token = endpoint()
     folder = directory(db)
     try:
+        _adopt(db)
         c = _open(folder)
     except (OSError, sqlite3.Error) as exc:
         raise _store_problem(exc, folder, "the local cloud store cannot be opened") from None
@@ -474,7 +540,7 @@ def session_gaps(c, now=None):
     report later cannot turn a session into a gap, only a later pull that still finds it unfinished can. `now` is accepted for old
     callers and ignored. A tail lost after an intermediate row is invisible here: this is a visible hint, not proof of completeness.
     """
-    anchor = _state(c, "caught_up_at") or _state(c, "last_pull_at")
+    anchor = _state(c, "caught_up_at")  # no fallback: a store from before it has no terminal-pull time and reports nothing until one happens
     if _state(c, "caught_up") != "1" or not anchor:
         return []
     try:
@@ -499,6 +565,17 @@ def without_ids(cloud):
     return {k: v for k, v in cloud.items() if k != "incomplete_sessions"} if cloud else cloud
 
 
+def redact_imports(imports):
+    """Import entries as a report may carry them: for the cloud root the error text names transcript files, which are session ids."""
+    is_cloud = lambda root: Path(str(root)).name == "projects" and re.fullmatch(r"cloud(-[0-9a-f]{24})?", Path(str(root)).parent.name) is not None
+    out = []
+    for entry in imports or []:
+        if isinstance(entry, dict) and is_cloud(entry.get("root")) and entry.get("errors"):
+            entry = dict(entry, errors=[f"{len(entry['errors'])} cloud import problem(s); the detail is in doctor --json"])
+        out.append(entry)
+    return out
+
+
 def freshness(c, now=None):
     """Numbers for the report's cloud line: sessions, rows, the newest event and the last pull."""
     sessions = c.execute("SELECT COUNT(DISTINCT session_id) FROM events").fetchone()[0]
@@ -512,6 +589,8 @@ def freshness(c, now=None):
 def status(db):
     """Freshness of the local cloud copy without touching the network; None when sync never ran."""
     folder = directory(db)
+    if not folder.exists() and _adoptable(db) is not None:
+        folder = _adoptable(db)  # not moved yet (a report never writes here); the next sync-cloud adopts it
     path = folder / "events.sqlite3"
     if folder.is_symlink() or not path.is_file():
         return None
