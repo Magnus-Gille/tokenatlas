@@ -297,14 +297,18 @@ class CloudSyncTest(unittest.TestCase):
             os.umask(old)
         folder = cloud_sync.directory(self.db)
         mode = lambda p: p.stat().st_mode & 0o777
-        self.assertEqual(mode(folder), 0o700)
-        self.assertEqual(mode(folder / "events.sqlite3"), 0o600)
-        self.assertEqual(mode(Path(result["root"])), 0o700)
+        self.assertTrue((folder / "events.sqlite3").is_file())
         transcripts = list(Path(result["root"]).rglob("*.jsonl"))
         self.assertTrue(transcripts)
-        for t in transcripts:
-            self.assertEqual(mode(t), 0o600, t)
-            self.assertEqual(mode(t.parent), 0o700, t.parent)
+        if os.name != "nt":  # Windows has no POSIX mode bits
+            self.assertEqual(mode(folder), 0o700)
+            self.assertEqual(mode(folder / "events.sqlite3"), 0o600)
+            self.assertEqual(mode(Path(result["root"])), 0o700)
+            for t in transcripts:
+                self.assertEqual(mode(t), 0o600, t)
+                self.assertEqual(mode(t.parent), 0o700, t.parent)
+        if os.name == "nt":
+            return
         import shutil
         shutil.rmtree(folder)
         elsewhere = self.tmp / "elsewhere"
@@ -314,6 +318,64 @@ class CloudSyncTest(unittest.TestCase):
             cloud_sync.pull(self.db)
         self.assertEqual(list(elsewhere.iterdir()), [])
 
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_a_symlinked_database_file_is_refused_by_pull_and_status(self):
+        self.serve()
+        cloud_sync.pull(self.db)
+        folder = cloud_sync.directory(self.db)
+        real = self.tmp / "real.sqlite3"
+        (folder / "events.sqlite3").rename(real)
+        (folder / "events.sqlite3").symlink_to(real)
+        self.assertIsNone(cloud_sync.status(self.db))
+        with self.assertRaises(cloud_sync.CloudSyncError):
+            cloud_sync.pull(self.db)
+
+    def test_a_cursor_with_nan_or_infinity_is_refused(self):
+        self.serve()
+        cloud_sync.pull(self.db)
+        good = self.state("cursor")
+        self.events.append({**self.events[1], "seq": 5000, "dedupe_key": "c" * 64})
+        for raw in (b'{"t":"t1","g":1,"s":1,"extra":NaN}', b'{"t":"t1","g":1,"s":1,"extra":Infinity}', b'{"t":"t1","g":1,"s":1,"extra":-Infinity}'):
+            self.service.cursor_override = base64.urlsafe_b64encode(raw).decode().rstrip("=")
+            with self.assertRaisesRegex(cloud_sync.CloudSyncError, "cursor", msg=raw):
+                cloud_sync.pull(self.db)
+            self.assertEqual(self.state("cursor"), good, raw)
+
+    def rival_moves_the_cursor(self, to):
+        """A `_get` that answers like the service and then lets another puller advance the stored cursor first."""
+        real = cloud_sync._get
+
+        def get(url, token):
+            answer = real(url, token)
+            other = cloud_sync._open(cloud_sync.directory(self.db))
+            with other:
+                cloud_sync._set(other, "cursor", to)
+            other.close()
+            return answer
+
+        return get
+
+    def test_a_page_is_discarded_when_another_puller_moved_the_cursor_meanwhile(self):
+        self.serve()
+        rival = cursor(1)
+        with mock.patch.object(cloud_sync, "_get", self.rival_moves_the_cursor(rival)):
+            result = cloud_sync.pull(self.db)
+        self.assertEqual(result["events_new"], 0)
+        self.assertEqual(result["pages"], 0)
+        self.assertEqual(self.state("cursor"), rival)
+        self.assertEqual(self.state("caught_up"), None)
+        self.assertEqual(cloud_sync.pull(self.db)["events_new"], len([e for e in self.events if e["seq"] > 1]))  # the next pull continues from it
+
+    def test_a_cursor_reset_is_discarded_when_another_puller_moved_the_cursor_meanwhile(self):
+        self.serve()
+        cloud_sync.pull(self.db)
+        self.service.generation = 2
+        rival = cursor(1, 2)
+        with mock.patch.object(cloud_sync, "_get", self.rival_moves_the_cursor(rival)):
+            cloud_sync.pull(self.db)
+        self.assertEqual(self.state("cursor"), rival)  # the 410 did not wipe the cursor the other puller stored
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
     def test_a_planted_symlink_at_the_old_temp_name_is_not_followed(self):
         self.serve()
         cloud_sync.pull(self.db)
@@ -402,11 +464,12 @@ class CloudSyncTest(unittest.TestCase):
 
     def test_report_redaction_covers_every_cloud_directory_name(self):
         err = ["/x/cloud/projects/cloud/secret-id.jsonl: boom"]
-        for root in ("/x/cloud/projects", "/x/cloud-0123456789abcdef01234567/projects", "/x/cloud-demo_one.db/projects/cloud"):
+        for root in ("/x/cloud/projects", "/x/cloud-0123456789abcdef01234567/projects", "/x/cloud-demo_one.db/projects"):
             out = cloud_sync.redact_imports([{"root": root, "errors": list(err)}])
             self.assertNotIn("secret-id", json.dumps(out), root)
-        local = [{"root": "/home/me/.claude/projects", "errors": list(err)}]
-        self.assertEqual(cloud_sync.redact_imports(local), local)
+        for root in ("/home/me/.claude/projects", "/work/cloud-team/local-logs", "/work/cloudflare/projects/x", "/work/cloud-team/local-logs/projects/y"):
+            local = [{"root": root, "errors": list(err)}]
+            self.assertEqual(cloud_sync.redact_imports(local), local, root)
 
     def test_flush_counts_only_what_it_published(self):
         self.serve()
@@ -464,6 +527,7 @@ class CloudSyncTest(unittest.TestCase):
         self.assertNotIn(secret, report.stdout)
         self.assertIn(secret, run("doctor", "--json").stdout)
 
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
     def test_private_dir_rechecks_after_losing_the_creation_race(self):
         target = self.tmp / "race"
         elsewhere = self.tmp / "elsewhere"

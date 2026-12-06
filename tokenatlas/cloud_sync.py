@@ -6,7 +6,8 @@ lets the normal refresh import them. Everything that comes back is untrusted: id
 to the same allowlist the hook uses, and a cloud `cwd` is only a label (it never reaches filesystem discovery).
 
 State lives in `cloud/` next to the history database, not in it: the cursor and the event table commit together in one
-transaction, and a damaged or deleted state directory only means a full re-pull.
+transaction. Do not delete it to recover: it can hold events the service has already expired, and a full re-pull returns only
+what the service still retains.
 """
 from __future__ import annotations
 
@@ -197,6 +198,15 @@ def directory(db):
     return Path(db).expanduser().parent / "cloud"
 
 
+def _is_link(path):
+    """A symlink, or on Windows any reparse point (junction, mount point) the lstat shows."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)
+
+
 def _private_dir(path):
     """Create (0700) or verify one directory: not a symlink, owned by this user; a wider mode is tightened."""
     try:
@@ -233,6 +243,8 @@ def _open(folder):
     folder.parent.mkdir(parents=True, exist_ok=True)
     _private_dir(folder)
     database = folder / "events.sqlite3"
+    if _is_link(database):
+        raise PermissionError(errno.EPERM, f"{database} is a symlink")
     try:
         fd = os.open(database, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
     except OSError as exc:
@@ -288,6 +300,10 @@ def _ts(value):
         return None
 
 
+def _no_constant(name):
+    raise ValueError(f"{name} is not JSON")
+
+
 def _generation(cursor):
     """The generation inside an opaque cursor, for ordering only: 0 for no cursor, CloudSyncError when it is not one the Worker would
     accept (cloud-ingest/src/cursor.ts: string t, integers g >= 1 and s >= 0, optional integer d >= 0)."""
@@ -295,7 +311,7 @@ def _generation(cursor):
         return 0
     bad = CloudSyncError("the cloud service sent a malformed cursor")
     try:
-        decoded = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)).decode("utf-8"))  # strictly UTF-8: json.loads(bytes) would also take UTF-16/32
+        decoded = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)).decode("utf-8"), parse_constant=_no_constant)  # strictly UTF-8 and no NaN/Infinity, as JSON.parse(atob(..)) in the Worker
     except (ValueError, TypeError, RecursionError):
         raise bad from None
     integer = lambda v, low: isinstance(v, int) and not isinstance(v, bool) and low <= v < INT_LIMIT
@@ -394,6 +410,16 @@ def _store_problem(exc, folder, what):
 
 # --- pull ----------------------------------------------------------------------------------------------------------------
 
+def _begin_if_current(c, cursor):
+    """Take the store's write lock and check the stored cursor is still the one the request used; False (lock released) when another
+    puller moved it, so the response is dropped instead of being applied on top of the other puller's progress."""
+    c.execute("BEGIN IMMEDIATE")
+    if (_state(c, "cursor") or None) != (cursor or None):
+        c.rollback()
+        return False
+    return True
+
+
 def pull(db, now=None):
     """Pull everything after the stored cursor; returns a result dict. The root is rebuilt only for sessions that gained events."""
     url, token = endpoint()
@@ -405,6 +431,7 @@ def pull(db, now=None):
     now = now if now is not None else time.time()
     result = dict(pages=0, events_new=0, events_seen=0, rejected=0, sessions_touched=0, reset=False, root=str(folder / "projects"))
     touched = set()
+    stale = False
     try:
         cursor = _state(c, "cursor")
         last_pull = float(_state(c, "last_pull_at", 0) or 0)
@@ -415,6 +442,9 @@ def pull(db, now=None):
             query = f"?limit={PAGE_LIMIT}" + (f"&after={cursor}" if cursor else "")
             status, headers, body = _get(url + query, token)
             if status == 410 and cursor:
+                if not _begin_if_current(c, cursor):
+                    stale = True
+                    break
                 cursor = None  # expired or reset: re-pull from zero, the event table absorbs the overlap by dedupe_key
                 result["reset"] = True
                 with c:
@@ -434,6 +464,9 @@ def pull(db, now=None):
             if lines and not next_cursor:
                 raise CloudSyncError("the cloud service sent a page without a cursor")
             generation = _generation(next_cursor)
+            if not _begin_if_current(c, cursor):
+                stale = True
+                break
             with c:  # the page, the new cursor and the caught-up state commit together
                 for line in lines:
                     parsed = clean_envelope(line)
@@ -459,6 +492,8 @@ def pull(db, now=None):
             cursor = next_cursor or cursor
         else:
             result["warning"] = "stopped after the page limit; run sync-cloud again to continue"
+        if stale:
+            result["warning"] = "another sync-cloud advanced the cursor meanwhile; this page was discarded and the next run continues from there"
         result["sessions_touched"] = len(touched)
         result.update(freshness(c, now))
         return result
@@ -519,7 +554,7 @@ def without_ids(cloud):
 
 def redact_imports(imports):
     """Import entries as a report may carry them: for the cloud root the error text names transcript files, which are session ids."""
-    is_cloud = lambda root: any(part.startswith("cloud") for part in Path(str(root)).parts)  # `cloud/`, and stores earlier revisions named `cloud-<x>/`
+    is_cloud = lambda root: Path(str(root)).name == "projects" and re.fullmatch(r"cloud(-[^/\\]+)?", Path(str(root)).parent.name) is not None  # <dir>/cloud/projects, or an earlier revision's cloud-*/projects
     out = []
     for entry in imports or []:
         if isinstance(entry, dict) and is_cloud(entry.get("root")) and entry.get("errors"):
@@ -542,7 +577,7 @@ def status(db):
     """Freshness of the local cloud copy without touching the network; None when sync never ran."""
     folder = directory(db)
     path = folder / "events.sqlite3"
-    if folder.is_symlink() or not path.is_file():
+    if _is_link(folder) or _is_link(path) or not path.is_file():
         return None
     try:
         c = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)  # read-only: a report never writes here
