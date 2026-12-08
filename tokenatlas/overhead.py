@@ -203,12 +203,16 @@ def _scan_codex(root):
     for path in sorted(Path(root).rglob('rollout-*.jsonl')):
         row = _session('codex', path.stem)
         totals, calls, reads = [], {}, []
+        own = None  # the file's own session id: a fork also holds a copy of its parent's session_meta
         for r in _rows(path):
             p = _dict(r.get('payload'))
             row['first_ts'] = row['first_ts'] or p.get('timestamp') or r.get('timestamp')
             kind = r.get('type')
             if kind == 'session_meta':
-                row['session'] = str(p.get('id') or row['session'])
+                if own and p.get('id') and str(p['id']) != own:
+                    continue
+                own = own or str(p.get('id') or '')
+                row['session'] = own or row['session']
                 row['is_subagent'] = isinstance(_dict(p.get('source')).get('subagent'), dict)
                 _item(row, 'system_prompt', 'system_prompt', _text_len(_dict(p.get('base_instructions')).get('text')))
             elif kind == 'response_item' and p.get('type') == 'message':

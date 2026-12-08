@@ -241,6 +241,15 @@ class CodexCases(unittest.TestCase):
         records = self.collect(first, extra={"rollout-b.jsonl": fork})
         self.assertEqual(total(records), 1080 + 220)
 
+    def test_codex_fork_that_repeats_the_parent_session_meta_is_booked_on_the_child(self):
+        """Audit class 5 fork, the layout seen in real rollouts (TOKEN-221): the fork opens with its own session_meta and a copy of the parent's,
+        and replays no token_count events. Its calls stay under its own session id, even at the parent's ordinals."""
+        first = [codex_meta("codex-1"), codex_tokens("2026-09-03T09:01:00Z", 1, self.CALL1, self.CUM1)]
+        fork = [codex_meta("codex-2"), codex_meta("codex-1"), codex_tokens("2026-09-03T09:02:00Z", 1, self.CALL2, self.CALL2)]
+        records = self.collect(first, extra={"rollout-b.jsonl": fork})
+        self.assertEqual(total(records), 1080 + 220)
+        self.assertEqual([r.session_id for r in records], ["codex-1", "codex-2"])
+
     def test_codex_event_with_zero_counters_adds_no_tokens(self):
         """A zero-token event (one counter key absent, so the zero is not fully explicit) is kept as a request and adds nothing to a total."""
         zero = {"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0, "reasoning_output_tokens": 0}

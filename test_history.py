@@ -1697,4 +1697,106 @@ class ConcurrentCliTests(unittest.TestCase):
             raw.rollback()
 
 
+class CodexForkBookingTests(unittest.TestCase):
+    """TOKEN-221: a fork is booked on itself, except one that the history already holds under its parent's keys."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.logs = self.root / 'codex/sessions'
+        self.archived = self.root / 'codex/archived_sessions'
+        self.db = self.root / 'state/history.sqlite3'
+        clock = patch.object(History, '_now_ns', new=lambda: 1 << 62)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def write(self, name, session, outputs):
+        """A parent rollout (session 'parent') or a fork of it: ordinals 1.. with the given output counts."""
+        from test_why_codex import _write_rollout, _meta, _tokens
+        metas = [_meta(session)] if session == 'parent' else [_meta(session), _meta('parent')]
+        calls = [_tokens(f'2026-09-03T09:0{n}:00Z', n, {'input_tokens': 100, 'cached_input_tokens': 0,
+                         'cache_write_input_tokens': 0, 'output_tokens': out}, {'input_tokens': 100 * n})
+                 for n, out in enumerate(outputs, 1)]
+        _write_rollout(self.logs / name, [*metas, *calls])
+
+    def refresh(self, db=None, old_parser=False):
+        """Refresh both roots as the CLI does; returns (results, {call id: (session, output)})."""
+        from tokenatlas import why
+        collect = why.collect_codex
+        with History(db or self.db) as h:
+            with patch.object(why, 'collect_codex', lambda *a, **k: collect(*a, **{**k, 'legacy_identity': old_parser or k.get('legacy_identity', False)})):
+                results = [h.refresh('codex', root) for root in (self.logs, self.archived)]
+            return results, {r['id']: (r['session'], r['tokens']['output']) for r in h.records()}
+
+    def pre_fix(self):
+        self.write('rollout-a.jsonl', 'parent', (50,))
+        self.write('rollout-b.jsonl', 'child', (7, 70))
+        return self.refresh(old_parser=True)[1]
+
+    BOOKED = {'parent:1:token_count': ('parent', 50), 'parent:2:token_count': ('parent', 70)}
+    OWN = {'parent:1:token_count': ('parent', 50), 'child:1:token_count': ('child', 7), 'child:2:token_count': ('child', 70)}
+
+    def test_a_new_fork_is_booked_on_itself(self):
+        self.write('rollout-a.jsonl', 'parent', (50,))
+        self.write('rollout-b.jsonl', 'child', (7, 70))
+        self.assertEqual(self.refresh()[1], self.OWN)
+        (first, _), rows = self.refresh()
+        self.assertEqual((first['files_parsed'], first['files_skipped'], rows), (0, 2, self.OWN))
+
+    def test_an_upgrade_leaves_unchanged_files_alone(self):
+        self.assertEqual(self.pre_fix(), self.BOOKED)
+        (first, _), rows = self.refresh()
+        self.assertEqual((first['files_parsed'], rows), (0, self.BOOKED))
+
+    def test_a_recorded_fork_keeps_its_booking_when_it_grows_moves_or_is_compressed(self):
+        grown = {**self.BOOKED, 'parent:3:token_count': ('parent', 9)}
+        for change in ('grows', 'moves', 'compressed', 'copied'):
+            with self.subTest(change=change):
+                shutil.rmtree(self.root / 'codex', ignore_errors=True)
+                self.db = self.root / change / 'history.sqlite3'
+                self.pre_fix()
+                self.write('rollout-b.jsonl', 'child', (7, 70, 9))
+                source, target = self.logs / 'rollout-b.jsonl', self.archived / 'rollout-b.jsonl'
+                self.archived.mkdir(parents=True)
+                if change == 'moves':
+                    source.rename(target)
+                elif change == 'compressed':
+                    from test_codex_zstd import write_zst
+                    write_zst(Path(str(target) + '.zst'), data=source.read_bytes())
+                    source.unlink()
+                elif change == 'copied':  # the active and the archived copy of one fork
+                    shutil.copyfile(source, target)
+                self.assertEqual(self.refresh()[1], grown)
+                self.assertEqual([r['files_parsed'] for r in self.refresh()[0]], [0, 0])
+
+    def test_two_copies_of_a_new_fork_count_once(self):
+        self.write('rollout-b.jsonl', 'child', (7,))
+        self.archived.mkdir(parents=True)
+        shutil.copyfile(self.logs / 'rollout-b.jsonl', self.archived / 'rollout-b.jsonl')
+        self.assertEqual(self.refresh()[1], {'child:1:token_count': ('child', 7)})
+
+    def test_legacy_rows_imported_for_this_machines_own_files_count(self):
+        self.pre_fix()
+        mine, echo = self.root / 'mine.sqlite3', self.root / 'echo.sqlite3'
+        with History(self.db) as h:
+            h.snapshot(mine)
+            machine = h.machine
+        with History(self.root / 'b/history.sqlite3') as b:
+            b.import_snapshot(mine, 'A')
+            b.snapshot(echo)
+        restored = self.root / 'restored/history.sqlite3'
+        with History(restored) as h:  # this machine's id, its rows only back through the other machine
+            h.connection.execute("UPDATE meta SET value=? WHERE key='machine'", (machine,))
+        with History(restored) as h:
+            h.import_snapshot(echo, 'B')
+        self.assertEqual(self.refresh(restored)[1], self.BOOKED)
+
+    def test_another_rollout_holding_the_legacy_key_does_not_count(self):
+        self.write('rollout-a.jsonl', 'parent', (50, 5))
+        self.refresh()
+        self.write('rollout-b.jsonl', 'child', (7,))
+        self.assertEqual(self.refresh()[1]['child:1:token_count'], ('child', 7))
+
+
 if __name__=='__main__':unittest.main()

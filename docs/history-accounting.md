@@ -66,6 +66,21 @@ is reset-anchored: `[resets_at - window, hit]`. Codex windows are rolling and th
 trailing one: `[hit - window, hit]`. A hit with no known window length or no reset time (Claude) has no ranking. Reset times are re-parsed into
 canonical UTC text at use; anything unparseable is dropped. The shares are of what tokenatlas saw in the window, never of the limit: usage elsewhere counts toward the limit but is not in the logs.
 
+## Forked Codex rollouts (TOKEN-221)
+
+A forked rollout holds two `session_meta` rows: its own first, then a copy of the parent's. Only rows with the file's
+own id (the first one) describe it. Earlier versions let the later row win, which booked the fork's usage on the parent
+and merged equal row ordinals of a parent and its forks into one request. Real fork files replay none of the parent's
+`token_count` events; a fork format that does is unverified and would count them twice.
+
+The fix is forward only. A new fork is counted on itself. A fork that the history already holds under its parent's keys
+keeps that booking, also after it grows, is compressed or is moved to `archived_sessions`: `refresh` recognises it by
+the rollout file name, which carries the thread id, so it is not counted twice. A fresh database is booked correctly
+throughout; an existing one keeps the old rows (a few percent of Codex usage at most may be misbooked), and repairing
+them is a possible follow-up. A machine on an earlier version keeps booking its forks on the parent until upgraded. If
+the old rows of a fork arrive by `import` after the fork was already read here under its own id, that usage is counted
+under both.
+
 ## Storage decision
 
 For the single-machine seminar MVP, SQLite from the Python standard library

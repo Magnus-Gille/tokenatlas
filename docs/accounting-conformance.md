@@ -31,6 +31,7 @@ of output and is never added again.
 | Retries and errors: a failed attempt with no usage is not a call | Claude, OpenCode, Pi | covered | `test_claude_failed_retry_without_usage_adds_nothing`, `test_opencode_failed_request_without_tokens_adds_nothing`, `test_pi_response_without_usage_adds_nothing` |
 | A retried request repeating its id counts once | Claude | covered | `test_claude_retry_that_repeats_a_request_id_counts_once` |
 | A zero-token event adds nothing | Codex | covered | `test_codex_event_with_zero_counters_adds_no_tokens` |
+| Fork rollout repeats the parent's `session_meta` and replays nothing (class 5, TOKEN-221) | Codex | covered | `test_codex_fork_that_repeats_the_parent_session_meta_is_booked_on_the_child` |
 | Fork under a new session id replays the parent's `token_count` events (class 5) | Codex | **known deviation**, unverified | `test_codex_fork_under_a_new_session_id_counts_the_replayed_prefix_once` (expected failure) |
 | History copied on migration counts once | OpenCode | covered | `test_opencode_message_present_in_both_generations_counts_once` |
 | Pricing-table drift (class 4) | all | not applicable to the importers | prices live in `prices.json` with a source URL and retrieval date per model; see `docs/pricing.md`. Drift is a maintenance task, not a parser bug |
@@ -47,9 +48,10 @@ on migration, `output_not_final`) are hazards we added ourselves; they are not i
 
 - **Codex fork under a new session id.** A Codex call id is `<session id>:<ordinal or hash>:token_count`. If a fork writes
   a new session id and replays the parent's `token_count` events, the replayed prefix would be counted a second time.
-  A resume that keeps the original session id is handled. Whether a real Codex fork replays events under a new id is not
-  verified (no real rollout was available); the test is an expected failure until someone checks.
-- Two different Codex calls that share a session id and a row `ordinal` across two files merge into one call.
+  A resume that keeps the original session id is handled. The real fork rollouts checked for TOKEN-221 (own `session_meta`,
+  then a copy of the parent's) replayed no parent events, and that layout is covered. A fork format that replays them is
+  unverified; there is no guard against it and the test stays an expected failure.
+- Two different Codex calls that share a session id (the file's own) and a row `ordinal` across two files merge into one call.
 
 ## Limits worth knowing
 
