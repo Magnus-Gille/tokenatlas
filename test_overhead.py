@@ -201,6 +201,17 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(row['skill_uses'],
                          [{'name': 'pdf', 'chars': 300, 'ts': '2026-09-10T11:00:05Z', 'source': 'heuristic'}])
 
+    def test_codex_fork_keeps_its_own_session_and_ignores_the_copied_parent_meta(self):
+        def meta(ident, source, size):
+            return {'type': 'session_meta', 'timestamp': 't', 'payload': {
+                'id': ident, 'source': source, 'base_instructions': {'text': pad(size)}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            write_jsonl(Path(tmp) / 'rollout-child.jsonl',
+                        [meta('child', {'subagent': {}}, 100), meta('parent', 'cli', 900)])
+            [row] = overhead.scan('codex', tmp)
+        self.assertEqual((row['session'], row['is_subagent']), ('child', True))
+        self.assertEqual([c['chars'] for c in row['components']], [100])
+
     def test_pi_reports_floor_only(self):
         zero = {'input': 0, 'cacheRead': 0, 'cacheWrite': 0, 'output': 0}
         usage = {'input': 5, 'cacheRead': 100, 'cacheWrite': 20, 'output': 3}

@@ -1088,8 +1088,15 @@ def collect_codex(
     strict: bool = False,
     decoder=None,
     diagnostics: dict | None = None,
+    renames: list | None = None,
+    legacy_identity: bool = False,
 ) -> list[AttributionRecord]:
     """Collect Codex per-turn deltas from rollout JSONL files.
+
+    A forked rollout holds its own session_meta and then a copy of the parent's; only rows with the file's own id (the
+    first one) describe it. `legacy_identity` restores the booking from before TOKEN-221 (the last session_meta wins), and
+    `renames` receives (legacy_provider, legacy_call_id, provider, call_id, id_synthetic) for each event on which the two
+    differ.  Real forks replay no parent token_count rows; a fork format that does is unverified and would count them again.
 
     A rollout without a usable session ID gets a deterministic synthetic ID
     from its timestamp, source ordinal, and sanitized counters.  Such an
@@ -1109,6 +1116,7 @@ def collect_codex(
         session_id = session_id_value or "unknown"
         has_session_meta = session_id_value is not None
         provider = _meta_text(meta_payload.get("model_provider"), default="openai")
+        legacy_session_id, legacy_provider = session_id, provider  # what "last session_meta wins" would have used
         originator = "unknown"
         source: object = meta_payload.get("source") or "unknown"
         thread_source: object = meta_payload.get("thread_source")
@@ -1133,6 +1141,10 @@ def collect_codex(
             payload = _mapping(row.get("payload"))
             row_type = row.get("type")
             if row_type == "session_meta":
+                legacy_session_id = _meta_text(payload.get("id"), default=legacy_session_id)
+                legacy_provider = _meta_text(payload.get("model_provider"), default=legacy_provider)
+                if not legacy_identity and has_session_meta and _meta_text(payload.get("id"), default=session_id) != session_id:
+                    continue  # a fork's copy of its parent's session_meta
                 session_id = _meta_text(payload.get("id"), default=session_id)
                 provider = _meta_text(payload.get("model_provider"), default=provider)
                 source = payload.get("source") or source
@@ -1185,6 +1197,13 @@ def collect_codex(
             usage = info.get("last_token_usage")
             timestamp = parse_iso_timestamp(row.get("timestamp"))
 
+            def note_rename(call_id: str, suffix: str, synthetic: bool) -> None:
+                if renames is None:
+                    return
+                legacy_call_id = f"{legacy_session_id}:{suffix}"
+                if (legacy_provider, legacy_call_id) != (provider, call_id):
+                    renames.append((legacy_provider, legacy_call_id, provider, call_id, synthetic))
+
             def quota_event() -> None:
                 """A token_count that produces no usage record (quota-only, repeated counters, zero tokens) still reports the account's limits: keep a
                 zero-token quota event when they changed since the last quota in this file (reached type, or a window crossing 100 %), so the moment a
@@ -1203,6 +1222,7 @@ def collect_codex(
                 identity = ordinal if ordinal is not None else _stable_hash({"timestamp": row.get("timestamp"), "quota": quota})
                 if has_session_meta:
                     call_id, synthetic = f"{session_id}:{identity}:quota", ordinal is None
+                    note_rename(call_id, f"{identity}:quota", synthetic)
                 else:
                     call_id, synthetic = "synthetic:" + _stable_hash({"timestamp": row.get("timestamp"), "ordinal": ordinal, "quota": quota}), True
                 this = ((provider, call_id), {
@@ -1276,6 +1296,7 @@ def collect_codex(
                 })
                 call_id = f"{session_id}:{event_identity}:token_count"
                 id_synthetic = ordinal is None and not cumulative
+                note_rename(call_id, f"{event_identity}:token_count", id_synthetic)
             else:
                 call_id = "synthetic:" + _stable_hash({
                     "timestamp": row.get("timestamp"),

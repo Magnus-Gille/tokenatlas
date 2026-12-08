@@ -10,6 +10,7 @@ All notable changes to this project are documented in this file. The project fol
 
 ### Fixed
 
+- A new forked Codex session is counted on itself, not on its parent (TOKEN-221): a fork rollout also holds a copy of the parent's `session_meta`, which used to win. Forks already recorded in the history stay as they were; see `docs/history-accounting.md`.
 - The multi-day `top` note counts only requests actually rolled up from child sessions and distinct subagent threads: an orphan subagent's own requests are no longer called children, and two subagent files without an agent id count as two (Codex review of #230).
 
 ## [1.32.0] - 2026-12-04

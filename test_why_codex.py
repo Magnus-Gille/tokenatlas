@@ -563,5 +563,75 @@ class CodexTurnAbortedTests(unittest.TestCase):
         self.assertEqual({k.split(":")[1]: r.flags for k, r in got.items()}, {"1": ["interrupted"], "2": None})
 
 
+
+def _fork(child, parent="parent", **parent_fields):
+    """The two session_meta rows that open a forked rollout: its own, then a copy of the parent's."""
+    own, copied = _meta(child, source="exec", originator="child-origin"), _meta(parent)
+    own["payload"]["cwd"], own["payload"]["cli_version"] = "/work/child", "2.0"
+    copied["payload"].update({"cli_version": "1.0", "thread_source": "automation", **parent_fields})
+    return [own, copied]
+
+
+class CodexForkTests(unittest.TestCase):
+    USAGE = {"input_tokens": 10, "cached_input_tokens": 0, "cache_write_input_tokens": 0, "output_tokens": 2}
+
+    def collect(self, files):
+        renames = []
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, rows in files.items():
+                _write_rollout(Path(tmp) / name, rows)
+            records = why.collect_codex(Path(tmp), datetime(2026, 9, 3, tzinfo=timezone.utc),
+                                        datetime(2026, 9, 4, tzinfo=timezone.utc), renames=renames)
+        return records, renames
+
+    def call(self, ordinal):
+        return _tokens(f"2026-09-03T09:0{ordinal}:00Z", ordinal, self.USAGE, {"input_tokens": 10 * ordinal})
+
+    def test_fork_keeps_its_own_identity_and_reports_the_old_key(self):
+        records, renames = self.collect({"rollout-child.jsonl": [*_fork("child"), self.call(1)]})
+        [row] = records
+        self.assertEqual((row.session_id, row.call_id), ("child", "child:1:token_count"))
+        self.assertEqual((row.cwd, row.entrypoint, row.harness_version, row.thread_kind),
+                         ("/work/child", "child-origin", "2.0", "main"))
+        self.assertEqual(renames, [("openai", "parent:1:token_count", "openai", "child:1:token_count", False)])
+
+    def test_same_ordinals_in_a_parent_and_two_sibling_forks_stay_distinct(self):
+        records, renames = self.collect({
+            "rollout-parent.jsonl": [_meta("parent"), self.call(1)],
+            "rollout-a.jsonl": [*_fork("a"), self.call(1)],
+            "rollout-b.jsonl": [*_fork("b"), self.call(1)]})
+        self.assertEqual(sorted(r.call_id for r in records),
+                         ["a:1:token_count", "b:1:token_count", "parent:1:token_count"])
+        self.assertEqual(len(renames), 2)
+
+    def test_a_foreign_provider_does_not_move_the_key(self):
+        records, renames = self.collect({"rollout-child.jsonl": [*_fork("child", model_provider="other"), self.call(1)]})
+        self.assertEqual([(r.provider, r.call_id) for r in records], [("openai", "child:1:token_count")])
+        self.assertEqual(renames, [("other", "parent:1:token_count", "openai", "child:1:token_count", False)])
+
+    def test_legacy_identity_reproduces_the_pre_fix_booking(self):
+        rows = [*_fork("child", model_provider="other"), self.call(1)]
+        with tempfile.TemporaryDirectory() as tmp:
+            _write_rollout(Path(tmp) / "rollout-child.jsonl", rows)
+            [row] = why.collect_codex(Path(tmp), datetime(2026, 9, 3, tzinfo=timezone.utc),
+                                      datetime(2026, 9, 4, tzinfo=timezone.utc), legacy_identity=True)
+        self.assertEqual((row.provider, row.session_id, row.call_id), ("other", "parent", "parent:1:token_count"))
+        self.assertEqual((row.cwd, row.harness_version, row.thread_kind), ("/work/initial", "1.0", "automation"))
+
+    def test_a_later_meta_with_the_same_id_still_updates(self):
+        later = _meta("session-1")
+        later["payload"]["cwd"] = "/work/moved"
+        records, renames = self.collect({"rollout-one.jsonl": [_meta("session-1"), later, self.call(1)]})
+        self.assertEqual([r.cwd for r in records], ["/work/moved"])
+        self.assertEqual(renames, [])
+
+    def test_a_quota_event_of_a_fork_is_renamed_too(self):
+        event = {"timestamp": "2026-09-03T09:00:00Z", "ordinal": 3, "type": "event_msg",
+                 "payload": {"type": "token_count", "rate_limits": _limits(primary=_window(100, 300, 1791580407))}}
+        records, renames = self.collect({"rollout-child.jsonl": [*_fork("child"), event]})
+        self.assertEqual([r.call_id for r in records], ["child:3:quota"])
+        self.assertEqual(renames, [("openai", "parent:3:quota", "openai", "child:3:quota", False)])
+
+
 if __name__ == "__main__":
     unittest.main()
