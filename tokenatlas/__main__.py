@@ -769,19 +769,21 @@ def _main(argv=None):
                             return cache['records']
                         def automatic(keep):
                             cached_records()
-                            if 'table' not in cache:cache['table']=pricing.load_prices()
-                            records,table=cache['records'],cache['table']
-                            if 'assigned' not in cache:cache['assigned']=prompts.assign_prompts(records)
-                            assigned=cache['assigned']
-                            if 'hits' not in cache:cache['hits']=_hits(history,records,cache['events'],assigned=assigned)
-                            if 'snapshots' not in cache:cache['snapshots']=quota_share.snapshots_from_records(records,assigned=assigned,events=cache['events'],claude=_claude_quota(args.db))
-                            hits,snapshots=cache['hits'],cache['snapshots']
-                            return budget.auto_budgets(records,hits,snapshots,table,keep,datetime.now(timezone.utc))
+                            with progress.step('Automatic budgets'):
+                                if 'table' not in cache:cache['table']=pricing.load_prices()
+                                records,table=cache['records'],cache['table']
+                                if 'assigned' not in cache:cache['assigned']=prompts.assign_prompts(records)
+                                assigned=cache['assigned']
+                                if 'hits' not in cache:cache['hits']=_hits(history,records,cache['events'],assigned=assigned)
+                                if 'snapshots' not in cache:cache['snapshots']=quota_share.snapshots_from_records(records,assigned=assigned,events=cache['events'],claude=_claude_quota(args.db))
+                                hits,snapshots=cache['hits'],cache['snapshots']
+                                return budget.auto_budgets(records,hits,snapshots,table,keep,datetime.now(timezone.utc))
                         def over_cap(auto,manual):
-                            records=cache['records'];table=cache['table'];assigned=cache['assigned']
-                            memo={};cost_of=insights.memo_cost(table,memo)
-                            shares=quota_share.compute(records,table,cost_of=cost_of,assigned=assigned,events=cache['events'],claude=_claude_quota(args.db))[1]
-                            return budget.over_cap(auto,manual,records,table,{k for k,v in shares.items() if v['label'] in ('observed','estimate','range')})
+                            with progress.step('Check budget caps'):
+                                records=cache['records'];table=cache['table'];assigned=cache['assigned']
+                                memo={};cost_of=insights.memo_cost(table,memo)
+                                shares=quota_share.compute(records,table,cost_of=cost_of,assigned=assigned,events=cache['events'],claude=_claude_quota(args.db))[1]
+                                return budget.over_cap(auto,manual,records,table,{k for k,v in shares.items() if v['label'] in ('observed','estimate','range')})
                         return budget.run(args,args.db,cached_records,lambda:cache['table'] if 'table' in cache else pricing.load_prices(),_printing(done),automatic,over_cap) or 0
                 return budget.run(args,args.db,None,pricing.load_prices,_printing(done)) or 0
             if not args.db.expanduser().is_file():raise NotFound('history database does not exist; run refresh first')

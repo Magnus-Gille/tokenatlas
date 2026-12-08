@@ -16,7 +16,7 @@ from bisect import bisect_left, bisect_right
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from tokenatlas import plan_metadata, prompts, quota_share
+from tokenatlas import plan_metadata, progress, prompts, quota_share
 
 FILE = 'quota-budget.json'
 WINDOWS = {'5h': 300, '7d': 10080}
@@ -673,10 +673,11 @@ def run(args, db, records_fn, table_fn, out, auto_fn=None, cap_fn=None):
         if getattr(args, 'used', None):
             if records_fn is None:
                 raise ValueError('--used compares with the logged history, which does not exist yet; run refresh first')
-            reading = make_reading(records_fn(), table_fn(), args.harness, args.window, args.used, args.resets, args.at, now, args.plan, compare=True)
-            # The comparison cost is priced with today's table, so the budget it is compared with is repriced the same way (as `top` and the report do).
-            gap_derived = derive(reprice(data, table_fn(), records_fn), now, args.keep)
-            found = gap(reading, gap_derived, auto)  # never stored
+            with progress.step('Compare with your reading'):
+                reading = make_reading(records_fn(), table_fn(), args.harness, args.window, args.used, args.resets, args.at, now, args.plan, compare=True)
+                # The comparison cost is priced with today's table, so the budget it is compared with is repriced the same way (as `top` and the report do).
+                gap_derived = derive(reprice(data, table_fn(), records_fn), now, args.keep)
+                found = gap(reading, gap_derived, auto)  # never stored
         unfit = cap_fn(auto, derived) if cap_fn and auto else 0
         bad = invalid_entries(data)
         if args.json:
