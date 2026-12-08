@@ -4,6 +4,8 @@ All notable changes to this project are documented in this file. The project fol
 
 ## [Unreleased]
 
+## [1.33.0] - 2026-12-08
+
 ### Added
 
 - `tokenatlas top` text output labels a turn that rolls up child sessions over a day or more (`spans N days, includes M child requests from K subagents`, TOKEN-220). Accounting is unchanged; `top --json` gains the additive per-prompt fields `rolled_up_requests` and `rolled_up_subagents`.
@@ -12,6 +14,10 @@ All notable changes to this project are documented in this file. The project fol
 
 - Remote sync back-off (Codex and Fable review of #207): state is kept per destination database and bound to the host behind the tag; a host without tokenatlas no longer counts as a successful sync; a `collect` time-limit stop is recorded as a timeout of the active host while a cancellation records nothing; one out-of-range timestamp no longer breaks `doctor` or the report; `backing_off` honours `TOKENATLAS_BACKOFF_MAX`; `TOKENATLAS_FORCE_SYNC` must be exactly `1`; a never-synced host shows `never`; shared reports are no longer rebuilt for host failures they do not show.
 - A new forked Codex session is counted on itself, not on its parent (TOKEN-221): a fork rollout also holds a copy of the parent's `session_meta`, which used to win. Forks already recorded in the history stay as they were; see `docs/history-accounting.md`.
+- Cache spend: the TTL card states its coverage and qualifies equal amounts, and the section stays visible when only one of the two windows has data (Codex review of #203 and #188).
+- `sync-cloud`: truncated reads are detected, publication and the cursor update are atomic, and the time it last caught up is recorded (Codex review of #211 and #213).
+- Cloud digest hook: each destination's own queue only, retry state that survives failures, and the same row validation as the receiver (Codex review of #210).
+- Cloud ingest Worker (`cloud-ingest/`, not part of the package): review fixes for ingest, retention, erasure and cursors (Codex review of #206, #209 and #212). Upgrading a deployed Worker needs D1 migration `0002_review_fixes.sql` before `wrangler deploy`.
 - The multi-day `top` note counts only requests actually rolled up from child sessions and distinct subagent threads: an orphan subagent's own requests are no longer called children, and two subagent files without an agent id count as two (Codex review of #230).
 
 ## [1.32.0] - 2026-12-04
