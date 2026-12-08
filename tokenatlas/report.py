@@ -126,13 +126,13 @@ IMPORT_FIELDS = ('harness', 'status', 'files_seen', 'files_parsed', 'malformed_l
                  'read_errors', 'unparsed_usage_lines', 'schema_errors', 'stale_parser', 'last_success')
 
 
-def coverage_key(source_status):
+def coverage_key(source_status, redact=False):
     """Coverage subset embedded in a report, minus the volatile last_success timestamps."""
     key = {k: source_status.get(k) for k in COVERAGE_FIELDS}
     key['imports'] = [{k: imp.get(k) for k in IMPORT_FIELDS if k != 'last_success'}
                       for imp in source_status.get('imports', [])]
     key['files_by_harness'] = source_status.get('files_by_harness')
-    key['remote_sync'] = remote_state.failing(source_status.get('remote_sync'))
+    key['remote_sync'] = [] if redact else remote_state.failing(source_status.get('remote_sync'))  # as in build_report: shared reports never show hosts
     cloud = source_status.get('cloud') or {}
     key['cloud'] = {k: cloud.get(k) for k in ('sessions', 'events', 'last_event_at', 'last_pull_at', 'incomplete')} if cloud else None
     return key

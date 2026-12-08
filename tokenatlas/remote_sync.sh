@@ -27,7 +27,11 @@
 # Back-off (TOKEN-198): a host that fails TOKENATLAS_BACKOFF_AFTER runs in a row (default 3; 0 disables) is skipped, not
 # retried on every cron run: for TOKENATLAS_BACKOFF_BASE seconds (default 3600), doubling with each further failure up to
 # TOKENATLAS_BACKOFF_MAX (default 43200). A skip prints "history: SKIPPED ..." and is not a failure. TOKENATLAS_FORCE_SYNC=1
-# ignores the back-off. The per-host state lives in <state>/remote/<tag>.sync-state (read by `tokenatlas doctor` and the report).
+# ignores the back-off (any other value, including 0, does not). The per-host state lives in <state>/remote/<tag>.sync-state (read by
+# `tokenatlas doctor` and the report) and records the destination database and host it was written for: state for another database
+# or another host behind the same tag is ignored, and each destination database has its own file. `tokenatlas collect` creates the
+# file named by TOKENATLAS_SYNC_TIMEOUT_FLAG before it sends TERM for its own deadline: that TERM counts as a timeout of the host
+# being synced, any other TERM is a cancellation and records nothing (a host that had already finished keeps its real result).
 
 set -euo pipefail
 
@@ -89,23 +93,67 @@ terminal_safe() {
 # Per-host sync state: fails (consecutive), last_ok / last_try / next_try (epoch seconds). Best effort: a state file that cannot
 # be written or read only disables the back-off, it never fails a sync.
 STATE_DIR="$HOME/.local/state/tokenatlas/remote"
-state_get() { # tag key -> value (empty when unknown)
-    { sed -n "s/^$2=\([0-9]*\)\$/\1/p" "$STATE_DIR/$1.sync-state" 2>/dev/null | head -n 1; } || true
+# The destination database as an absolute path (the spelling `tokenatlas doctor` uses), the implicit default included.
+resolve_db() {
+    local db="${TOKENATLAS_DB:-${ENERGY_MONITOR_DB:-}}" base
+    if [[ -z "$db" ]]; then
+        # Where the CLI's default_db() lands after it migrates a pre-rename agentmon directory: always the new name.
+        base="${XDG_STATE_HOME:-$HOME/.local/state}"
+        db="$base/tokenatlas/history.sqlite3"
+    fi
+    [[ "$db" != "~/"* ]] || db="$HOME/${db#\~/}"
+    [[ "$db" == /* ]] || db="$PWD/$db"
+    while [[ "$db" == *//* ]]; do db="${db//\/\//\/}"; done
+    while [[ "$db" == */./* ]]; do db="${db//\/.\//\/}"; done
+    printf '%s' "${db//$'\n'/ }"   # state is line based
+}
+DEST_DB="$(resolve_db)"
+DB_HASH="$(printf '%s' "$DEST_DB" | { sha256sum 2>/dev/null || shasum -a 256 2>/dev/null || cksum; } | tr -cd '0-9a-f' | cut -c1-12)"
+CUR_HOST=""                     # host currently mapped to the tag being handled (state identity)
+# One file per destination database: <tag>.<db hash>.sync-state. A legacy <tag>.sync-state is still read until one exists.
+state_path() { # tag -> file to read
+    if [[ -f "$STATE_DIR/$1.$DB_HASH.sync-state" ]]; then printf '%s' "$STATE_DIR/$1.$DB_HASH.sync-state"; else printf '%s' "$STATE_DIR/$1.sync-state"; fi
+}
+state_raw() { # tag key regex -> value of the first matching line
+    { sed -n "s/^$2=\($3\)\$/\1/p" "$(state_path "$1")" 2>/dev/null | head -n 1; } || true
+}
+state_mine() { # tag -> 0 when the state was written for this destination database and host (or predates that, or is absent)
+    local f d h
+    f="$(state_path "$1")"
+    [[ -f "$f" ]] || return 0
+    grep -q '^host=' "$f" 2>/dev/null || return 0
+    d=$(state_raw "$1" db '.*'); h=$(state_raw "$1" host '.*')
+    [[ "$d" == "$DEST_DB" && "$h" == "$CUR_HOST" ]]
+}
+state_get() { # tag key -> value (empty when unknown or written for another database/host)
+    state_mine "$1" || return 0
+    state_raw "$1" "$2" '[0-9]*'
+}
+# A pre-rename ~/.local/state/agentmon with no tokenatlas directory yet is moved by the CLI's next default run, but only while the new
+# directory does not exist: creating it here (state, snapshots) would strand that history. Until then this script writes nothing there.
+legacy_pending() {
+    local root="${STATE_DIR%/remote}"
+    [[ -d "${root%/*}/agentmon" && ! -e "$root" ]]
 }
 state_put() { # tag fails last_ok last_try next_try
+    legacy_pending && return 0
     { mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR" &&
-      printf 'fails=%s\nlast_ok=%s\nlast_try=%s\nnext_try=%s\n' "$2" "$3" "$4" "$5" > "$STATE_DIR/$1.sync-state"; } 2>/dev/null || true  # four short lines: one write
+      printf 'fails=%s\nlast_ok=%s\nlast_try=%s\nnext_try=%s\ndb=%s\nhost=%s\n' "$2" "$3" "$4" "$5" "$DEST_DB" "$CUR_HOST" > "$STATE_DIR/$1.$DB_HASH.sync-state"; } 2>/dev/null || true  # short lines: one write
 }
 fmt_ts() { # epoch -> UTC text (GNU or BSD date), else the epoch itself
-    [[ -n "$1" ]] || { printf 'never'; return; }
+    [[ -n "$1" && "$1" != 0 ]] || { printf 'never'; return; }
     date -u -d "@$1" '+%Y-%m-%d %H:%M UTC' 2>/dev/null || date -u -r "$1" '+%Y-%m-%d %H:%M UTC' 2>/dev/null || printf '%s' "$1"
 }
+NOT_INSTALLED_RC=10  # internal: the host is reachable but has no tokenatlas (benign, but no data was synced)
 record_result() { # tag rc
     local tag="$1" rc="$2" now fails last_ok wait
     now=$(date +%s)
     last_ok=$(state_get "$tag" last_ok)
     if [[ "$rc" -eq 0 ]]; then
         state_put "$tag" 0 "$now" "$now" 0
+        return
+    elif [[ "$rc" -eq "$NOT_INSTALLED_RC" ]]; then
+        state_put "$tag" 0 "${last_ok:-0}" "$now" 0  # reachable: clear the back-off, but never claim a success
         return
     fi
     fails=$(( $(state_get "$tag" fails) + 1 ))
@@ -121,7 +169,7 @@ record_result() { # tag rc
 # Returns 0 (after printing why) when the host is inside its back-off window.
 backing_off() {
     local tag="$1" next now
-    [[ -z "${TOKENATLAS_FORCE_SYNC:-}" && "$TOKENATLAS_BACKOFF_AFTER" -gt 0 ]] || return 1
+    [[ "${TOKENATLAS_FORCE_SYNC:-}" != 1 &&"$TOKENATLAS_BACKOFF_AFTER" -gt 0 ]] || return 1
     next=$(state_get "$tag" next_try); now=$(date +%s)
     [[ -n "$next" && "$next" -gt "$now" ]] || return 1
     # A deadline further away than the longest back-off (clock jump, or a lowered TOKENATLAS_BACKOFF_MAX) is not trusted.
@@ -132,7 +180,7 @@ backing_off() {
 
 # Merge the remote machine's history database (tokenatlas snapshot -> scp -> local import).
 # Any failure is reported for this host only (return 1) and the loop continues with the next host.
-# A remote without tokenatlas is a benign absence (return 0).
+# A remote without tokenatlas is a benign absence (NOT_INSTALLED_RC: neither a failure nor a success).
 sync_history() {
     local tag="$1" host="$2"
     local state="$HOME/.local/state/tokenatlas" remote_dir
@@ -145,7 +193,7 @@ sync_history() {
     probe_err=$(ssh "${SSH_OPTS[@]}" -- "$host" 'PATH="$HOME/.local/bin:$PATH"; command -v tokenatlas || command -v energy-monitor' 2>&1 >/dev/null) || probe_rc=$?
     if [[ $probe_rc -eq 1 ]]; then
         echo "  history: not installed on $tag"
-        return 0
+        return "$NOT_INSTALLED_RC"
     elif [[ $probe_rc -ne 0 && "$probe_err" == *"Tailscale SSH requires an additional check"* ]]; then
         echo "  history: ERROR $tag: Tailscale SSH check needs re-authentication (run ssh $host interactively)" >&2
         return 1
@@ -155,6 +203,10 @@ sync_history() {
     fi
     if ! command -v tokenatlas >/dev/null 2>&1; then
         echo "  history: ERROR tokenatlas is not installed locally" >&2
+        return 1
+    fi
+    if legacy_pending; then
+        echo "  history: ERROR $tag: old agentmon history not migrated yet; run tokenatlas once, then retry" >&2
         return 1
     fi
     { mkdir -p "$remote_dir" && chmod 700 "$remote_dir"; } || { echo "  history: ERROR cannot create $remote_dir" >&2; return 1; }
@@ -200,15 +252,20 @@ kill_tree() {
 
 # Every step still runs after a failure; the host returns 1 if any step had a real failure.
 sync_host() {
-    local tag="$1" host="$2" fail=0
+    local tag="$1" host="$2" rc=0
     echo "Syncing history from $tag ($host)..."
-    sync_history "$tag" "$host" || fail=1
-    return "$fail"
+    sync_history "$tag" "$host" || rc=$?
+    [[ "$rc" -eq 0 || "$rc" -eq "$NOT_INSTALLED_RC" ]] || rc=1
+    return "$rc"
 }
 
 # Run sync_host in a background subshell with a deadline. Returns 124 on timeout.
 # The active worker is tracked in WORKER_PID so a termination signal can clean it up.
 WORKER_PID=""
+ACTIVE_TAG=""      # the host whose result is not recorded yet
+WORKER_RC=""       # its exit status once the worker is reaped
+RECORDING=0        # 1 while record_result runs: a signal then only notes its exit code in PENDING_EXIT
+PENDING_EXIT=""
 run_with_deadline() {
     local pid deadline waited=0
     # Under `tokenatlas collect` (TOKENATLAS_SINGLE_GROUP=1) every descendant stays in the collector's process group, which it signals.
@@ -224,6 +281,7 @@ run_with_deadline() {
             sleep 1
             kill_tree "$pid" KILL
             { wait "$pid"; } 2>/dev/null || true
+            WORKER_RC=124
             WORKER_PID=""
             return 124
         fi
@@ -232,6 +290,7 @@ run_with_deadline() {
     done
     local rc=0
     wait "$pid" || rc=$?
+    WORKER_RC="$rc"
     WORKER_PID=""
     return "$rc"
 }
@@ -239,9 +298,17 @@ run_with_deadline() {
 # On TERM/INT/HUP: TERM the worker's process group, give it 2 s, KILL it, reap it, exit 128+signal.
 on_signal() {
     local code="$1" i
+    if [[ "$RECORDING" -eq 1 ]]; then PENDING_EXIT="${PENDING_EXIT:-$code}"; return 0; fi  # the main loop exits right after the write
     trap '' TERM INT HUP
     # A signal between `&` and the WORKER_PID assignment finds it empty: fall back to the job table.
-    local w="${WORKER_PID:-$(jobs -p 2>/dev/null | head -n 1)}"
+    local w="${WORKER_PID:-$(jobs -p 2>/dev/null | head -n 1)}" wrc=""
+    # A worker that already finished (the main loop polls once a second) keeps its real result.
+    if [[ -n "$ACTIVE_TAG" && -n "$WORKER_RC" ]]; then
+        wrc="$WORKER_RC"
+    elif [[ -n "$ACTIVE_TAG" && -n "$w" ]] && ! kill -0 "$w" 2>/dev/null; then
+        wrc=0; wait "$w" 2>/dev/null || wrc=$?
+    fi
+    if [[ "$wrc" == 127 || ( -n "$wrc" && "$wrc" -ge 128 ) ]]; then wrc=""; fi  # not reapable, or killed by the group signal: unknown
     if [[ -n "$w" ]]; then
         kill_tree "$w" TERM
         for i in 1 2 3 4 5 6 7 8 9 10; do
@@ -251,6 +318,16 @@ on_signal() {
         kill_tree "$w" KILL
         { wait "$w"; } 2>/dev/null || true
         WORKER_PID=""
+    fi
+    if [[ -n "$ACTIVE_TAG" ]]; then
+        if [[ -n "$wrc" ]]; then
+            record_result "$ACTIVE_TAG" "$wrc"
+            ACTIVE_TAG=""
+        elif [[ -n "${TOKENATLAS_SYNC_TIMEOUT_FLAG:-}" && -e "$TOKENATLAS_SYNC_TIMEOUT_FLAG" ]]; then
+            # The collector's own deadline reaches us as TERM and leaves this marker first: count a timeout for the host in
+            # progress, or a stalled host would never back off. A plain cancellation records nothing.
+            record_result "$ACTIVE_TAG" 124
+        fi
     fi
     exit "$code"
 }
@@ -267,14 +344,24 @@ for entry in "${REMOTE_HOSTS[@]}"; do
         continue
     fi
 
+    CUR_HOST="$host"
     if backing_off "$tag"; then continue; fi
     rc=0
+    ACTIVE_TAG="$tag"; WORKER_RC=""
     run_with_deadline "$tag" "$host" || rc=$?
-    record_result "$tag" "$rc"
+    # The result is recorded exactly once, here or (if a signal came first) in on_signal; a signal during the write waits for it.
+    if [[ -n "$ACTIVE_TAG" ]]; then
+        RECORDING=1
+        # A subshell that ignores TERM/INT/HUP (inherited by date, sed ...): the collector signals the whole group, and a
+        # child killed mid-write would abort the state update under set -e. This shell only notes the signal.
+        ( trap '' TERM INT HUP; record_result "$tag" "$rc" ) || true
+        ACTIVE_TAG=""; WORKER_RC=""; RECORDING=0
+        if [[ -n "$PENDING_EXIT" ]]; then exit "$PENDING_EXIT"; fi
+    fi
     if [[ $rc -eq 124 ]]; then
         echo "$host: ERROR (timeout after ${HOST_TIMEOUT}s)" >&2
         overall_rc=1
-    elif [[ $rc -ne 0 ]]; then
+    elif [[ $rc -ne 0 && $rc -ne $NOT_INSTALLED_RC ]]; then
         echo "$host: ERROR (host sync exit $rc)" >&2
         overall_rc=1
     fi

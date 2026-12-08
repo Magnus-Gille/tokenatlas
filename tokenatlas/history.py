@@ -1210,7 +1210,7 @@ class History:
                     last_event=None if last is None else _ts_text(last),
                     missing_source_files=missing, imports=imports, files_by_harness=distinct, coverage_complete=False,
                     incomplete_observations=incomplete, unlinked_turns=unlinked,
-                    billing_verified=False, remote_sync=remote_state.read(), cloud=cloud_sync.status(self.path),
+                    billing_verified=False, remote_sync=remote_state.read(db=self.path), cloud=cloud_sync.status(self.path),
                     notes=['Local retained sources only; missing history cannot be reconstructed.',
                            'Request observations are not verified billable inference passes.'])
 

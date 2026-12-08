@@ -2,6 +2,7 @@
 import os
 import signal
 import stat
+import sys
 import subprocess
 import tempfile
 import time
@@ -139,9 +140,13 @@ class RemoteSyncTest(unittest.TestCase):
 
     STATE = '.local/state/tokenatlas/remote/{}.sync-state'
 
+    def state_files(self, tag):
+        d = self.home / '.local/state/tokenatlas/remote'
+        return sorted(d.glob(f'{tag}.*.sync-state')) or [d / f'{tag}.sync-state']
+
     def state(self, tag):
-        text = (self.home / self.STATE.format(tag)).read_text()
-        return {k: int(v) for k, v in (line.split('=') for line in text.splitlines())}
+        text = self.state_files(tag)[0].read_text()
+        return {k: int(v) for k, v in (line.split('=', 1) for line in text.splitlines()) if v.isdigit()}
 
     def test_backoff_skips_a_host_after_repeated_failures(self):
         future = int(time.time()) + 3600
@@ -152,6 +157,80 @@ class RemoteSyncTest(unittest.TestCase):
         self.assertNotIn(' -- h1 ', log)  # no ssh to the skipped host
         self.assertIn(' -- h2 ', log)
         self.assertEqual(self.state('a')['fails'], 3)  # a skip changes nothing
+
+    def carry(self):
+        """Files of the last run's remote state dir, to seed the next run."""
+        d = self.home / '.local/state/tokenatlas/remote'
+        return {f'.local/state/tokenatlas/remote/{p.name}': p.read_text() for p in d.glob('*.sync-state')}
+
+    def test_two_databases_sharing_a_tag_keep_their_own_backoff(self):
+        fail = dict(bodies_override={'ssh': 'exit 255'}, )
+        env = lambda db: {'TOKENATLAS_DB': db, 'TOKENATLAS_BACKOFF_AFTER': '1'}
+        _, _ = self.run_script('a:h1', extra_env=env('/db/A.sqlite3'), **fail)
+        files = self.carry()
+        _, _ = self.run_script('a:h1', extra_env=env('/db/B.sqlite3'), home_files=files, **fail)
+        files = self.carry()
+        self.assertEqual(len(files), 2, sorted(files))
+        proc, _ = self.run_script('a:h1', extra_env=env('/db/A.sqlite3'), home_files=files)
+        self.assertIn('history: SKIPPED a', proc.stdout)  # B's failure did not erase A's back-off
+        proc, _ = self.run_script('a:h1', extra_env=env('/db/B.sqlite3'), home_files=files)
+        self.assertIn('history: SKIPPED a', proc.stdout)
+
+    def test_destination_is_stored_as_an_absolute_path(self):
+        self.run_script('a:h1', bodies_override={'ssh': 'exit 255'}, extra_env={'TOKENATLAS_DB': 'rel/h.sqlite3'})
+        self.assertIn(f'db={Path.cwd() / "rel/h.sqlite3"}\n', self.state_files('a')[0].read_text())
+        self.run_script('a:h1', bodies_override={'ssh': 'exit 255'})  # implicit default
+        text = self.state_files('a')[0].read_text()
+        self.assertRegex(text, r'db=/\S*/tokenatlas/history\.sqlite3\n')
+
+    def test_bare_run_and_collect_share_one_identity(self):
+        # collect always sets TOKENATLAS_DB to the absolute default; a bare cron run leaves it unset: same state file.
+        fail = dict(bodies_override={'ssh': 'exit 255'})
+        xdg = '/fixed/state'
+        self.run_script('a:h1', extra_env={'XDG_STATE_HOME': xdg}, **fail)
+        bare = [p.name for p in self.state_files('a')]
+        self.run_script('a:h1', extra_env={'XDG_STATE_HOME': xdg, 'TOKENATLAS_DB': f'{xdg}/tokenatlas/history.sqlite3'}, **fail)
+        self.assertEqual([p.name for p in self.state_files('a')], bare)
+        self.assertIn(f'db={xdg}/tokenatlas/history.sqlite3\n', self.state_files('a')[0].read_text())
+
+    def test_sync_does_not_block_the_migration_of_the_legacy_directory(self):
+        for bodies in ({'ssh': 'exit 255'}, {}):  # a failed probe, and a host that would sync
+            self.run_script('a:h1', bodies_override=bodies, home_files={'.local/state/agentmon/history.sqlite3': ''})
+            state = self.home / '.local/state'
+            self.assertFalse((state / 'tokenatlas').exists(), 'the script created the new state directory')
+            env = {k: v for k, v in os.environ.items() if k not in ('XDG_STATE_HOME', 'TOKENATLAS_DB', 'ENERGY_MONITOR_DB')}
+            proc = subprocess.run([sys.executable, '-m', 'tokenatlas', 'doctor'], env={**env, 'HOME': str(self.home)},
+                                  capture_output=True, text=True, cwd=Path(__file__).parent)
+            self.assertIn('moved history from', proc.stderr, proc.stderr)  # the CLI's default run still finds and moves it
+            self.assertTrue((state / 'tokenatlas/history.sqlite3').exists())
+            self.assertFalse((state / 'agentmon').exists())
+
+    def test_force_sync_zero_does_not_bypass_backoff(self):
+        future = int(time.time()) + 3600
+        files = {self.STATE.format('a'): f'fails=5\nlast_ok=1000\nlast_try=5\nnext_try={future}\n'}
+        proc, _ = self.run_script('a:h1', extra_env={'TOKENATLAS_FORCE_SYNC': '0'}, home_files=files)
+        self.assertIn('history: SKIPPED a', proc.stdout)
+        proc, _ = self.run_script('a:h1', extra_env={'TOKENATLAS_FORCE_SYNC': ''}, home_files=files)
+        self.assertIn('history: SKIPPED a', proc.stdout)
+
+    def test_never_synced_host_skip_says_never(self):
+        future = int(time.time()) + 3600
+        proc, _ = self.run_script('a:h1', home_files={self.STATE.format('a'): f'fails=3\nlast_ok=0\nlast_try=5\nnext_try={future}\n'})
+        self.assertIn('(last success never)', proc.stdout)
+
+    def test_state_for_another_database_or_host_is_ignored(self):
+        future = int(time.time()) + 3600
+        text = lambda db, host: f'fails=5\nlast_ok=1000\nlast_try=5\nnext_try={future}\ndb={db}\nhost={host}\n'
+        proc, _ = self.run_script('a:h1', extra_env={'TOKENATLAS_DB': '/mine.sqlite3'}, home_files={self.STATE.format('a'): text('/other.sqlite3', 'h1')})
+        self.assertIn('history: OK', proc.stdout)
+        self.assertEqual(self.state('a')['fails'], 0)
+        proc, _ = self.run_script('a:h1', extra_env={'TOKENATLAS_DB': '/mine.sqlite3'}, home_files={self.STATE.format('a'): text('/mine.sqlite3', 'oldhost')})
+        self.assertIn('history: OK', proc.stdout)
+        proc, _ = self.run_script('a:h1', extra_env={'TOKENATLAS_DB': '/mine.sqlite3'}, home_files={self.STATE.format('a'): text('/mine.sqlite3', 'h1')})
+        self.assertIn('history: SKIPPED a', proc.stdout)
+        text_ = (self.home / self.STATE.format('a')).read_text()
+        self.assertIn('db=/mine.sqlite3\n', text_ + '\n')
+        self.assertIn('host=h1', text_)
 
     def test_force_sync_ignores_backoff_and_success_resets_it(self):
         future = int(time.time()) + 3600
@@ -252,6 +331,14 @@ class RemoteSyncTest(unittest.TestCase):
         proc, log = self.run_script('a:h1', bodies_override={'ssh': 'exit 1'})
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn('history: not installed on a', proc.stdout)
+        self.assertEqual(self.state('a')['last_ok'], 0)  # never a success timestamp for a host that supplied no data
+
+    def test_not_installed_keeps_the_previous_success_and_clears_failures(self):
+        proc, _ = self.run_script('a:h1', bodies_override={'ssh': 'exit 1'},
+                                  home_files={self.STATE.format('a'): 'fails=2\nlast_ok=1000\nlast_try=5\nnext_try=0\n'})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        state = self.state('a')
+        self.assertEqual((state['fails'], state['last_ok']), (0, 1000))
 
     def test_ssh_connection_failure_on_probe_is_nonzero(self):
         proc, _ = self.run_script('a:h1', bodies_override={'ssh': 'exit 255'})
@@ -373,6 +460,87 @@ class RemoteSyncTimeoutTest(unittest.TestCase):
         pid = int((self.root / 'ssh.pid').read_text().split()[0])
         time.sleep(0.5)
         self.assertFalse(pid_alive(pid), 'killed host left its ssh behind')
+
+    def start_sync(self, hosts, **env):
+        e = {'PATH': f'{self.root / "bin"}:/usr/bin:/bin', 'HOME': str(self.root / 'home'),
+             'STUB_LOG': str(self.log), 'REMOTE_HOSTS_OVERRIDE': hosts, **env}
+        proc = subprocess.Popen(['bash', str(SCRIPT)], env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, start_new_session=True)
+        self.addCleanup(kill_group, proc)
+        pidfile = self.root / 'ssh.pid'
+        deadline = time.monotonic() + 5
+        while not pidfile.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        time.sleep(0.5)
+        return proc
+
+    def state_text(self, tag):
+        files = sorted((self.root / 'home' / '.local/state/tokenatlas/remote').glob(f'{tag}.*sync-state'))
+        return files[0].read_text()
+
+    def test_collector_timeout_marker_records_a_timeout_and_later_runs_skip_the_host(self):
+        self.stub('ssh', f'case "$*" in *stuck*) echo $$ > "{self.root}/ssh.pid"; exec sleep 1000;; esac; exit 0')
+        self.stub('tokenatlas', 'exit 0')
+        self.stub('scp', 'touch "${@: -1}"')
+        flag = self.root / 'timeout.flag'
+        proc = self.start_sync('a:stuck', TOKENATLAS_SYNC_TIMEOUT_FLAG=str(flag), TOKENATLAS_BACKOFF_AFTER='1')
+        flag.touch()  # what the collector does when its own deadline passes, before it sends TERM
+        proc.send_signal(signal.SIGTERM)
+        self.assertEqual(proc.wait(timeout=10), 143)
+        self.assertIn('fails=1\n', self.state_text('a'))
+        proc, _ = self.run_sync('a:stuck b:healthy', TOKENATLAS_BACKOFF_AFTER='1')
+        self.assertIn('history: SKIPPED a', proc.stdout)
+        self.assertIn('Syncing history from b (healthy)', proc.stdout)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_cancellation_without_the_marker_records_nothing_even_at_the_deadline(self):
+        self.stub('ssh', f'echo $$ > "{self.root}/ssh.pid"; exec sleep 1000')
+        proc = self.start_sync('a:h1', TOKENATLAS_SYNC_TIMEOUT_FLAG=str(self.root / 'timeout.flag'),
+                               TOKENATLAS_SYNC_DEADLINE=str(int(time.time())))  # a clock comparison must not matter
+        proc.send_signal(signal.SIGTERM)
+        self.assertEqual(proc.wait(timeout=10), 143)
+        self.assertEqual(list((self.root / 'home').glob('.local/state/tokenatlas/remote/*.sync-state')), [])
+
+    def test_term_after_the_worker_finished_keeps_its_real_result(self):
+        self.stub('ssh', f'echo $$ > "{self.root}/ssh.pid"; exit 0')
+        self.stub('tokenatlas', 'exit 0')
+        self.stub('scp', 'touch "${@: -1}"')
+        proc = self.start_sync('a:h1')  # the worker is done within ms; the script is in its 1 s poll sleep
+        proc.send_signal(signal.SIGTERM)
+        self.assertEqual(proc.wait(timeout=10), 143)
+        text = self.state_text('a')
+        self.assertIn('fails=0\n', text)
+        self.assertNotIn('last_ok=0\n', text)
+
+    def test_term_while_the_result_is_being_recorded_still_records_it(self):
+        self.stub('ssh', f'echo $$ > "{self.root}/ssh.pid"; exit 0')
+        self.stub('tokenatlas', 'exit 0')
+        self.stub('scp', 'touch "${@: -1}"')
+        flag = self.root / 'slow'
+        self.stub('date', f'[ -e "{flag}" ] && sleep 1.5; exec /bin/date "$@"')  # record_result's clock read is slow once armed
+        proc = self.start_sync('a:h1')
+        flag.touch()
+        time.sleep(0.8)  # the worker is long done; the 1 s poll then enters record_result and stalls in date
+        proc.send_signal(signal.SIGTERM)
+        self.assertEqual(proc.wait(timeout=10), 143)
+        text = self.state_text('a')
+        self.assertIn('fails=0\n', text)
+        self.assertNotIn('last_ok=0\n', text)
+
+    def test_group_term_during_the_clock_read_still_records_the_result(self):
+        self.stub('ssh', f'echo $$ > "{self.root}/ssh.pid"; exit 0')
+        self.stub('tokenatlas', 'exit 0')
+        self.stub('scp', 'touch "${@: -1}"')
+        flag = self.root / 'slow'
+        self.stub('date', f'[ -e "{flag}" ] && sleep 1.5; exec /bin/date "$@"')
+        proc = self.start_sync('a:h1')
+        flag.touch()
+        time.sleep(0.8)
+        os.killpg(proc.pid, signal.SIGTERM)  # what the collector does: the whole group, including the date child
+        self.assertEqual(proc.wait(timeout=10), 143)
+        text = self.state_text('a')
+        self.assertIn('fails=0\n', text)
+        self.assertNotIn('last_ok=0\n', text)
 
     def test_term_kills_worker_group(self):
         self.stub('ssh', f'echo $$ > "{self.root}/ssh.pid"; exec sleep 1000')

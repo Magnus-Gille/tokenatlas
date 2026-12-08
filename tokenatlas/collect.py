@@ -3,6 +3,7 @@ import contextlib
 import io
 import os
 import sqlite3
+import shutil
 import signal
 import subprocess
 import sys
@@ -47,6 +48,11 @@ def _retry_busy(fn,label='step',retries=BUSY_RETRIES,delay=BUSY_DELAY):
 
 def log(msg):
     with progress.suspend():print(f"{datetime.now().strftime('%Y-%m-%dT%H:%M:%S')} collect: {msg}",file=sys.stderr,flush=True)  # diagnostics never contaminate the machine-readable result
+
+
+def _note(msg):
+    """log() that cannot fail the caller: a diagnostic write error (ENOSPC on the --json diagnostics file) is dropped."""
+    with contextlib.suppress(OSError):log(msg)
 
 
 def _lock(fd):
@@ -160,19 +166,29 @@ def _sync(script,hosts,timeout,db,lock_fd):
     tree is gone even if collect dies). On timeout or a signal: TERM the group, wait longer than the script's own 2 s grace, KILL it."""
     if not script.is_file():log(f'{script} not found');return 127
     # One group: remote_sync.sh must not use job control, so every descendant stays in the group that is signalled.
-    env={**os.environ,'REMOTE_HOSTS_OVERRIDE':hosts,'TOKENATLAS_DB':str(db),'TOKENATLAS_SINGLE_GROUP':'1'}
+    # The sync learns that a TERM is this deadline (not a cancellation) from a marker file created before the TERM is sent.
+    flag_dir=Path(tempfile.mkdtemp(prefix='tokenatlas-sync-'));flag=flag_dir/'timeout'
+    env={**os.environ,'REMOTE_HOSTS_OVERRIDE':hosts,'TOKENATLAS_DB':str(db.absolute()),'TOKENATLAS_SINGLE_GROUP':'1','TOKENATLAS_SYNC_TIMEOUT_FLAG':str(flag)}
     # A signal never interrupts this function: it is noted, the group is stopped, and it is raised on the way out (no bytecode gap in which
     # the sync could be left running without its supervisor).
-    with _deferred(),progress.suspend():  # the script prints to the inherited stdout/stderr: no live line may interleave with it
-        from tokenatlas.install_lock import inherited_fds
-        proc=subprocess.Popen(['bash',str(script)],env=env,start_new_session=True,stdout=sys.stderr,stderr=sys.stderr,pass_fds=(lock_fd,*inherited_fds()))
-        deadline=time.monotonic()+timeout
-        while True:
-            if _DEFER['pending']:_stop_group(proc);return None
-            left=deadline-time.monotonic()
-            if left<=0:log(f'remote sync: timeout after {timeout}s');_stop_group(proc);return 124
-            try:return proc.wait(timeout=min(POLL,left))
-            except subprocess.TimeoutExpired:pass
+    try:
+        with _deferred(),progress.suspend():  # the script prints to the inherited stdout/stderr: no live line may interleave with it
+            from tokenatlas.install_lock import inherited_fds
+            proc=subprocess.Popen(['bash',str(script)],env=env,start_new_session=True,stdout=sys.stderr,stderr=sys.stderr,pass_fds=(lock_fd,*inherited_fds()))
+            deadline=time.monotonic()+timeout
+            while True:
+                if _DEFER['pending']:_stop_group(proc);return None
+                left=deadline-time.monotonic()
+                if left<=0:
+                    try:  # whatever fails below (a diagnostic write on a full disk, the marker), the group must still be stopped
+                        _note(f'remote sync: timeout after {timeout}s')
+                        try:flag.touch()
+                        except OSError as exc:_note(f'remote sync: cannot mark the timeout: {terminal_safe(exc)}')
+                    finally:_stop_group(proc)
+                    return 124
+                try:return proc.wait(timeout=min(POLL,left))
+                except subprocess.TimeoutExpired:pass
+    finally:shutil.rmtree(flag_dir,ignore_errors=True)
 
 
 def _locked_run(args,steps):
