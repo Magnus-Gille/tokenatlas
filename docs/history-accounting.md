@@ -76,7 +76,7 @@ and merged equal row ordinals of a parent and its forks into one request. Real f
 The fix is forward only. A new fork is counted on itself. A fork that the history already holds under its parent's keys
 keeps that booking, also after it grows, is compressed or is moved to `archived_sessions`: `refresh` recognises it by
 the rollout file name, which carries the thread id, so it is not counted twice. A fresh database is booked correctly
-throughout; an existing one keeps the old rows (a few percent of Codex usage at most may be misbooked), and repairing
+throughout; an existing one keeps the old rows (on the one machine measured, about 1.6 % of Codex tokens were affected), and repairing
 them is a possible follow-up. A machine on an earlier version keeps booking its forks on the parent until upgraded. If
 the old rows of a fork arrive by `import` after the fork was already read here under its own id, that usage is counted
 under both.
