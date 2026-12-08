@@ -746,6 +746,25 @@ class History:
         return row and _decode(tuple(self._value(c, v) if i in _REF_INDEX and v is not None else v
                                      for i, v in enumerate(row)))
 
+    def _booked_as_legacy(self, c, path, renames):
+        """True when history already links this rollout (same file name without .zst, in any directory or machine) to a key
+        the pre-TOKEN-221 parser gave it. Codex moves and compresses rollouts, and the name holds the thread id. A rollout
+        already booked under its own id stays so, even if old rows were imported later."""
+        name = path.name.removesuffix('.zst')
+        def linked(provider, call_id, synthetic):
+            if not c.execute('SELECT 1 FROM strings WHERE value=?', (call_id,)).fetchone():
+                return False  # no observation has this id
+            key = _key(dict(provider=provider, harness='codex', machine=self.machine, id_synthetic=synthetic, id=call_id))
+            for (source,) in c.execute('SELECT f.path FROM observations o JOIN sources s ON s.observation=o.id'
+                                       ' JOIN files f ON f.id=s.file WHERE o.key=?', (self._physical_key(c, key),)):
+                local = source.split(':', 1)[1] if _REMOTE_PATH.match(source) else source
+                if re.split(r'[\\/]', local)[-1].removesuffix('.zst') == name:
+                    return True
+            return False
+        if any(linked(provider, call_id, synthetic) for _, _, provider, call_id, synthetic in renames):
+            return False
+        return any(linked(provider, call_id, synthetic) for provider, call_id, _, _, synthetic in renames)
+
     def __exit__(self, *_):
         if self.connection:
             self.connection.close()
@@ -846,6 +865,8 @@ class History:
                         result['errors'] += [f'{path}: {n}' for n in diagnostics.get('notes', ())]
                         continue
                     diagnostics = dict.fromkeys(DIAGNOSTIC_KEYS, 0)
+                    renames = []  # keys of a forked Codex rollout that differ from the ones given before TOKEN-221
+                    extra = {'renames': renames} if harness == 'codex' else {}
                     if harness == 'codex' and path.name.endswith('.zst'):
                         if zstd_state['error']:
                             # No decoder: skip without retrying; one summary diagnostic is added after the loop.
@@ -863,7 +884,7 @@ class History:
                         # One decode feeds both the collector and the line diagnostics.
                         records = collect(root, datetime(1970,1,1,tzinfo=timezone.utc),
                                           datetime(9999,1,1,tzinfo=timezone.utc), paths=[path], strict=True,
-                                          decoder=zstd_state['decoder'], diagnostics=diagnostics)
+                                          decoder=zstd_state['decoder'], diagnostics=diagnostics, **extra)
                     elif harness != 'opencode':
                         with path.open('rb') as handle:
                             for raw in handle:
@@ -885,7 +906,7 @@ class History:
                                 except (ValueError, UnicodeError):
                                     diagnostics['malformed_lines' if raw.endswith(b'\n') else 'partial_lines'] += 1
                         records = collect(root, datetime(1970,1,1,tzinfo=timezone.utc),
-                                          datetime(9999,1,1,tzinfo=timezone.utc), paths=[path], strict=True)
+                                          datetime(9999,1,1,tzinfo=timezone.utc), paths=[path], strict=True, **extra)
                     else:
                         try:
                             records = collect(path, datetime(1970,1,1,tzinfo=timezone.utc),
@@ -895,6 +916,10 @@ class History:
                             result['read_errors'] += 1
                             result['errors'].append(f'{path}: {type(exc).__name__}: {exc}')
                             continue
+                    if renames and self._booked_as_legacy(c, path, renames):
+                        # Forward only: a fork already recorded keeps its booking, or it would be counted twice.
+                        records = collect(root, datetime(1970,1,1,tzinfo=timezone.utc), datetime(9999,1,1,tzinfo=timezone.utc),
+                                          paths=[path], strict=True, decoder=zstd_state['decoder'], legacy_identity=True)
                     result['files_parsed'] += 1
                     source_newest_ms = diagnostics.pop('source_newest_ms', None)
                     notes = list(diagnostics.pop('notes', ()))

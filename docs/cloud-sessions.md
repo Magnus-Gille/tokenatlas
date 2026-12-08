@@ -42,29 +42,45 @@ record grain is needed: a `cloud` source can be one more Claude root deduplicate
 
 ## Hook configuration for the build ticket
 
+User-level `~/.claude/settings.json` (a committed repo hook did not fire in TOKEN-206), all three events:
+
 ```json
-{"hooks": {"Stop": [{"hooks": [{"type": "command",
-  "command": "python3 \"$CLAUDE_PROJECT_DIR/scripts/cloud_digest.py\"", "timeout": 5}]}]}}
+{"hooks": {
+  "Stop":         [{"hooks": [{"type": "command", "command": "python3 \"$HOME/.claude/tokenatlas/cloud_digest.py\"", "timeout": 5}]}],
+  "SessionStart": [{"hooks": [{"type": "command", "command": "python3 \"$HOME/.claude/tokenatlas/cloud_digest.py\"", "timeout": 5}]}],
+  "SessionEnd":   [{"hooks": [{"type": "command", "command": "python3 \"$HOME/.claude/tokenatlas/cloud_digest.py\"", "timeout": 5}]}]}}
 ```
 
-Every repo that runs cloud sessions needs this file (user-level hooks do not carry over), and the script must be
-available there: vendor `scripts/cloud_digest.py` into the repo (it is not part of the PyPI package), or fetch it in the
-environment's setup script.
+Install `scripts/cloud_digest.py` at `~/.claude/tokenatlas/cloud_digest.py` (it is not part of the PyPI package), for
+example by fetching it in the environment's setup script, which also has to put the settings file in place.
 
 ## Sending to the ingest service (TOKEN-209)
 
 Set `TOKENATLAS_CLOUD_URL` (the `/v1/ingest` endpoint, `https://` or loopback only) and `TOKENATLAS_CLOUD_TOKEN`
 (`tka_...`, minted with `cloud-ingest/admin/tokens.ts`). Without a URL the hook only spools. Registered events:
 `Stop`, `SessionStart` and `SessionEnd` (a user-level hook in `~/.claude/settings.json` fires for all three; a committed
-repo hook did not fire in TOKEN-206). `SessionStart` and `SessionEnd` also flush queues other sessions left behind.
+repo hook did not fire in TOKEN-206). Every event digests the new transcript lines and flushes only the current session's own queue.
 
 - Each queued row carries `session` and `_path` (`""`, `subagents/agent-*.jsonl` or
   `subagents/workflows/wf_*/agent-*.jsonl`), and is sent with `X-TokenAtlas-Client: 2`.
 - Rows leave the queue only on a per-line receipt of `accepted` or `duplicate`. `conflict`, `rejected`,
   `row_too_large` and `suppressed` are moved to `<state>/quarantine.jsonl` (capped at 1 MB) and counted;
   `quota` and anything unknown stay queued with a 5-minute back-off.
-- `413` halves the batch, then quarantines a single row. `429` honours `Retry-After`; 5xx and timeouts back off
-  (30 s doubling to 1 h). A `401/403` or `426` turns sending off (`<state>/WARNING.txt`) until the token or the script
+- **A queue is only ever filled and sent by its own session** (`<state>/<session id>.pending.jsonl`, the id validated). The hook
+  never reads or sends another session's queue, so a URL or token change mid-session sends that session's own rows to the
+  destination its owner chose, which is the intended behaviour. Queues of crashed or abandoned sessions are not recovered
+  automatically; they stay in the state directory (an operator can resume that session or delete the file).
+- Old rows missing `session` (first hook version) get it from the queue name; they are not otherwise re-validated against the
+  receiver (known limitation). A receipt must carry exactly one result per line number, else the whole batch stays queued.
+- `413` halves the batch, then quarantines a single row. `429`/`503` honour `Retry-After` (seconds or HTTP-date, up to 24 h) as one
+  `retry_until` in `send-state.json`, merged with the larger value; even `SessionEnd` respects it. Other failures back
+  off (30 s doubling to 1 h). `retry_until` is global across all sessions that share the state directory; when the shared state
+  cannot be locked, the deadline is kept in `<state>/retry_until.fallback` (max-merged) and read by the next hook. Waits for the session lock and for the shared state stop at the hook's deadline.
+- Only `SessionEnd` always waits for the transcript to settle (`TOKENATLAS_CATCHUP_SECONDS`, default 1 s) and keeps rescanning
+  the main and subagent files while they grow (a half-written line completed late is caught); `Stop` waits only when it
+  found nothing. The transcript checkpoint (offset plus a hash of the leading bytes read) is validated, read and renewed
+  through one open file; checkpoints from before the hash length was recorded are still accepted.
+- The state directory is created `0700` and its files `0600`. A `401/403` or `426` turns sending off (`<state>/WARNING.txt`) until the token or the script
   changes. All of it is kept in `<state>/send-state.json`, together with how many rows each session still has queued.
 - The hook never exits non-zero and stays inside a 4.5 s budget of the 5 s limit.
 
@@ -75,8 +91,15 @@ repo hook did not fire in TOKEN-206). `SessionStart` and `SessionEnd` also flush
 
 - Configure `TOKENATLAS_CLOUD_READ_TOKEN` (a `read` token) and either `TOKENATLAS_CLOUD_URL` (the ingest URL; the events URL is
   derived from it) or `TOKENATLAS_CLOUD_PULL_URL`. `https://` only (plain http only for loopback); redirects are refused.
-- State lives in `cloud/` next to the history database: `events.sqlite3` holds every event once by `dedupe_key`, and the
-  cursor commits in the same transaction as each page. Deleting the directory only means a full re-pull.
+- State lives in `cloud/` next to the history database. Known limitation: two history databases in the same directory share that
+  one cloud store (events, cursor and transcripts), so a report for the second can show cloud coverage it has not imported itself;
+  keep each history database in its own directory. `events.sqlite3` holds every event once by `dedupe_key`, and the cursor commits in the same transaction as
+  each page. The directory is private (0700, owned by you, never a symlink) and its files are 0600. A page that arrives cut
+  short (the connection closed before `Content-Length`) is an error and does not move the cursor.
+- Do not delete the store to recover: it can hold events the service has already expired, and a full re-pull only returns what
+  the service still retains. A busy, full or unwritable store has its own message; for a damaged one, copy the directory aside first.
+  If the transcripts cannot be rebuilt, `sync-cloud` fails and the next run retries; the stored events are never lost.
+- `sync-cloud` exits non-zero when the import is `partial` or `missing`, like `refresh`; `refresh --all --cloud` stays best-effort.
 - A `410` (storage reset or rows deleted) drops the cursor and re-pulls from zero; the event table absorbs the overlap.
   When the last pull is older than `TOKENATLAS_CLOUD_RETENTION_DAYS` (default 90) the result carries a warning.
 - Rows are untrusted: ids and paths are validated, rows are reduced to the same allowlist the hook uses, and a cloud `cwd`
@@ -95,7 +118,8 @@ the rows alone. What can be seen: the hook ships a genuine user prompt and assis
 tool results between them. A session whose last main-transcript row is a prompt, or an assistant row that stopped for
 `tool_use`, ends on a prompt or tool call with nothing after it. That means one of: the person interrupted it, it is still
 running, or its final rows were lost; the rows cannot tell which. `tokenatlas doctor --json` lists those session ids under
-`cloud.incomplete_sessions` (the 20 most recently active); the report shows only the count, never ids.
-Sessions quiet for under 2 hours are not counted (rows ship only at a Stop, so a long turn is silent), nothing is counted until a
-pull has caught up with the server, a lost tail after an intermediate row is invisible, a session that ends cleanly is only
+`cloud.incomplete_sessions` (the 20 most recently active); the report (HTML and `report --json`) shows only the count, never ids.
+A store from before the terminal-pull time was recorded reports no gaps until its next complete pull. Sessions quiet for under 2 hours are not counted (rows ship only at a Stop, so a long turn is silent); the 2 hours are measured at
+the last pull that reached the end of the server's rows, so reopening a report never creates a gap. Any pull that brings rows, or
+restarts from zero after a `410`, withdraws the count until a later pull sees the end again, a lost tail after an intermediate row is invisible, a session that ends cleanly is only
 "no gap seen", and a session that never sent anything cannot be seen at all.

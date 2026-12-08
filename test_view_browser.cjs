@@ -10,26 +10,27 @@ const {execFileSync} = require('node:child_process');
 const playwright = require(process.env.PLAYWRIGHT_MODULE || '/usr/local/lib/node_modules/@playwright/test');
 const html = execFileSync(process.env.PYTHON || 'python3', ['-c', 'from test_view import browser_fixture; print(browser_fixture())'], {cwd:__dirname, encoding:'utf8', maxBuffer:8*1024*1024});
 const presets = JSON.parse(execFileSync(process.env.PYTHON || 'python3', ['-c', 'import json; from tokenatlas.view import PRESETS; print(json.dumps(PRESETS))'], {cwd:__dirname, encoding:'utf8'}));
-function withView(view, limitHit=null) {
+function withView(view, limitHit=null, mutate=null) {
   return html.replace(/(<script id="report-data"[^>]*>)([^<]+)(<\/script>)/, (_, a, b, c) => {
     const data = JSON.parse(zlib.gunzipSync(Buffer.from(b,'base64')));
     data.lang = 'en';
     data.view = {...data.view, ...view};
     if(limitHit)data.limit_hits = [limitHit];
+    if(mutate)mutate(data);
     return a + zlib.gzipSync(Buffer.from(JSON.stringify(data))).toString('base64') + c;
   });
 }
 (async () => {
-  const browser = await playwright[process.env.BROWSER_NAME || 'chromium'].launch({headless:true});
+  const browser = await playwright[process.env.BROWSER || process.env.BROWSER_NAME || 'chromium'].launch({headless:true});
   const opened = [];
   const cleanupErrors = [];
-  async function pageFor(view, width=1440, limitHit=null) {
+  async function pageFor(view, width=1440, limitHit=null, mutate=null) {
     const context = await browser.newContext({offline:true, viewport:{width,height:1000}, locale:'en-US'});
     opened.push(context);
     const page = await context.newPage(), errors=[], requests=[];
     page.on('pageerror', e=>errors.push(e.message));
     page.on('request', r=>{if(/^https?:/.test(r.url()))requests.push(r.url())});
-    await page.setContent(withView(view, limitHit), {waitUntil:'load'});
+    await page.setContent(withView(view, limitHit, mutate), {waitUntil:'load'});
     await page.waitForFunction(()=>window.reportReady===true);
     return {context, page, errors, requests};
   }
@@ -183,14 +184,50 @@ function withView(view, limitHit=null) {
     const cacheOnly = await pageFor({sections:['cache-spend'],defaults:{}});
     try {
       assert.equal(await cacheOnly.page.locator('#cost-facts').count(),0);
-      if(await cacheOnly.page.locator('#cache-spend').isVisible()){
-        const all = cacheOnly.page.locator('#cache-spend [data-win="all"]');
-        assert.equal(await all.isVisible(),true,'cache spend shows its own period buttons');
-        await all.click();
-        assert.equal(await all.getAttribute('aria-pressed'),'true');
-      }
+      assert.equal(await cacheOnly.page.locator('#cache-spend').isVisible(),true,'fixture has Claude cache data');
+      const all = cacheOnly.page.locator('#cache-spend [data-win="all"]');
+      assert.equal(await all.isVisible(),true,'cache spend shows its own period buttons');
+      await all.click();
+      assert.equal(await all.getAttribute('aria-pressed'),'true');
       assert.deepEqual(cacheOnly.errors,[]);
     } finally {await closeView(cacheOnly.context)}
+    // Codex review of #203: older-only Claude data in a Cache-spend-only view keeps the section and period buttons, with an empty message for the empty window.
+    const oldOnly = await pageFor({sections:['cache-spend'],defaults:{}}, 1440, null, data=>{
+      const w30 = data.cache_spend.windows.find(w=>w.id==='30d');
+      w30.applicable = {...w30.applicable, requests:0, priced_requests:0, unpriced_requests:0};
+      assert.ok(data.cache_spend.windows.find(w=>w.id==='all').applicable.requests>0);
+    });
+    try {
+      assert.equal(await oldOnly.page.locator('#cost-facts').count(),0);
+      assert.equal(await oldOnly.page.locator('#cache-spend').isVisible(),true,'section stays visible when only the all-history window has data');
+      assert.equal(await oldOnly.page.locator('#cs-body article').count(),0);
+      assert.match(await oldOnly.page.locator('#cs-period').innerText(),/No eligible Claude requests in the selected window/);
+      const all = oldOnly.page.locator('#cache-spend [data-win="all"]');
+      await all.click();
+      assert.equal(await all.getAttribute('aria-pressed'),'true');
+      assert.ok(await oldOnly.page.locator('#cs-body article').count()>0,'all history shows the cards');
+      assert.deepEqual(oldOnly.errors,[]);
+    } finally {await closeView(oldOnly.context)}
+    // Codex review of #203: the TTL card shows its comparable/unpriced coverage and qualifies the winner when incomplete.
+    const partial = await pageFor({sections:['cache-spend'],defaults:{}}, 1440, null, data=>{
+      for(const w of data.cache_spend.windows)Object.assign(w.ttl_what_if,{priced_requests:2,unpriced_requests:1,cheaper:'5m',saving_1h_vs_5m_usd:0.5,cost_5m_usd:1,cost_1h_usd:1.5});
+    });
+    try {
+      await partial.page.locator('#cache-spend [data-win="all"]').click();
+      const card = partial.page.locator('#cs-body article', {hasText:'What if the cache TTL'});
+      const text = await card.innerText();
+      assert.match(text,/Comparable requests: 2\. Excluded requests: 1\./);
+      assert.match(text,/comparable requests only/);
+      assert.deepEqual(partial.errors,[]);
+    } finally {await closeView(partial.context)}
+    const equalSubset = await pageFor({sections:['cache-spend'],defaults:{}}, 1440, null, data=>{
+      for(const w of data.cache_spend.windows)Object.assign(w.ttl_what_if,{priced_requests:2,unpriced_requests:1,cheaper:'equal',saving_1h_vs_5m_usd:0,cost_5m_usd:1,cost_1h_usd:1});
+    });
+    try {
+      await equalSubset.page.locator('#cache-spend [data-win="all"]').click();
+      assert.match(await equalSubset.page.locator('#cs-body article', {hasText:'What if the cache TTL'}).innerText(),/Equal for comparable requests only/);
+      assert.deepEqual(equalSubset.errors,[]);
+    } finally {await closeView(equalSubset.context)}
     const staleView = await pageFor({sections:['subscriptions'],defaults:{}});
     try {
       assert.equal(await staleView.page.locator('#subscriptions').evaluate(n=>n.classList.contains('quota-stale-section')),true,'no fresh reading: the section is marked stale inside a saved view');

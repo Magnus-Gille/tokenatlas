@@ -15,7 +15,20 @@ export interface ContractConfig {
 
 const fixture = (name: string) => readFileSync(new URL(`../fixtures/${name}`, import.meta.url), "utf8").trim().split("\n").map((l) => JSON.parse(l));
 
+/** Bearer tokens must not cross the network in clear text: HTTPS everywhere except a loopback target. Throws on anything else. */
+export function checkTarget(url: string): void {
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    throw new Error("the target URL is not a valid URL");
+  }
+  const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname);
+  if (u.protocol !== "https:" && !(u.protocol === "http:" && loopback)) throw new Error("the target must be https:// (plain http:// only for localhost, 127.0.0.1 or [::1])");
+}
+
 export function runContract(cfg: ContractConfig): void {
+  checkTarget(cfg.baseUrl);
   const base = cfg.baseUrl.replace(/\/$/, "");
   const call = (path: string, init: { method?: string; token?: string; body?: string; client?: string | null } = {}) =>
     fetch(base + path, {

@@ -6,7 +6,10 @@ service is offered to anyone besides its owner, have it reviewed against the own
 ## What is collected
 
 Cloud coding sessions run in short-lived containers, so their token usage would otherwise be lost. A hook in the container
-sends one small record per model request ("digest row") to the service:
+sends two kinds of small record ("digest rows") to the service: one per model request (`type: "assistant"`), and one for each
+prompt a person types (`type: "user"`). The prompt record carries no prompt text, only the metadata below that is available
+on it (timestamp, session, message and parent ids, working directory, branch and similar) and a bare `user` role. It still
+reveals **when and how often someone prompted the system**, which is activity data about a person. The per-request record carries:
 
 - token counters (input, output, cache read, cache write, the cache time-to-live split, per advisor iteration),
 - the model name, service tier and speed label, stop reason,
@@ -15,7 +18,7 @@ sends one small record per model request ("digest row") to the service:
 - the working directory (`cwd`) and git branch name,
 - stored by the service on receipt: the source label of the sending environment, the id of the token used and the time received.
 
-Never sent: prompts, assistant text, tool inputs or outputs, file contents. The client drops everything outside a fixed allowlist
+Never sent: the text of prompts, assistant text, tool inputs or outputs, file contents. The client drops everything outside a fixed allowlist
 and the service validates it again.
 
 **`cwd` and the branch name are personal data.** They can name a client, a project or a person. Treat them as such: they are kept

@@ -45,7 +45,15 @@ function isObject(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === "object" && !Array.isArray(v);
 }
 
+/** True when the YYYY-MM-DD prefix is a real calendar date (Date.parse alone normalizes 2026-02-30 to March 2). */
+export function isRealDate(ymd: string): boolean {
+  const [y, m, d] = ymd.split("-").map(Number);
+  const t = new Date(Date.UTC(y, m - 1, d));
+  return t.getUTCFullYear() === y && t.getUTCMonth() === m - 1 && t.getUTCDate() === d;
+}
+
 function timestamp(v: unknown): string {
+  if (typeof v === "string" && TIMESTAMP.test(v) && !isRealDate(v.slice(0, 10))) fail("bad_field:timestamp");
   const t = typeof v === "string" && TIMESTAMP.test(v) ? Date.parse(v) : NaN;
   if (!(t >= Date.UTC(2020, 0, 1) && t <= Date.UTC(2100, 0, 1))) fail("bad_field:timestamp");
   return v as string;

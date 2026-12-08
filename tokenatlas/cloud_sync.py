@@ -6,20 +6,29 @@ lets the normal refresh import them. Everything that comes back is untrusted: id
 to the same allowlist the hook uses, and a cloud `cwd` is only a label (it never reaches filesystem discovery).
 
 State lives in `cloud/` next to the history database, not in it: the cursor and the event table commit together in one
-transaction, and a damaged or deleted state directory only means a full re-pull.
+transaction. Do not delete it to recover: it can hold events the service has already expired, and a full re-pull returns only
+what the service still retains.
 """
 from __future__ import annotations
 
 import base64
+import calendar
+import errno
+import http.client
 import json
 import os
 import re
 import sqlite3
+import stat
+import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
+INT_LIMIT = 2 ** 53  # the protocol's integer range (seq, generation); anything larger would not survive a JSON number or SQLite binding
+DEFAULT_DB_NAME = "history.sqlite3"
 PAGE_LIMIT = 1000
 MAX_PAGES = 200  # a runaway server cannot keep one invocation busy forever
 MAX_PAGE_BYTES = 8 * 1024 * 1024
@@ -112,7 +121,7 @@ def clean_envelope(line):
     if not isinstance(env, dict):
         return None
     seq, key, session, path = env.get("seq"), env.get("dedupe_key"), env.get("session_id"), env.get("rel_path", "")
-    if not (isinstance(seq, int) and not isinstance(seq, bool) and seq >= 0 and isinstance(key, str) and DEDUPE_KEY.fullmatch(key)):
+    if not (isinstance(seq, int) and not isinstance(seq, bool) and 0 <= seq < INT_LIMIT and isinstance(key, str) and DEDUPE_KEY.fullmatch(key)):
         return None
     if not (isinstance(session, str) and SESSION_ID.fullmatch(session) and isinstance(path, str) and REL_PATH.fullmatch(path)):
         return None
@@ -121,7 +130,7 @@ def clean_envelope(line):
         return None
     text = lambda v, n: v if isinstance(v, str) and len(v) <= n and re.fullmatch(r"[\w.:\-]*", v) else ""
     received = env.get("received_at")
-    received = received if isinstance(received, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT[\d:.]+Z", received) else ""
+    received = received if isinstance(received, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,9})?Z", received) else ""
     if isinstance(row.get("cwd"), str):  # a cloud path is a label only: a non-absolute id never reaches local project discovery
         row["cwd"] = "cloud:" + (re.sub(r"[^\w.\-]", "_", row["cwd"].rstrip("/").rsplit("/", 1)[-1])[:64] or "unknown")
     return dict(seq=seq, dedupe_key=key, session_id=session, rel_path=path, source=text(env.get("source"), 64),
@@ -159,25 +168,95 @@ def _get(url, token):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}) if re.match(r"http://", url) else urllib.request.ProxyHandler(), _NoRedirect)
     try:
         with opener.open(req, timeout=TIMEOUT) as resp:
-            return resp.status, resp.headers, resp.read(MAX_PAGE_BYTES + 1)
+            body = bytearray()
+            while len(body) <= MAX_PAGE_BYTES:  # one bounded read() may return less than the body without raising
+                chunk = resp.read(min(64 * 1024, MAX_PAGE_BYTES + 1 - len(body)))
+                if not chunk:
+                    break
+                body += chunk
+            length = resp.headers.get("Content-Length")
+            if len(body) <= MAX_PAGE_BYTES and length is not None and length.strip().isdigit() and int(length) != len(body):
+                raise CloudSyncError("the cloud service's page was cut short (the connection closed early); nothing was stored, try again")
+            return resp.status, resp.headers, bytes(body)
     except urllib.error.HTTPError as exc:
         try:
             return exc.code, exc.headers, exc.read(64 * 1024)
-        except OSError:
+        except (OSError, http.client.HTTPException):
             return exc.code, exc.headers, b""
-    except (urllib.error.URLError, OSError, ValueError) as exc:
+    except CloudSyncError:
+        raise
+    except http.client.IncompleteRead:
+        raise CloudSyncError("the cloud service's page was cut short (the connection closed early); nothing was stored, try again") from None
+    except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
         raise CloudSyncError(f"the cloud service did not answer ({type(exc).__name__})") from None  # the text can echo request headers
 
 
 # --- local store -------------------------------------------------------------------------------------------------------
 
 def directory(db):
+    """The cloud store: `cloud/` next to the history database. Databases in one directory share it (see docs/cloud-sessions.md)."""
     return Path(db).expanduser().parent / "cloud"
 
 
+def _is_link(path):
+    """A symlink, or on Windows any reparse point (junction, mount point) the lstat shows."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)
+
+
+def _private_dir(path):
+    """Create (0700) or verify one directory: not a symlink, owned by this user; a wider mode is tightened."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        try:
+            os.mkdir(path, 0o700)
+        except FileExistsError:  # lost a creation race: whatever now sits there gets the same checks
+            st = os.lstat(path)
+        else:
+            if os.name != "nt":
+                os.chmod(path, 0o700)  # the umask cannot widen 0700, but be explicit
+            return
+    if not stat.S_ISDIR(st.st_mode) or getattr(st, "st_file_attributes", 0) & 0x400:  # 0x400: a Windows reparse point (junction, mount point)
+        raise PermissionError(errno.EPERM, f"{path} is a symlink, a reparse point or not a directory")
+    if os.name == "nt":  # no POSIX owner or mode there; the profile's ACLs apply (history.py makes the same exception)
+        return
+    if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+        raise PermissionError(errno.EPERM, f"{path} is owned by another user")
+    if st.st_mode & 0o077:
+        os.chmod(path, 0o700)
+
+
+def _private_dirs(folder, target):
+    """Every directory from the store folder down to `target` is private."""
+    _private_dir(folder)
+    current = folder
+    for part in target.relative_to(folder).parts:
+        current = current / part
+        _private_dir(current)
+
+
 def _open(folder):
-    folder.mkdir(parents=True, exist_ok=True)
-    c = sqlite3.connect(folder / "events.sqlite3", timeout=30)
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    _private_dir(folder)
+    database = folder / "events.sqlite3"
+    if _is_link(database):
+        raise PermissionError(errno.EPERM, f"{database} is a symlink")
+    try:
+        fd = os.open(database, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise PermissionError(errno.EPERM, f"{database} is a symlink") from None
+        raise
+    try:
+        if os.name != "nt" and hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+    c = sqlite3.connect(database, timeout=30)
     try:
         _schema(c)
     except BaseException:
@@ -193,9 +272,12 @@ def _schema(c):
         CREATE TABLE IF NOT EXISTS events (
             dedupe_key TEXT PRIMARY KEY, generation INTEGER, seq INTEGER NOT NULL, source TEXT, token_id TEXT,
             session_id TEXT NOT NULL, rel_path TEXT NOT NULL, received_at TEXT, row TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS dirty (session_id TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS dirty (session_id TEXT PRIMARY KEY, rev INTEGER NOT NULL DEFAULT 0);
         CREATE INDEX IF NOT EXISTS events_session ON events (session_id, rel_path, generation, seq);
     """)
+    if "rev" not in [r[1] for r in c.execute("PRAGMA table_info(dirty)")]:  # a store from before revisions
+        with c:
+            c.execute("ALTER TABLE dirty ADD COLUMN rev INTEGER NOT NULL DEFAULT 0")
 
 
 def _state(c, key, default=None):
@@ -207,46 +289,146 @@ def _set(c, key, value):
     c.execute("INSERT INTO state VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, str(value)))
 
 
-def _generation(cursor):
-    """The generation inside an opaque cursor, for ordering only; 0 when it cannot be read."""
+def _set_max(c, key, value):
+    stored = _state(c, key)
     try:
-        pad = "=" * (-len(cursor) % 4)
-        g = json.loads(base64.urlsafe_b64decode(cursor + pad)).get("g")
-        return g if isinstance(g, int) and not isinstance(g, bool) else 0
-    except (ValueError, TypeError):
+        keep = stored is not None and float(stored) >= float(value)
+    except ValueError:
+        keep = False
+    if not keep:
+        _set(c, key, value)
+
+
+def _ts(value):
+    """Epoch seconds of an ingest timestamp (`...Z`, with or without fraction), None when it is not one."""
+    m = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?Z", value) if isinstance(value, str) else None
+    if not m:
+        return None
+    try:
+        return calendar.timegm(time.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S")) + float(m.group(2) or 0)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _no_constant(name):
+    raise ValueError(f"{name} is not JSON")
+
+
+def _generation(cursor):
+    """The generation inside an opaque cursor, for ordering only: 0 for no cursor, CloudSyncError when it is not one the Worker would
+    accept (cloud-ingest/src/cursor.ts: string t, integers g >= 1 and s >= 0, optional integer d >= 0)."""
+    if not cursor:
         return 0
+    bad = CloudSyncError("the cloud service sent a malformed cursor")
+    try:
+        decoded = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)).decode("utf-8"), parse_constant=_no_constant)  # strictly UTF-8 and no NaN/Infinity, as JSON.parse(atob(..)) in the Worker
+    except (ValueError, TypeError, RecursionError):
+        raise bad from None
+    integer = lambda v, low: isinstance(v, int) and not isinstance(v, bool) and low <= v < INT_LIMIT
+    if not (isinstance(decoded, dict) and isinstance(decoded.get("t"), str) and integer(decoded.get("g"), 1) and integer(decoded.get("s"), 0)
+            and integer(decoded.get("d", 0), 0)):
+        raise bad
+    return decoded["g"]
+
+
+def _store_event(c, env, row, generation):
+    """Store one event once; True when it is new. The caller owns the transaction. A new event bumps its session's revision."""
+    cur = c.execute("INSERT OR IGNORE INTO events (dedupe_key, generation, seq, source, token_id, session_id, rel_path, received_at, row) "
+                    "VALUES (?,?,?,?,?,?,?,?,?)",
+                    (env["dedupe_key"], generation, env["seq"], env["source"], env["token_id"], env["session_id"],
+                     env["rel_path"], env["received_at"], json.dumps(row, separators=(",", ":"))))
+    if not cur.rowcount:
+        return False
+    c.execute("INSERT INTO dirty (session_id, rev) VALUES (?, 1) ON CONFLICT(session_id) DO UPDATE SET rev = rev + 1", (env["session_id"],))
+    last = _state(c, "last_event_at", "")
+    if env["received_at"] and (_ts(env["received_at"]) or 0) > (_ts(last) or 0):
+        _set(c, "last_event_at", env["received_at"])
+    return True
+
+
+def _write_private(target, rows):
+    """Write a transcript through a unique 0600 temporary file (never a predictable name, never through a symlink) and replace atomically."""
+    fd, name = tempfile.mkstemp(dir=target.parent, prefix=target.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            for (row,) in rows:
+                fh.write(row + "\n")
+        os.replace(name, target)
+    except BaseException:
+        try:
+            os.unlink(name)
+        except OSError:
+            pass
+        raise
 
 
 def _write_root(c, folder, sessions):
-    """Rebuild the transcripts of the given sessions from the stored events, in delivery order."""
+    """Rebuild the transcripts of the given (session, revision) pairs from the stored events, in delivery order.
+
+    Each session is rebuilt under the store's write lock (BEGIN IMMEDIATE), from the marker check through the file replacement to the
+    marker deletion: no other puller can store an event or publish a transcript in between, so an older rebuild can never land
+    over a newer one, and a marker is only cleared for rows that were written. Another writer's finished work shows as no marker."""
     root = folder / "projects" / "cloud"
-    for session in sorted(sessions):
-        paths = [r[0] for r in c.execute("SELECT DISTINCT rel_path FROM events WHERE session_id=?", (session,))]
-        for rel in paths:
-            target = root / (f"{session}.jsonl" if not rel else f"{session}/{rel}")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            tmp = target.with_name(target.name + ".tmp")
-            with tmp.open("w", encoding="utf-8") as fh:
-                for (row,) in c.execute("SELECT row FROM events WHERE session_id=? AND rel_path=? ORDER BY generation, seq", (session, rel)):
-                    fh.write(row + "\n")
-            os.replace(tmp, target)
-    with c:
-        c.executemany("DELETE FROM dirty WHERE session_id=?", [(s,) for s in sessions])
-    return root
+    published = 0
+    for session in sorted(s for s, _ in sessions):
+        c.execute("BEGIN IMMEDIATE")
+        try:
+            if c.execute("SELECT 1 FROM dirty WHERE session_id=?", (session,)).fetchone() is None:
+                c.rollback()  # somebody else rebuilt it already
+                continue
+            paths = [r[0] for r in c.execute("SELECT DISTINCT rel_path FROM events WHERE session_id=?", (session,))]
+            for rel in paths:
+                target = root / (f"{session}.jsonl" if not rel else f"{session}/{rel}")
+                _private_dirs(folder, target.parent)
+                _write_private(target, c.execute("SELECT row FROM events WHERE session_id=? AND rel_path=? ORDER BY generation, seq", (session, rel)))
+            c.execute("DELETE FROM dirty WHERE session_id=?", (session,))
+            c.commit()
+            published += 1
+        except BaseException:
+            c.rollback()
+            raise
+    return published
 
 
 def _flush(c, folder):
-    """Rebuild every session whose stored events are not in the root yet (an interrupted pull, a deleted root)."""
-    if not (folder / "projects" / "cloud").is_dir():
+    """Rebuild every session whose stored events are not in the root yet (an interrupted pull, a deleted root); returns how many this call published."""
+    root = folder / "projects" / "cloud"
+    if not root.is_dir():
         with c:
-            c.execute("INSERT OR IGNORE INTO dirty SELECT DISTINCT session_id FROM events")
-    pending = [r[0] for r in c.execute("SELECT session_id FROM dirty")]
-    _write_root(c, folder, pending)
-    (folder / "projects" / "cloud").mkdir(parents=True, exist_ok=True)
-    return len(pending)
+            c.execute("INSERT OR IGNORE INTO dirty (session_id) SELECT DISTINCT session_id FROM events")
+    pending = [(r[0], r[1]) for r in c.execute("SELECT session_id, rev FROM dirty")]
+    published = _write_root(c, folder, pending)
+    _private_dirs(folder, root)
+    return published
+
+
+def _store_problem(exc, folder, what):
+    """A CloudSyncError whose recovery advice fits the failure; none of it advises removing the store (it may hold events the service no longer has)."""
+    text = str(exc).lower()
+    if isinstance(exc, PermissionError):
+        return CloudSyncError(f"{what}: permission denied or an untrusted path at {folder}; the store must be a private directory you own (nothing was changed)")
+    if getattr(exc, "errno", None) in (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)) or "disk is full" in text or "no space" in text:
+        return CloudSyncError(f"{what}: the disk is full; free space and run sync-cloud again (stored events are kept)")
+    if isinstance(exc, sqlite3.OperationalError) and ("locked" in text or "busy" in text):
+        return CloudSyncError(f"{what}: the store is busy (another tokenatlas process holds it); retry shortly")
+    if isinstance(exc, sqlite3.DatabaseError) and not isinstance(exc, sqlite3.OperationalError) and any(w in text for w in ("not a database", "malformed", "corrupt")):
+        return CloudSyncError(f"{what}: the store looks damaged. Copy {folder} somewhere safe before changing it: it may hold events the "
+                              "service no longer retains, and a full pull recovers only events the service still retains")
+    return CloudSyncError(f"{what} ({type(exc).__name__}); the store at {folder} was left as it is, retry sync-cloud")
+
 
 
 # --- pull ----------------------------------------------------------------------------------------------------------------
+
+def _begin_if_current(c, cursor):
+    """Take the store's write lock and check the stored cursor is still the one the request used; False (lock released) when another
+    puller moved it, so the response is dropped instead of being applied on top of the other puller's progress."""
+    c.execute("BEGIN IMMEDIATE")
+    if (_state(c, "cursor") or None) != (cursor or None):
+        c.rollback()
+        return False
+    return True
+
 
 def pull(db, now=None):
     """Pull everything after the stored cursor; returns a result dict. The root is rebuilt only for sessions that gained events."""
@@ -255,10 +437,11 @@ def pull(db, now=None):
     try:
         c = _open(folder)
     except (OSError, sqlite3.Error) as exc:
-        raise CloudSyncError(f"the local cloud store cannot be opened ({type(exc).__name__}); delete {folder} to start over") from None
+        raise _store_problem(exc, folder, "the local cloud store cannot be opened") from None
     now = now if now is not None else time.time()
     result = dict(pages=0, events_new=0, events_seen=0, rejected=0, sessions_touched=0, reset=False, root=str(folder / "projects"))
     touched = set()
+    stale = False
     try:
         cursor = _state(c, "cursor")
         last_pull = float(_state(c, "last_pull_at", 0) or 0)
@@ -269,10 +452,14 @@ def pull(db, now=None):
             query = f"?limit={PAGE_LIMIT}" + (f"&after={cursor}" if cursor else "")
             status, headers, body = _get(url + query, token)
             if status == 410 and cursor:
+                if not _begin_if_current(c, cursor):
+                    stale = True
+                    break
                 cursor = None  # expired or reset: re-pull from zero, the event table absorbs the overlap by dedupe_key
                 result["reset"] = True
                 with c:
                     c.execute("DELETE FROM state WHERE key='cursor'")
+                    _set(c, "caught_up", 0)  # the server's rows are being walked again
                 continue
             if status in (401, 403):
                 raise CloudSyncError(f"the cloud service refused the read token (HTTP {status})")
@@ -287,7 +474,10 @@ def pull(db, now=None):
             if lines and not next_cursor:
                 raise CloudSyncError("the cloud service sent a page without a cursor")
             generation = _generation(next_cursor)
-            with c:  # the page and the new cursor commit together
+            if not _begin_if_current(c, cursor):
+                stale = True
+                break
+            with c:  # the page, the new cursor and the caught-up state commit together
                 for line in lines:
                     parsed = clean_envelope(line)
                     result["events_seen"] += 1
@@ -295,40 +485,42 @@ def pull(db, now=None):
                         result["rejected"] += 1
                         continue
                     env, row = parsed
-                    cur = c.execute("INSERT OR IGNORE INTO events (dedupe_key, generation, seq, source, token_id, session_id, rel_path, received_at, row) "
-                                    "VALUES (?,?,?,?,?,?,?,?,?)",
-                                    (env["dedupe_key"], generation, env["seq"], env["source"], env["token_id"], env["session_id"],
-                                     env["rel_path"], env["received_at"], json.dumps(row, separators=(",", ":"))))
-                    if cur.rowcount:
+                    if _store_event(c, env, row, generation):
                         result["events_new"] += 1
                         touched.add(env["session_id"])
-                        c.execute("INSERT OR IGNORE INTO dirty VALUES (?)", (env["session_id"],))
-                        if env["received_at"] > _state(c, "last_event_at", ""):
-                            _set(c, "last_event_at", env["received_at"])
                 if next_cursor:
                     _set(c, "cursor", next_cursor)
-                _set(c, "last_pull_at", int(now))
+                _set_max(c, "last_pull_at", int(now))  # concurrent pullers may commit out of start order: the stamps never move back
+                if lines:
+                    _set(c, "caught_up", 0)  # rows arrived: the tail may still be on the server until a later pull sees an empty page
+                else:
+                    _set(c, "caught_up", 1)
+                    _set_max(c, "caught_up_at", int(now))  # the quiet window of session_gaps is measured here, not at report time
             result["pages"] += 1
             if not lines:
-                with c:
-                    _set(c, "caught_up", 1)
                 break
             cursor = next_cursor or cursor
         else:
-            with c:
-                _set(c, "caught_up", 0)
             result["warning"] = "stopped after the page limit; run sync-cloud again to continue"
+        if stale:
+            result["warning"] = "another sync-cloud advanced the cursor meanwhile; this page was discarded and the next run continues from there"
         result["sessions_touched"] = len(touched)
         result.update(freshness(c, now))
         return result
     except (OSError, sqlite3.Error) as exc:
-        raise CloudSyncError(f"the local cloud store failed ({type(exc).__name__}); delete {folder} to start over") from None
+        raise _store_problem(exc, folder, "the local cloud store failed") from None
     finally:
+        earlier = sys.exc_info()[1]  # the pull's own failure, kept as context when the rebuild fails too
         try:
-            result["sessions_rebuilt"] = _flush(c, folder)  # also after an interrupted pull: committed pages always reach the root
-        except (OSError, sqlite3.Error):
-            pass
-        c.close()
+            try:
+                result["sessions_rebuilt"] = _flush(c, folder)  # also after an interrupted pull: committed pages always reach the root
+            except (OSError, sqlite3.Error) as exc:
+                problem = _store_problem(exc, folder, "could not rebuild the cloud transcripts; the events are stored and the next sync-cloud retries")
+                if earlier is not None:
+                    problem = CloudSyncError(f"{problem} (the pull itself also failed: {earlier})")
+                raise problem from exc
+        finally:
+            c.close()
 
 
 QUIET_SECONDS = 2 * 3600  # rows only ship at a Stop, so a long turn is silent: a session quiet for less than this may simply be running
@@ -341,29 +533,53 @@ def session_gaps(c, now=None):
     session that finished normally ends on an assistant row with another stop reason. One that ends otherwise was interrupted by the
     person, is still running, or lost its tail (the container died before the final flush): the rows cannot tell which. Sessions quiet
     for under QUIET_SECONDS are not counted, and nothing is counted while the pull has not caught up (the tail may still be on the
-    server). A tail lost after an intermediate row is invisible here: this is a visible hint, not proof of completeness.
+    server). The quiet window is measured at the last pull that reached the end of the server's rows, not at the clock: opening a
+    report later cannot turn a session into a gap, only a later pull that still finds it unfinished can. `now` is accepted for old
+    callers and ignored. A tail lost after an intermediate row is invisible here: this is a visible hint, not proof of completeness.
     """
-    now = now if now is not None else time.time()
-    if _state(c, "caught_up") != "1":
+    anchor = _state(c, "caught_up_at")  # no fallback: a store from before it has no terminal-pull time and reports nothing until one happens
+    if _state(c, "caught_up") != "1" or not anchor:
         return []
-    cutoff = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - QUIET_SECONDS))
+    try:
+        cutoff = float(anchor) - QUIET_SECONDS
+    except ValueError:
+        return []
     out = []
-    for session, received, last_type, stop in c.execute(
-            "SELECT e.session_id, (SELECT MAX(received_at) FROM events x WHERE x.session_id = e.session_id), "
-            "json_extract(e.row, '$.type'), json_extract(e.row, '$.message.stop_reason') FROM events e "
+    for session, last_type, stop in c.execute(
+            "SELECT e.session_id, json_extract(e.row, '$.type'), json_extract(e.row, '$.message.stop_reason') FROM events e "
             "WHERE e.rel_path = '' AND e.rowid = (SELECT rowid FROM events y WHERE y.session_id = e.session_id AND y.rel_path = '' "
-            "ORDER BY y.generation DESC, y.seq DESC LIMIT 1) ORDER BY e.session_id"):
-        if (last_type == "user" or (last_type == "assistant" and stop == "tool_use")) and received and received < cutoff:
-            out.append((received, session))
+            "ORDER BY y.generation DESC, y.seq DESC LIMIT 1) ORDER BY e.session_id").fetchall():
+        if not (last_type == "user" or (last_type == "assistant" and stop == "tool_use")):
+            continue
+        stamps = [t for (r,) in c.execute("SELECT received_at FROM events WHERE session_id=?", (session,)) if (t := _ts(r)) is not None]
+        if stamps and max(stamps) <= cutoff:  # numeric: millisecond stamps do not sort against whole-second ones as text
+            out.append((max(stamps), session))
     return [s for _, s in sorted(out, reverse=True)]
+
+
+def without_ids(cloud):
+    """The cloud freshness block as a report may carry it: counts and times, never session ids."""
+    return {k: v for k, v in cloud.items() if k != "incomplete_sessions"} if cloud else cloud
+
+
+def redact_imports(imports):
+    """Import entries as a report may carry them: for the cloud root the error text names transcript files, which are session ids."""
+    def is_cloud(root):  # a `cloud[-x]/projects` pair anywhere in the root's ancestry: <dir>/cloud/projects, its descendants, earlier revisions' cloud-*/projects
+        parts = Path(str(root)).parts
+        return any(parts[i + 1] == "projects" and re.fullmatch(r"cloud(-[^/\\]+)?", parts[i]) for i in range(len(parts) - 1))
+    out = []
+    for entry in imports or []:
+        if isinstance(entry, dict) and is_cloud(entry.get("root")) and entry.get("errors"):
+            entry = dict(entry, errors=[f"{len(entry['errors'])} cloud import problem(s); the detail is in doctor --json"])
+        out.append(entry)
+    return out
 
 
 def freshness(c, now=None):
     """Numbers for the report's cloud line: sessions, rows, the newest event and the last pull."""
-    now = now if now is not None else time.time()
     sessions = c.execute("SELECT COUNT(DISTINCT session_id) FROM events").fetchone()[0]
     events = c.execute("SELECT COUNT(*) FROM events").fetchone()[0]
-    gaps = session_gaps(c, now)
+    gaps = session_gaps(c)
     return dict(sessions=sessions, events=events, last_event_at=_state(c, "last_event_at") or None,
                 last_pull_at=int(float(_state(c, "last_pull_at", 0) or 0)) or None,
                 incomplete=len(gaps), incomplete_sessions=gaps[:20])
@@ -373,7 +589,7 @@ def status(db):
     """Freshness of the local cloud copy without touching the network; None when sync never ran."""
     folder = directory(db)
     path = folder / "events.sqlite3"
-    if not path.is_file():
+    if _is_link(folder) or _is_link(path) or not path.is_file():
         return None
     try:
         c = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)  # read-only: a report never writes here

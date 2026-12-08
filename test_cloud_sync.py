@@ -5,6 +5,7 @@ import io
 import json
 import os
 import subprocess
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -40,6 +41,8 @@ class Service:
 
     def __init__(self, events, generation=1, page=1000):
         self.events, self.generation, self.page, self.requests = events, generation, page, []
+        self.truncate = None  # None, or a function body -> the prefix that is actually sent under the full Content-Length
+        self.cursor_override = None
         outer = self
 
         class H(http.server.BaseHTTPRequestHandler):
@@ -68,9 +71,13 @@ class Service:
                 last = rows[-1]["seq"] if rows else after
                 body = "".join(json.dumps(e) + "\n" for e in rows).encode()
                 self.send_response(200)
-                self.send_header("X-Next-Cursor", cursor(last, outer.generation))
+                self.send_header("X-Next-Cursor", outer.cursor_override or cursor(last, outer.generation))
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
+                if outer.truncate and body:
+                    self.wfile.write(outer.truncate(body))
+                    self.close_connection = True
+                    return
                 self.wfile.write(body)
 
             def log_message(self, *args):
@@ -87,7 +94,9 @@ class Service:
 
 class CloudSyncTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp())
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
         self.db = self.tmp / "history.sqlite3"
         self.events = envelopes()
         env = {"TOKENATLAS_CLOUD_READ_TOKEN": "tka_r"}
@@ -247,8 +256,10 @@ class CloudSyncTest(unittest.TestCase):
         (folder / "events.sqlite3").write_bytes(b"not a database" * 100)
         self.assertIsNone(cloud_sync.status(self.db))
         self.serve()
-        with self.assertRaisesRegex(cloud_sync.CloudSyncError, "delete"):
+        with self.assertRaises(cloud_sync.CloudSyncError) as ctx:
             cloud_sync.pull(self.db)
+        self.assertIn("damaged", str(ctx.exception))
+        self.assertNotRegex(str(ctx.exception), r"(?i)\bdelete\b|\brm\b")  # raw events may no longer exist upstream
 
     def test_a_page_with_rows_but_no_cursor_is_an_error_not_a_loop(self):
         self.serve()
@@ -258,15 +269,403 @@ class CloudSyncTest(unittest.TestCase):
             with self.assertRaisesRegex(cloud_sync.CloudSyncError, "cursor"):
                 cloud_sync.pull(self.db)
 
+    def state(self, key):
+        c = sqlite3.connect(cloud_sync.directory(self.db) / "events.sqlite3")
+        try:
+            r = c.execute("SELECT value FROM state WHERE key=?", (key,)).fetchone()
+            return r[0] if r else None
+        finally:
+            c.close()
+
+    def test_a_truncated_http_body_is_an_error_and_never_advances_the_cursor(self):
+        self.serve()
+        for name, cut in (("mid-row", lambda b: b[: b.index(b"\n") // 2]), ("between rows", lambda b: b[: b.index(b"\n") + 1])):
+            self.service.truncate = cut
+            with self.assertRaises(cloud_sync.CloudSyncError, msg=name):
+                cloud_sync.pull(self.db)
+            self.assertIsNone(self.state("cursor"), name)
+            self.assertEqual((cloud_sync.status(self.db) or {}).get("events", 0), 0, name)
+        self.service.truncate = None
+        self.assertEqual(cloud_sync.pull(self.db)["events_new"], len(self.events))  # nothing was skipped
+
+    def test_the_cloud_store_is_private_and_a_symlinked_directory_is_refused(self):
+        self.serve()
+        old = os.umask(0o022)
+        try:
+            result = cloud_sync.pull(self.db)
+        finally:
+            os.umask(old)
+        folder = cloud_sync.directory(self.db)
+        mode = lambda p: p.stat().st_mode & 0o777
+        self.assertTrue((folder / "events.sqlite3").is_file())
+        transcripts = list(Path(result["root"]).rglob("*.jsonl"))
+        self.assertTrue(transcripts)
+        if os.name != "nt":  # Windows has no POSIX mode bits
+            self.assertEqual(mode(folder), 0o700)
+            self.assertEqual(mode(folder / "events.sqlite3"), 0o600)
+            self.assertEqual(mode(Path(result["root"])), 0o700)
+            for t in transcripts:
+                self.assertEqual(mode(t), 0o600, t)
+                self.assertEqual(mode(t.parent), 0o700, t.parent)
+        if os.name == "nt":
+            return
+        import shutil
+        shutil.rmtree(folder)
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir()
+        folder.symlink_to(elsewhere)
+        with self.assertRaises(cloud_sync.CloudSyncError):
+            cloud_sync.pull(self.db)
+        self.assertEqual(list(elsewhere.iterdir()), [])
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_a_symlinked_database_file_is_refused_by_pull_and_status(self):
+        self.serve()
+        cloud_sync.pull(self.db)
+        folder = cloud_sync.directory(self.db)
+        real = self.tmp / "real.sqlite3"
+        (folder / "events.sqlite3").rename(real)
+        (folder / "events.sqlite3").symlink_to(real)
+        self.assertIsNone(cloud_sync.status(self.db))
+        with self.assertRaises(cloud_sync.CloudSyncError):
+            cloud_sync.pull(self.db)
+
+    def test_a_cursor_with_nan_or_infinity_is_refused(self):
+        self.serve()
+        cloud_sync.pull(self.db)
+        good = self.state("cursor")
+        self.events.append({**self.events[1], "seq": 5000, "dedupe_key": "c" * 64})
+        for raw in (b'{"t":"t1","g":1,"s":1,"extra":NaN}', b'{"t":"t1","g":1,"s":1,"extra":Infinity}', b'{"t":"t1","g":1,"s":1,"extra":-Infinity}'):
+            self.service.cursor_override = base64.urlsafe_b64encode(raw).decode().rstrip("=")
+            with self.assertRaisesRegex(cloud_sync.CloudSyncError, "cursor", msg=raw):
+                cloud_sync.pull(self.db)
+            self.assertEqual(self.state("cursor"), good, raw)
+
+    def rival_moves_the_cursor(self, to):
+        """A `_get` that answers like the service and then lets another puller advance the stored cursor first."""
+        real = cloud_sync._get
+
+        def get(url, token):
+            answer = real(url, token)
+            other = cloud_sync._open(cloud_sync.directory(self.db))
+            with other:
+                cloud_sync._set(other, "cursor", to)
+            other.close()
+            return answer
+
+        return get
+
+    def test_a_page_is_discarded_when_another_puller_moved_the_cursor_meanwhile(self):
+        self.serve()
+        rival = cursor(1)
+        with mock.patch.object(cloud_sync, "_get", self.rival_moves_the_cursor(rival)):
+            result = cloud_sync.pull(self.db)
+        self.assertEqual(result["events_new"], 0)
+        self.assertEqual(result["pages"], 0)
+        self.assertEqual(self.state("cursor"), rival)
+        self.assertEqual(self.state("caught_up"), None)
+        self.assertEqual(cloud_sync.pull(self.db)["events_new"], len([e for e in self.events if e["seq"] > 1]))  # the next pull continues from it
+
+    def test_a_cursor_reset_is_discarded_when_another_puller_moved_the_cursor_meanwhile(self):
+        self.serve()
+        cloud_sync.pull(self.db)
+        self.service.generation = 2
+        rival = cursor(1, 2)
+        with mock.patch.object(cloud_sync, "_get", self.rival_moves_the_cursor(rival)):
+            cloud_sync.pull(self.db)
+        self.assertEqual(self.state("cursor"), rival)  # the 410 did not wipe the cursor the other puller stored
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_a_planted_symlink_at_the_old_temp_name_is_not_followed(self):
+        self.serve()
+        cloud_sync.pull(self.db)
+        victim = self.tmp / "victim"
+        victim.write_text("keep")
+        main = next(Path(cloud_sync.directory(self.db) / "projects" / "cloud").glob("*.jsonl"))
+        main.with_name(main.name + ".tmp").symlink_to(victim)
+        c = cloud_sync._open(cloud_sync.directory(self.db))
+        try:
+            with c:
+                c.execute("INSERT INTO dirty (session_id) VALUES (?)", (main.stem,))
+            cloud_sync._flush(c, cloud_sync.directory(self.db))
+        finally:
+            c.close()
+        self.assertEqual(victim.read_text(), "keep")
+
+    def test_a_failed_rebuild_is_an_error_and_keeps_the_dirty_markers(self):
+        self.serve()
+        cloud_sync.pull(self.db)  # a valid root exists now
+        self.events.append({**self.events[1], "seq": 999, "dedupe_key": "e" * 64})
+        with mock.patch.object(cloud_sync.os, "replace", side_effect=OSError(28, "No space left")):
+            with self.assertRaisesRegex(cloud_sync.CloudSyncError, "rebuild"):
+                cloud_sync.pull(self.db)
+        c = sqlite3.connect(cloud_sync.directory(self.db) / "events.sqlite3")
+        self.assertEqual(c.execute("SELECT COUNT(*) FROM dirty").fetchone()[0], 1)
+        c.close()
+        self.assertEqual(cloud_sync.pull(self.db)["sessions_rebuilt"], 1)  # retried by the next pull
+
+    def test_an_older_rebuild_cannot_publish_over_a_newer_one(self):
+        self.serve()
+        cloud_sync.pull(self.db)
+        folder = cloud_sync.directory(self.db)
+        session = self.events[1]["session_id"]
+        late = {**self.events[1], "seq": 998, "dedupe_key": "d" * 64}
+        env, row = cloud_sync.clean_envelope(json.dumps(late))
+        first = cloud_sync._open(folder)
+        with first:
+            first.execute("INSERT OR REPLACE INTO dirty (session_id) VALUES (?)", (session,))
+        real = os.replace
+        fired = []
+
+        def newer():  # a second puller stores a newer event and rebuilds, all while the first rebuild sits before its replace
+            c = cloud_sync._open(folder)
+            with c:
+                cloud_sync._store_event(c, env, row, 1)
+            cloud_sync._flush(c, folder)
+            c.close()
+
+        threads = []
+
+        def replace(a, b):
+            if not fired:
+                fired.append(1)
+                t = threading.Thread(target=newer)
+                threads.append(t)
+                t.start()
+                t.join(1.5)  # serialized publication keeps it waiting; unserialized it finishes (and publishes) first
+            return real(a, b)
+
+        with mock.patch.object(cloud_sync.os, "replace", replace):
+            cloud_sync._flush(first, folder)
+        threads[0].join(30)
+        self.assertFalse(threads[0].is_alive())
+        first.close()
+        self.assertEqual(cloud_sync.status(self.db)["events"], len(self.events) + 1)
+        text = (folder / "projects" / "cloud" / f"{session}.jsonl").read_text()
+        self.assertEqual(len(text.splitlines()), sum(1 for e in self.events if e["session_id"] == session and not e["rel_path"]) + 1)
+        c = sqlite3.connect(folder / "events.sqlite3")
+        self.assertEqual(c.execute("SELECT COUNT(*) FROM dirty").fetchone()[0], 0)
+        c.close()
+
+    def test_the_store_works_where_fchmod_does_not_exist(self):
+        self.serve()
+        saved = getattr(os, "fchmod", None)
+        if saved is not None:
+            delattr(os, "fchmod")  # native Windows Python before 3.13 has none
+        try:
+            self.assertEqual(cloud_sync.pull(self.db)["events_new"], len(self.events))
+        finally:
+            if saved is not None:
+                os.fchmod = saved
+
+    def test_databases_in_one_directory_share_one_store(self):
+        self.assertEqual(cloud_sync.directory(self.tmp / "a.db"), cloud_sync.directory(self.tmp / "history.sqlite3"))
+        self.assertEqual(cloud_sync.directory(self.tmp / "a.db").name, "cloud")
+
+    def test_report_redaction_covers_every_cloud_directory_name(self):
+        err = ["/x/cloud/projects/cloud/secret-id.jsonl: boom"]
+        for root in ("/x/cloud/projects", "/x/cloud-0123456789abcdef01234567/projects", "/x/cloud-demo_one.db/projects",
+                     "/x/cloud/projects/cloud", "/x/cloud-demo_one.db/projects/cloud/sub"):
+            out = cloud_sync.redact_imports([{"root": root, "errors": list(err)}])
+            self.assertNotIn("secret-id", json.dumps(out), root)
+        for root in ("/home/me/.claude/projects", "/work/cloud-team/local-logs", "/work/cloudflare/projects/x", "/work/cloud-team/local-logs/projects/y"):
+            local = [{"root": root, "errors": list(err)}]
+            self.assertEqual(cloud_sync.redact_imports(local), local, root)
+
+    def test_a_windows_reparse_point_is_refused_like_a_symlink(self):
+        import types
+        junction = types.SimpleNamespace(st_mode=0o40700, st_uid=getattr(os, "geteuid", lambda: 0)(), st_file_attributes=0x400)
+        with mock.patch.object(cloud_sync.os, "lstat", return_value=junction):
+            with self.assertRaises(PermissionError):
+                cloud_sync._private_dir(self.tmp / "junction")
+
+    def test_concurrent_empty_pulls_never_move_the_timestamps_back(self):
+        self.serve()
+        cloud_sync.pull(self.db, now=5000)  # the later-started pull commits first
+        self.assertEqual((self.state("last_pull_at"), self.state("caught_up_at")), ("5000", "5000"))
+        cloud_sync.pull(self.db, now=1000)  # an earlier-started one commits afterwards
+        self.assertEqual((self.state("last_pull_at"), self.state("caught_up_at")), ("5000", "5000"))
+
+    def test_flush_counts_only_what_it_published(self):
+        self.serve()
+        cloud_sync.pull(self.db)
+        folder = cloud_sync.directory(self.db)
+        c = cloud_sync._open(folder)
+        with c:
+            c.execute("INSERT OR REPLACE INTO dirty (session_id) VALUES (?)", (self.events[1]["session_id"],))
+        real = cloud_sync._write_root
+
+        def other_got_there_first(conn, fld, sessions):
+            rival = cloud_sync._open(fld)
+            with rival:
+                rival.execute("DELETE FROM dirty")
+            rival.close()
+            return real(conn, fld, sessions)
+
+        with mock.patch.object(cloud_sync, "_write_root", other_got_there_first):
+            self.assertEqual(cloud_sync._flush(c, folder), 0)
+        c.close()
+
+    def test_a_cursor_the_worker_would_reject_is_refused_and_the_old_cursor_survives(self):
+        self.serve()
+        cloud_sync.pull(self.db)
+        good = self.state("cursor")
+        enc = lambda raw: base64.urlsafe_b64encode(raw).decode().rstrip("=")
+        self.events.append({**self.events[1], "seq": 5000, "dedupe_key": "c" * 64})
+        for raw in (b"{}", b'{"g":1,"s":"bad"}', b'{"t":"t1","g":0,"s":1}', b'{"t":"t1","g":1,"s":-1}', b'{"t":"t1","g":1,"s":1,"d":"x"}', b'{"t":5,"g":1,"s":1}',
+                    '{"t":"t1","g":1,"s":1}'.encode("utf-16"), '{"t":"t1","g":1,"s":1}'.encode("utf-16-le"), b'\xef\xbb\xbf{"t":"t1","g":1,"s":1}'):
+            self.service.cursor_override = enc(raw)
+            with self.assertRaisesRegex(cloud_sync.CloudSyncError, "cursor", msg=raw):
+                cloud_sync.pull(self.db)
+            self.assertEqual(self.state("cursor"), good, raw)
+        self.service.cursor_override = enc(b'{"t":"t1","g":1,"s":5000,"d":0}')
+        cloud_sync.pull(self.db)  # a cursor with the optional d is fine
+
+    def test_report_json_import_diagnostics_do_not_name_cloud_sessions(self):
+        self.serve()
+        env = {**os.environ, "TOKENATLAS_NO_BROWSER": "1"}
+        run = lambda *a: subprocess.run([sys.executable, "-m", "tokenatlas", "--db", str(self.db), *a], capture_output=True, text=True, env=env,
+                                        cwd=Path(__file__).parent)
+        self.assertEqual(run("sync-cloud", "--json").returncode, 0)
+        secret = "recognizable-import-error-session"
+        c = sqlite3.connect(self.db)
+        root = str(cloud_sync.directory(self.db) / "projects")
+        row = c.execute("SELECT harness, root, data FROM imports WHERE root=?", (root,)).fetchone()
+        self.assertIsNotNone(row)
+        data = json.loads(row[2])
+        data["errors"] = [f"{root}/cloud/{secret}.jsonl: ValueError: boom"]
+        c.execute("UPDATE imports SET data=? WHERE root=?", (json.dumps(data), root))
+        c.commit()
+        c.close()
+        report = run("report", "--json")
+        self.assertEqual(report.returncode, 0, report.stderr)
+        self.assertNotIn(secret, report.stdout)
+        self.assertIn(secret, run("doctor", "--json").stdout)
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_private_dir_rechecks_after_losing_the_creation_race(self):
+        target = self.tmp / "race"
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir()
+
+        def lose(path, mode=0o777):
+            os.symlink(elsewhere, path)  # someone else won the race with a symlink
+            raise FileExistsError(17, "exists", str(path))
+
+        with mock.patch.object(cloud_sync.os, "mkdir", lose):
+            with self.assertRaises(PermissionError):
+                cloud_sync._private_dir(target)
+
+    def test_recovery_messages_do_not_advise_deleting_the_store(self):
+        self.serve()
+        cases = (sqlite3.OperationalError("database is locked"), sqlite3.OperationalError("database or disk is full"),
+                 PermissionError(13, "denied"), sqlite3.DatabaseError("file is not a database"))
+        for exc in cases:
+            with mock.patch.object(cloud_sync, "_open", side_effect=exc):
+                with self.assertRaises(cloud_sync.CloudSyncError) as ctx:
+                    cloud_sync.pull(self.db)
+            self.assertNotRegex(str(ctx.exception), r"(?i)\bdelete\b|\brm\b", exc)
+        with mock.patch.object(cloud_sync, "_open", side_effect=cases[0]):
+            with self.assertRaisesRegex(cloud_sync.CloudSyncError, "busy|locked"):
+                cloud_sync.pull(self.db)
+
+    def test_malformed_seq_and_cursor_are_refused_not_crashes(self):
+        good = self.events[1]
+        for seq in (2 ** 70, 2 ** 63, 2 ** 53):
+            self.assertIsNone(cloud_sync.clean_envelope(json.dumps({**good, "seq": seq})), seq)
+        self.serve()
+        enc = lambda raw: base64.urlsafe_b64encode(raw).decode().rstrip("=")
+        for raw in (b"[1,2]", b'"x"', b'{"g": 1e400}', b'{"g": 18446744073709551616}', b"\xff\xfe"):
+            self.service.cursor_override = enc(raw)
+            with self.assertRaisesRegex(cloud_sync.CloudSyncError, "cursor", msg=raw):
+                cloud_sync.pull(self.db)
+            self.assertEqual((cloud_sync.status(self.db) or {}).get("events", 0), 0)
+
+    def test_refresh_all_cloud_survives_a_malformed_cursor(self):
+        self.serve()
+        self.service.cursor_override = base64.urlsafe_b64encode(b"[1]").decode().rstrip("=")
+        env = {**os.environ, "HOME": str(self.tmp), "XDG_STATE_HOME": str(self.tmp / "s"), "TOKENATLAS_NO_BROWSER": "1"}
+        out = subprocess.run([sys.executable, "-m", "tokenatlas", "--db", str(self.db), "refresh", "--all", "--cloud", "--json"],
+                             capture_output=True, text=True, env=env, cwd=Path(__file__).parent)
+        self.assertNotIn("Traceback", out.stderr)
+        self.assertEqual(json.loads(out.stdout)["cloud"]["status"], "error")
+
+    def test_sync_cloud_exits_nonzero_when_the_import_is_partial_or_missing(self):
+        from tokenatlas import __main__ as cli
+        for status in ("partial", "missing"):
+            fake = {"status": status, "root": str(self.tmp / "nowhere"), "events_new": 0, "refresh": {"status": status, "errors": ["x"]}}
+            with mock.patch.object(cli, "_sync_cloud", return_value=fake), redirect_stdout(io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
+                self.assertNotEqual(cli.main(["--db", str(self.db), "sync-cloud", "--json"]), 0, status)
+
+    def test_a_partial_pull_clears_caught_up_and_only_the_terminal_page_sets_it(self):
+        self.serve(page=2)
+        cloud_sync.pull(self.db)
+        self.assertEqual(self.state("caught_up"), "1")
+        self.assertTrue(self.state("caught_up_at"))
+        self.events.extend({**self.events[1], "seq": 1000 + i, "dedupe_key": f"{i + 1:064x}"} for i in range(5))
+        real, calls = cloud_sync._get, []
+
+        def flaky(url, token):
+            calls.append(url)
+            if len(calls) == 2:
+                raise cloud_sync.CloudSyncError("timeout")
+            return real(url, token)
+
+        with mock.patch.object(cloud_sync, "_get", flaky):
+            with self.assertRaises(cloud_sync.CloudSyncError):
+                cloud_sync.pull(self.db)
+        self.assertEqual(self.state("caught_up"), "0")  # committed rows, but the tail may still be on the server
+        self.assertEqual(cloud_sync.status(self.db)["incomplete"], 0)
+        cloud_sync.pull(self.db)
+        self.assertEqual(self.state("caught_up"), "1")
+
+    def test_a_cursor_reset_clears_caught_up_until_the_terminal_page(self):
+        self.serve()
+        cloud_sync.pull(self.db)
+        self.service.generation = 2
+        real, calls = cloud_sync._get, []
+
+        def flaky(url, token):
+            calls.append(url)
+            if len(calls) == 2:  # the 410 was answered; the re-pull then dies
+                raise cloud_sync.CloudSyncError("timeout")
+            return real(url, token)
+
+        with mock.patch.object(cloud_sync, "_get", flaky):
+            with self.assertRaises(cloud_sync.CloudSyncError):
+                cloud_sync.pull(self.db)
+        self.assertEqual(self.state("caught_up"), "0")
+
+    def test_report_json_carries_no_session_ids_but_doctor_json_does(self):
+        self.serve()
+        env = {**os.environ, "TOKENATLAS_NO_BROWSER": "1"}
+        run = lambda *a: subprocess.run([sys.executable, "-m", "tokenatlas", "--db", str(self.db), *a], capture_output=True, text=True, env=env,
+                                        cwd=Path(__file__).parent)
+        self.assertEqual(run("sync-cloud", "--json").returncode, 0)
+        c = cloud_sync._open(cloud_sync.directory(self.db))
+        with c:
+            c.execute("INSERT INTO events (dedupe_key, generation, seq, session_id, rel_path, received_at, row) VALUES (?,?,?,?,?,?,?)",
+                      ("a" * 64, 1, 5000, "recognizable-session-id", "", "2020-01-01T00:00:00Z", json.dumps({"type": "user", "uuid": "z", "message": {"role": "user"}})))
+        c.close()
+        report = run("report", "--json")
+        self.assertEqual(report.returncode, 0, report.stderr)
+        self.assertNotIn("recognizable-session-id", report.stdout)
+        self.assertEqual(json.loads(report.stdout)["source_status"]["cloud"]["incomplete"], 2)  # the fixture ends one session on a prompt too
+        doctor = run("doctor", "--json")
+        self.assertIn("recognizable-session-id", doctor.stdout)
+
 
 class SessionGapTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp())
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)  # registered first, so it runs after the connection is closed
+        self.tmp = Path(tmp.name)
         self.db = self.tmp / "history.sqlite3"
         self.c = cloud_sync._open(cloud_sync.directory(self.db))
         self.addCleanup(self.c.close)
         self.n = 0
         cloud_sync._set(self.c, "caught_up", 1)
+        cloud_sync._set(self.c, "caught_up_at", int(self.NOW))  # the pull that reached the end of the server's rows
 
     def add(self, session, kind, stop=None, received="2026-11-21T10:00:00Z", rel=""):
         self.n += 1
@@ -299,6 +698,17 @@ class SessionGapTest(unittest.TestCase):
         cloud_sync._set(self.c, "caught_up", 0)
         self.assertEqual(cloud_sync.session_gaps(self.c, self.NOW), [])
 
+    def test_the_quiet_window_is_measured_at_the_last_terminal_pull_not_at_the_clock(self):
+        self.add("s", "user", received="2026-11-22T09:59:00Z")  # one minute before the pull that caught up
+        # the real clock is years later; reopening a report must not turn the session into a gap
+        self.assertEqual(cloud_sync.session_gaps(self.c), [])
+        self.assertEqual(cloud_sync.freshness(self.c)["incomplete"], 0)
+
+    def test_the_two_hour_window_compares_millisecond_timestamps_numerically(self):
+        for name, received in (("below", "2026-11-22T08:00:00.900Z"), ("exact", "2026-11-22T08:00:00.000Z"), ("above", "2026-11-22T07:59:59.900Z")):
+            self.add(name, "user", received=received)
+        self.assertEqual(sorted(cloud_sync.session_gaps(self.c)), ["above", "exact"])
+
     def test_the_report_gets_the_count_but_never_the_ids(self):
         from tokenatlas.report import build_report
         self.add("secret-session", "user")
@@ -306,6 +716,17 @@ class SessionGapTest(unittest.TestCase):
         coverage = build_report([], {"cloud": cloud})["coverage"]["cloud"]
         self.assertEqual(coverage["incomplete"], 1)
         self.assertNotIn("secret-session", json.dumps(coverage))
+
+    def test_a_legacy_store_without_caught_up_at_reports_nothing(self):
+        self.add("s", "user", received="2020-01-01T00:00:00Z")
+        self.c.execute("DELETE FROM state WHERE key='caught_up_at'")
+        cloud_sync._set(self.c, "last_pull_at", int(self.NOW))
+        self.assertEqual(cloud_sync.session_gaps(self.c), [])
+
+    def test_a_store_without_a_terminal_pull_time_counts_nothing(self):
+        self.add("s", "user")
+        self.c.execute("DELETE FROM state WHERE key IN ('caught_up_at', 'last_pull_at')")
+        self.assertEqual(cloud_sync.session_gaps(self.c), [])
 
 
 if __name__ == "__main__":

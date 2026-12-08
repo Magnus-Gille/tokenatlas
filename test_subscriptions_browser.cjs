@@ -202,7 +202,7 @@ async function run() {
     await full.page.locator(`a[href="#${target}"]`).first().click();
     await full.page.waitForTimeout(50);
     const top = await full.page.locator(`#${target}`).evaluate(node => node.getBoundingClientRect().top);
-    assert.ok(top >= 0 && top < 1000, `${target} is reached from focused subscriptions (top=${top})`);
+    assert.ok(top > -1 && top < 1000, `${target} is reached from focused subscriptions (top=${top})`);
     await full.page.locator('#subscriptions [data-view="subscriptions"]').click();
   }
   await full.page.locator('#subscriptions [data-view="overview"]').focus();

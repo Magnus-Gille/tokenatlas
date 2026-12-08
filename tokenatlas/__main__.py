@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from tokenatlas.cli_contract import EXAMPLES, Parser, CLIError, NotFound, NoData, configure_json, emit, error, iso_date
 from tokenatlas import __version__
-from tokenatlas import progress, shared, statusline, usage_profiles
+from tokenatlas import cloud_sync, progress, shared, statusline, usage_profiles
 from tokenatlas.terminal import terminal_safe
 from tokenatlas.resume import resume_command,shell_command as _shell_command
 # The heavy modules (history, report, insights, pricing, why, ...) are imported where they are used, so `tokenatlas statusline`, which Claude Code
@@ -1084,7 +1084,7 @@ def _main(argv=None):
                 else:
                     with progress.step('Summarize'):result=summarize(records,args.granularity,args.timezone)
                 result['window']={'start':args.start,'end':args.end}
-                result['source_status']=source_status
+                result['source_status']=dict(source_status,cloud=cloud_sync.without_ids(source_status.get('cloud')),imports=cloud_sync.redact_imports(source_status.get('imports')))  # no cloud session ids (gap list, transcript names in import errors): they stay in doctor --json
                 if args.records:result['records']=records
                 if args.html:
                     texts,ctx=_visible(history,args.db,universe,assigned=whole_assigned,table=table) if args.private else (None,None)
@@ -1098,7 +1098,7 @@ def _main(argv=None):
                     result={'html':str(path.resolve()),'observations':len(records),
                             'privacy':payload['privacy'],'billing_verified':False,'coverage_complete':False}
         done()
-        if args.command=='refresh' and result['status']!='ok':
+        if args.command in ('refresh','sync-cloud') and result['status']!='ok':
             entries=result.get('harnesses',result.get('roots',[result]))
             sources=[source for entry in entries for source in entry.get('roots',[entry])]
             missing=[source for source in sources if source.get('status')=='missing']
@@ -1108,7 +1108,7 @@ def _main(argv=None):
             exc.details=result
             if args.json:raise exc
             emit(args.command,result)
-            return error('refresh',exc,False)
+            return error(args.command,exc,False)
         emit(args.command,result)
         return 0
     except (OSError,ValueError,sqlite3.Error,ZoneInfoNotFoundError) as exc:
