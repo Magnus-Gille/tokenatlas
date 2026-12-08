@@ -747,19 +747,23 @@ class History:
                                      for i, v in enumerate(row)))
 
     def _booked_as_legacy(self, c, path, renames):
-        """True when history already links this rollout (same file name without .zst, in any directory or machine) to
-        a key the pre-TOKEN-221 parser gave it. Codex moves and compresses rollouts, and the name holds the thread id."""
+        """True when history already links this rollout (same file name without .zst, in any directory or machine) to a key
+        the pre-TOKEN-221 parser gave it. Codex moves and compresses rollouts, and the name holds the thread id. A rollout
+        already booked under its own id stays so, even if old rows were imported later."""
         name = path.name.removesuffix('.zst')
-        for provider, call_id, _, _, synthetic in renames:
+        def linked(provider, call_id, synthetic):
             if not c.execute('SELECT 1 FROM strings WHERE value=?', (call_id,)).fetchone():
-                continue  # no observation has this id
+                return False  # no observation has this id
             key = _key(dict(provider=provider, harness='codex', machine=self.machine, id_synthetic=synthetic, id=call_id))
             for (source,) in c.execute('SELECT f.path FROM observations o JOIN sources s ON s.observation=o.id'
                                        ' JOIN files f ON f.id=s.file WHERE o.key=?', (self._physical_key(c, key),)):
                 local = source.split(':', 1)[1] if _REMOTE_PATH.match(source) else source
                 if re.split(r'[\\/]', local)[-1].removesuffix('.zst') == name:
                     return True
-        return False
+            return False
+        if any(linked(provider, call_id, synthetic) for _, _, provider, call_id, synthetic in renames):
+            return False
+        return any(linked(provider, call_id, synthetic) for provider, call_id, _, _, synthetic in renames)
 
     def __exit__(self, *_):
         if self.connection:

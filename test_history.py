@@ -1792,6 +1792,19 @@ class CodexForkBookingTests(unittest.TestCase):
             h.import_snapshot(echo, 'B')
         self.assertEqual(self.refresh(restored)[1], self.BOOKED)
 
+    def test_old_rows_imported_later_do_not_switch_a_fork_booked_on_itself(self):
+        self.write('rollout-b.jsonl', 'child', (7, 70))
+        old, snapshot = self.root / 'old/history.sqlite3', self.root / 'old.sqlite3'
+        self.refresh(old, old_parser=True)
+        with History(old) as h:
+            h.snapshot(snapshot)
+        self.refresh()
+        with History(self.db) as h:
+            h.import_snapshot(snapshot, 'old')
+        before = self.refresh()[1]
+        self.write('rollout-b.jsonl', 'child', (7, 70, 9))
+        self.assertEqual(self.refresh()[1], {**before, 'child:3:token_count': ('child', 9)})
+
     def test_another_rollout_holding_the_legacy_key_does_not_count(self):
         self.write('rollout-a.jsonl', 'parent', (50, 5))
         self.refresh()
