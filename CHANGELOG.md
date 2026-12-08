@@ -6,6 +6,7 @@ All notable changes to this project are documented in this file. The project fol
 
 ### Added
 
+- `tokenatlas usage` (TOKEN-224, first part of TOKEN-223): one glance with plan meters and reset times (Claude and Codex; stale, expired or missing readings are labelled, never 0% or 100%), the token mix (input, cache write, cache read, output) and tokens, list price and share by harness and model, for `--days` (default 7), `--start/--end`, `--harness`, `--project`. `--json` schema `tokenatlas.usage/1`. Shares are of what tokenatlas saw, not of the vendor's meter.
 - `tokenatlas top` text output labels a turn that rolls up child sessions over a day or more (`spans N days, includes M child requests from K subagents`, TOKEN-220). Accounting is unchanged; `top --json` gains the additive per-prompt fields `rolled_up_requests` and `rolled_up_subagents`.
 
 ### Fixed
