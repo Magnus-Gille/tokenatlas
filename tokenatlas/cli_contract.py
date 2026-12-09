@@ -48,10 +48,13 @@ def error(command, exc, json_mode):
     return status
 
 
+LOCAL = object()  # sentinel: naive dates take the platform's local UTC offset for that very date (DST-correct without an IANA key)
+
+
 def iso_date(text, name, timezone='UTC'):
     try:
         value = datetime.fromisoformat(text.replace('Z', '+00:00'))
-        return value if value.tzinfo else value.replace(tzinfo=ZoneInfo(timezone) if isinstance(timezone, str) else timezone)
+        return value if value.tzinfo else (value.replace(tzinfo=ZoneInfo(timezone)) if isinstance(timezone, str) else value.astimezone() if timezone is LOCAL else value.replace(tzinfo=timezone))
     except ValueError as exc:
         raise CLIError(f'--{name}: dates are ISO 8601, e.g. 2026-10-03 or 2026-10-03T14:00; optionally add Z or an offset.',
                        hint=f'Use --{name} 2026-10-03T14:00Z for UTC; without an offset the command timezone is used.') from exc

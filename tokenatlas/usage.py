@@ -41,12 +41,23 @@ def meters(rows, now):
             state = 'last_known'
         else:
             state = 'current'
-        out.append(dict(harness=row['harness'], account=row.get('account'), plan_type=row.get('plan_type'), minutes=row['minutes'],
+        out.append(dict(harness=row['harness'], account=row.get('account'), plan_type=row.get('plan_type'), inferred_account=row.get('inferred_account'), minutes=row['minutes'],
                         window=WINDOW_LABEL.get(row['minutes'], f"{row['minutes']}m"),
                         # an expired reading is not the current value: kept only as last_used_percent
                         used_percent=None if state == 'awaiting' else used, last_used_percent=used if state == 'awaiting' else None,
                         remaining_percent=None if used is None or state == 'awaiting' else max(0, 100 - used), resets_at=resets, observed_at=seen, state=state))
     return out
+
+
+def _finish(g, total, cost_total):
+    """Shares, and honest completeness: cost is null when nothing in the group is priced; tokens and cost are lower bounds when a request is
+    incomplete (for example a Claude output that was not final) and cost also when one is unpriced."""
+    g['tokens_complete'] = g['incomplete_requests'] == 0
+    g['cost_complete'] = g['unpriced_requests'] == 0 and g['incomplete_requests'] == 0
+    if g['priced_requests'] == 0:
+        g['cost'] = None
+    g['token_share'] = _share(g['total_tokens'], total)
+    g['cost_share'] = None if g['cost'] is None else _share(g['cost'], cost_total)
 
 
 def threads(records, assigned, cost_of, limit=10):
@@ -55,9 +66,11 @@ def threads(records, assigned, cost_of, limit=10):
     groups, total = {}, 0
     cost_total = 0.0
     for r, a in zip(records, assigned):
+        if r.get('id_synthetic'):
+            continue  # an ambiguous identity may overlap an identified request: in no total, as in the cost facts
         key = (a[0], a[1]) if a else None
         g = groups.setdefault(key, dict(harness=a[0] if a else None, session=a[1] if a else None, unassigned=a is None, requests=0, total_tokens=0,
-                                        cost=0.0, unpriced_requests=0, first_ts=r['ts'], last_ts=r['ts'], models=set(), project=None))
+                                        cost=0.0, priced_requests=0, unpriced_requests=0, incomplete_requests=0, first_ts=r['ts'], last_ts=r['ts'], models=set(), project=None))
         n = sum((r.get('tokens') or {}).get(k) or 0 for k in KINDS)
         g['requests'] += 1
         g['total_tokens'] += n
@@ -67,7 +80,9 @@ def threads(records, assigned, cost_of, limit=10):
             g['unpriced_requests'] += 1
         else:
             g['cost'] += c
+            g['priced_requests'] += 1
             cost_total += c
+        g['incomplete_requests'] += r.get('complete') is False
         g['first_ts'], g['last_ts'] = min(g['first_ts'], r['ts']), max(g['last_ts'], r['ts'])
         g['models'].add(r.get('model') or 'unknown')
         if g['project'] is None and r.get('thread_kind') != 'subagent':
@@ -75,9 +90,7 @@ def threads(records, assigned, cost_of, limit=10):
     rows = sorted(groups.values(), key=lambda g: (-g['total_tokens'], g['unassigned'], str(g['session'])))
     for g in rows:
         g['models'] = sorted(g['models'])
-        g['cost_complete'] = g['unpriced_requests'] == 0
-        g['token_share'] = _share(g['total_tokens'], total)
-        g['cost_share'] = _share(g['cost'], cost_total)
+        _finish(g, total, cost_total)
     shown = rows[:limit]
     rest = rows[limit:]
     return dict(rows=shown, hidden=len(rest), hidden_tokens=sum(g['total_tokens'] for g in rest), total_threads=sum(not g['unassigned'] for g in rows))
@@ -89,12 +102,15 @@ def build(records, table, quota_rows=(), start=None, end=None, now=None, memo=No
     cost_of = insights.memo_cost(table, memo if memo is not None else {})
     kinds = dict.fromkeys(KINDS, 0)
     groups = {}
-    cost, unpriced, incomplete, synthetic = 0.0, 0, 0, 0
+    cost, priced, unpriced, incomplete, synthetic = 0.0, 0, 0, 0, 0
     for r in records:
+        if r.get('id_synthetic'):
+            synthetic += 1  # counted, but in no total or share: it may overlap an identified request
+            continue
         tokens = r.get('tokens') or {}
         group = groups.setdefault((r['harness'], r.get('provider'), r.get('model') or 'unknown'),
                                   dict(harness=r['harness'], provider=r.get('provider'), model=r.get('model') or 'unknown', requests=0,
-                                       tokens=dict.fromkeys(KINDS, 0), cost=0.0, unpriced_requests=0))
+                                       tokens=dict.fromkeys(KINDS, 0), cost=0.0, priced_requests=0, unpriced_requests=0, incomplete_requests=0))
         group['requests'] += 1
         for kind in KINDS:
             n = tokens.get(kind) or 0
@@ -106,41 +122,40 @@ def build(records, table, quota_rows=(), start=None, end=None, now=None, memo=No
             unpriced += 1
         else:
             group['cost'] += c
+            group['priced_requests'] += 1
             cost += c
-        incomplete += r.get('complete') is False
-        synthetic += bool(r.get('id_synthetic'))
+            priced += 1
+        if r.get('complete') is False:
+            group['incomplete_requests'] += 1
+            incomplete += 1
     total = sum(kinds.values())
     rows = []
     for g in groups.values():
         g['total_tokens'] = sum(g['tokens'].values())
-        g['cost_complete'] = g['unpriced_requests'] == 0
-        g['token_share'] = _share(g['total_tokens'], total)
-        g['cost_share'] = _share(g['cost'], cost)
+        _finish(g, total, cost)
         rows.append(g)
     rows.sort(key=lambda g: (-g['total_tokens'], g['harness'], g['model']))
     by_harness = {}
     for g in rows:
-        h = by_harness.setdefault(g['harness'], dict(harness=g['harness'], requests=0, total_tokens=0, cost=0.0, unpriced_requests=0))
-        h['requests'] += g['requests']
-        h['total_tokens'] += g['total_tokens']
-        h['cost'] += g['cost']
-        h['unpriced_requests'] += g['unpriced_requests']
+        h = by_harness.setdefault(g['harness'], dict(harness=g['harness'], requests=0, total_tokens=0, cost=0.0, priced_requests=0, unpriced_requests=0, incomplete_requests=0))
+        for k in ('requests', 'total_tokens', 'priced_requests', 'unpriced_requests', 'incomplete_requests'):
+            h[k] += g[k]
+        h['cost'] += g['cost'] or 0.0
     for h in by_harness.values():
-        h['token_share'] = _share(h['total_tokens'], total)
-        h['cost_share'] = _share(h['cost'], cost)
-        h['cost_complete'] = h['unpriced_requests'] == 0
+        _finish(h, total, cost)
     thread_view = threads(records, assigned, cost_of, top_threads) if assigned is not None else None
     return dict(
         threads=thread_view,
         window=dict(start=start.isoformat() if start else None, end=end.isoformat() if end else None, now=now.isoformat()),
         meters=meters(quota_rows, now),
-        totals=dict(requests=len(records), total_tokens=total, tokens=kinds, token_shares={k: _share(v, total) for k, v in kinds.items()},
-                    cost=cost, cost_complete=unpriced == 0, unpriced_requests=unpriced, incomplete_requests=incomplete,
+        totals=dict(requests=len(records) - synthetic, total_tokens=total, tokens=kinds, token_shares={k: _share(v, total) for k, v in kinds.items()},
+                    cost=cost if priced else None, cost_complete=unpriced == 0 and incomplete == 0, tokens_complete=incomplete == 0, unpriced_requests=unpriced, incomplete_requests=incomplete,
                     synthetic_identity_requests=synthetic),
         harnesses=sorted(by_harness.values(), key=lambda h: (-h['total_tokens'], h['harness'])),
         models=rows,
-        notes=['Meters are the vendor\'s account-wide counters (every device, chat and cloud use); the shares are shares of what tokenatlas saw in this range.',
-               'Costs are list prices, not what was paid; "≥" marks a lower bound because some requests have no price.'])
+        notes=(['Requests with an ambiguous identity (synthetic ids) are left out of every total and share: they may overlap identified requests.'] if synthetic else [])
+        + ['Meters are the vendor\'s account-wide counters (every device, chat and cloud use); the shares are shares of what tokenatlas saw in this range.',
+               'Costs are list prices, not what was paid; "≥" marks a lower bound because some requests have no price or incomplete counters.'])
 
 
 def compact(n):
@@ -153,7 +168,11 @@ def compact(n):
 
 
 def _money(c, complete):
-    return ('' if complete else '≥') + f'${c:,.2f}'
+    return 'n/a' if c is None else ('' if complete else '≥') + f'${c:,.2f}'
+
+
+def _tok(g):
+    return ('' if g.get('tokens_complete', True) else '≥') + compact(g['total_tokens'])
 
 
 def _pct(x):
@@ -196,7 +215,7 @@ def local_zone():
                 return ZoneInfo(name)
             except Exception:
                 continue
-    return datetime.now().astimezone().tzinfo
+    return None  # no IANA zone found: callers convert with the platform's local time for each date (astimezone())
 
 
 def _day(value, tz):
@@ -205,7 +224,7 @@ def _day(value, tz):
 
 def render_text(result, tz=None):
     now = _t(result['window']['now'])
-    tz = tz or local_zone()
+    tz = tz or local_zone()  # None converts with the platform's local rules
     out = []
     w = result['window']
     out.append('Usage' + (f" {_day(w['start'], tz)}" if w['start'] else '') + (f" to {_day(w['end'], tz)}" if w['end'] else ''))
@@ -214,7 +233,8 @@ def render_text(result, tz=None):
     if not result['meters']:
         out.append('  no readings yet (Claude: tokenatlas statusline records them; Codex: written in every rollout)')
     for m in result['meters']:
-        who = m['harness'] + (f" {terminal_safe(m['plan_type'])}" if m['plan_type'] else '') + (f" · {terminal_safe(m['account'])}" if m['account'] else '')
+        who = (m['harness'] + (f" {terminal_safe(m['plan_type'])}" if m['plan_type'] else '') + (f" · {terminal_safe(m['account'])}" if m['account'] else '')
+               + (f" · counter {m['inferred_account'] + 1}" if m.get('inferred_account') is not None else ''))
         label = f"{who} {m['window']}"
         if m['used_percent'] is None:
             out.append(f'  {label:<24} {"░" * 20}   –   {STATE_NOTE["awaiting" if m["state"] == "awaiting" else "unknown"].strip()}')
@@ -223,17 +243,19 @@ def render_text(result, tz=None):
         out.append(f"  {label:<24} {bar(m['used_percent'] / 100)} {m['used_percent']:>3.0f}%  {reset}{STATE_NOTE.get(m['state'], '')}")
     t = result['totals']
     out.append('')
-    out.append(f"Tokens seen by tokenatlas: {compact(t['total_tokens'])} in {t['requests']:,} requests · list price {_money(t['cost'], t['cost_complete'])}")
+    out.append(f"Tokens seen by tokenatlas: {('' if t['tokens_complete'] else '≥') + compact(t['total_tokens'])} in {t['requests']:,} requests · list price {_money(t['cost'], t['cost_complete'])}")
     if t['total_tokens']:
         out.append('  ' + '  '.join(f"{s} {KIND_LABEL[k]} {compact(t['tokens'][k])} ({_pct(t['token_shares'][k])})" for k, s in zip(KINDS, '▏▒▓█')))
         out.append('  ' + ''.join(s * max(0, round((t['token_shares'][k] or 0) * 40)) for k, s in zip(KINDS, '▏▒▓█')))
     out.append('')
     out.append(f"{'Harness · model':<40} {'Tokens':>8} {'Share':>6} {'List price':>12} {'Cost share':>10}")
     for h in result['harnesses']:
-        out.append(f"{h['harness']:<40} {compact(h['total_tokens']):>8} {_pct(h['token_share']):>6} {_money(h['cost'], h['cost_complete']):>12} {_pct(h['cost_share']):>10}")
-        for g in (g for g in result['models'] if g['harness'] == h['harness']):
-            name = '  ' + terminal_safe(g['model'])
-            out.append(f"{name[:40]:<40} {compact(g['total_tokens']):>8} {_pct(g['token_share']):>6} {_money(g['cost'], g['cost_complete']):>12} {_pct(g['cost_share']):>10}")
+        out.append(f"{h['harness']:<40} {_tok(h):>8} {_pct(h['token_share']):>6} {_money(h['cost'], h['cost_complete']):>12} {_pct(h['cost_share']):>10}")
+        mine = [g for g in result['models'] if g['harness'] == h['harness']]
+        clash = {m for m in (g['model'] for g in mine) if sum(x['model'] == m for x in mine) > 1}
+        for g in mine:
+            name = '  ' + terminal_safe(g['model']) + (f" ({terminal_safe(g['provider'])})" if g['model'] in clash and g.get('provider') else '')
+            out.append(f"{name[:40]:<40} {_tok(g):>8} {_pct(g['token_share']):>6} {_money(g['cost'], g['cost_complete']):>12} {_pct(g['cost_share']):>10}")
     out.extend(_threads_text(result.get('threads'), tz))
     for k in result.get('windows_skipped') or ():
         out.append(f"\nNo {k['window']} window view for {k['harness']}: {k['reason']}")
@@ -253,7 +275,7 @@ def _threads_text(view, tz, indent=''):
             label = 'unassigned (no turn owns these requests)'
         else:
             label = f"{terminal_safe(g['project'] or '?')} · {g['harness']} {str(g['session'])[:8]} · {_day(g['first_ts'], tz)}"
-        out.append(f"{indent}  {label[:58]:<58} {compact(g['total_tokens']):>8} {_pct(g['token_share']):>5}  {_money(g['cost'], g['cost_complete']):>10}")
+        out.append(f"{indent}  {label[:58]:<58} {_tok(g):>8} {_pct(g['token_share']):>5}  {_money(g['cost'], g['cost_complete']):>10}")
     if view['hidden']:
         out.append(f"{indent}  … {view['hidden']} more, {compact(view['hidden_tokens'])} tokens")
     return out
@@ -262,31 +284,37 @@ def _threads_text(view, tz, indent=''):
 def _window_text(scoped, now, tz):
     m = scoped['meter']
     t = scoped['totals']
-    head = f"{m['harness']} {m['window']} window ({_local(scoped['window']['start'], tz)} to {_local(scoped['meter']['resets_at'], tz)})"
-    out = ['', f"Inside the current {head}: {compact(t['total_tokens'])} tokens, list price {_money(t['cost'], t['cost_complete'])}"]
+    head = f"{m['harness']} {m['window']} window ({_local(scoped['window']['start'], tz)} to now{'' if m['harness'] == 'codex' else ', resets ' + _local(m['resets_at'], tz)})"
+    out = ['', f"Inside the current {head}: {('' if t['tokens_complete'] else '≥') + compact(t['total_tokens'])} tokens, list price {_money(t['cost'], t['cost_complete'])}"]
     out.extend(_threads_text(scoped.get('threads'), tz, '  '))
     return out
 
 
-def scoped_windows(records, rows, table, window, now, assigned_of, memo=None, top_threads=10):
-    """One section per (harness, window) meter: the requests of that harness since the window began, `[resets_at - length, now]`. A window with no
-    current reading (reset passed, unknown) or with more than one counter for the harness (several accounts) is listed under `skipped`, never guessed."""
-    now_t = now
+def scoped_windows(records, rows, table, window, now, assigned_of, memo=None, top_threads=10, harnesses=()):
+    """One section per harness with a meter for `window`: the requests of that harness inside the window. Claude's windows are anchored at
+    their reset (`[resets_at - length, now]`); Codex's are rolling (`[now - length, now]`, as limits._fill). Only a meter in state `current` scopes a
+    window; a harness (in `harnesses` or with a meter) without one, with an old or expired reading, or with several counters, is listed under
+    `skipped` with the reason, never guessed."""
     out, skipped = [], []
     by_scope = {}
     for m in meters(rows, now):
         if m['window'] == window:
             by_scope.setdefault(m['harness'], []).append(m)
-    for harness, ms in sorted(by_scope.items()):
+    minutes = {v: k for k, v in WINDOW_LABEL.items()}[window]
+    for harness in sorted(set(by_scope) | {h for h in harnesses if h in ('claude', 'codex')}):
+        ms = by_scope.get(harness, [])
+        if not ms:
+            skipped.append(dict(harness=harness, window=window, reason='no reading for this window'))
+            continue
         if len(ms) > 1:
             skipped.append(dict(harness=harness, window=window, reason='several counters (accounts) for this harness'))
             continue
         m = ms[0]
-        if m['state'] in ('awaiting', 'unknown') or not m['resets_at']:
-            skipped.append(dict(harness=harness, window=window, reason='no current reading: ' + m['state']))
+        if m['state'] != 'current' or not m['resets_at']:
+            skipped.append(dict(harness=harness, window=window, reason='no current reading: ' + m['state'].replace('_', ' ')))
             continue
-        start = _t(m['resets_at']) - timedelta(minutes=m['minutes'])
-        chosen = [r for r in records if r['harness'] == harness and start <= _t(r['ts']) <= now_t]
+        start = now - timedelta(minutes=minutes) if harness == 'codex' else _t(m['resets_at']) - timedelta(minutes=minutes)
+        chosen = [r for r in records if r['harness'] == harness and start <= _t(r['ts']) <= now]
         built = build(chosen, table, [], start, None, now, memo, assigned_of(chosen), top_threads)
         built['meter'] = m
         out.append(built)

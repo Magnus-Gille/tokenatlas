@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from tokenatlas.cli_contract import EXAMPLES, Parser, CLIError, NotFound, NoData, configure_json, emit, error, iso_date
+from tokenatlas.cli_contract import LOCAL as _LocalZone, EXAMPLES, Parser, CLIError, NotFound, NoData, configure_json, emit, error, iso_date
 from tokenatlas import __version__
 from tokenatlas import cloud_sync, progress, shared, statusline, usage_profiles
 from tokenatlas.terminal import terminal_safe
@@ -738,7 +738,7 @@ def _main(argv=None):
             for name in ('start','end'):
                 value=getattr(args,name)
                 if value:
-                    parsed=iso_date(value,name,(getattr(args,'timezone',None) or (__import__('tokenatlas.usage',fromlist=['x']).local_zone() if args.command=='usage' else 'UTC')))
+                    parsed=iso_date(value,name,(getattr(args,'timezone',None) or (__import__('tokenatlas.usage',fromlist=['x']).local_zone() or _LocalZone if args.command=='usage' else 'UTC')))
                     if name=='start':start=parsed
                     else:end=parsed
             if start and end and start>=end:raise ValueError('--start must precede --end')
@@ -830,7 +830,7 @@ def _main(argv=None):
                     memo={};result=_usage.build(selected,table,rows,start,end,now,memo,assign(selected),max(1,args.threads))
                     if args.window:
                         scope=_select_records(everything,None,None,args.harness,args.project)
-                        result['windows'],result['windows_skipped']=_usage.scoped_windows(scope,rows,table,args.window,now,assign,memo,max(1,args.threads))
+                        result['windows'],result['windows_skipped']=_usage.scoped_windows(scope,rows,table,args.window,now,assign,memo,max(1,args.threads),{r['harness'] for r in scope})
                 done()
                 if args.json:emit('usage',result)
                 else:print(_usage.render_text(result,ZoneInfo(args.timezone) if args.timezone else None))

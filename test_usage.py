@@ -36,6 +36,43 @@ class UsageBuildTests(unittest.TestCase):
         usage.render_text(out)
 
 
+class HonestyTests(unittest.TestCase):
+    def test_synthetic_identity_is_in_no_total_or_thread(self):
+        a, b = rec(fresh_input=100, i=1), rec(fresh_input=500, i=2)
+        b['id_synthetic'] = True
+        assigned = [('claude', 's', 't', 'own')] * 2
+        out = usage.build([a, b], pricing.load_prices(), now=NOW, assigned=assigned)
+        self.assertEqual(out['totals']['total_tokens'], 100)
+        self.assertEqual(out['totals']['synthetic_identity_requests'], 1)
+        self.assertEqual(out['threads']['rows'][0]['total_tokens'], 100)
+
+    def test_incomplete_request_makes_tokens_and_cost_lower_bounds(self):
+        r = rec(output=100, i=1)
+        r['complete'] = False
+        out = usage.build([r], pricing.load_prices(), now=NOW)
+        self.assertFalse(out['totals']['tokens_complete'])
+        self.assertFalse(out['models'][0]['cost_complete'])
+        self.assertIn('≥', usage.render_text(out, timezone.utc))
+
+    def test_group_with_no_priced_request_has_null_cost(self):
+        out = usage.build([rec(i=1, fresh_input=10), rec(model='no-such-model-xyz', i=2, fresh_input=10)], pricing.load_prices(), now=NOW)
+        free = [g for g in out['models'] if g['model'] == 'no-such-model-xyz'][0]
+        self.assertIsNone(free['cost'])
+        self.assertIsNone(free['cost_share'])
+
+    def test_same_model_through_two_providers_is_disambiguated(self):
+        out = usage.build([rec('pi', 'm', 'a', i=1, fresh_input=1), rec('pi', 'm', 'b', i=2, fresh_input=1)], pricing.load_prices(), now=NOW)
+        text = usage.render_text(out, timezone.utc)
+        self.assertIn('m (a)', text)
+        self.assertIn('m (b)', text)
+
+    def test_inferred_counter_identity_is_kept(self):
+        row = dict(harness='claude', account=None, plan_type=None, minutes=300, used_percent=1.0, inferred_account=1,
+                   resets_at='2026-12-08T15:00:00+00:00', observed_at='2026-12-08T11:55:00+00:00')
+        self.assertEqual(usage.meters([row], NOW)[0]['inferred_account'], 1)
+        self.assertIn('counter 2', usage.render_text(usage.build([], pricing.load_prices(), [row], now=NOW), timezone.utc))
+
+
 class MeterTests(unittest.TestCase):
     def row(self, **kw):
         base = dict(harness='claude', account=None, plan_type=None, minutes=300, used_percent=64.0,
@@ -99,6 +136,25 @@ class ThreadsAndWindowTests(unittest.TestCase):
         out, skipped = usage.scoped_windows(self.recs(), [row], self.table, '5h', NOW, self.assigned)
         self.assertEqual(skipped, [])
         self.assertEqual(out[0]['totals']['total_tokens'], 500)  # a (10:00), b (09:00 inclusive), c; not the week-old request
+
+    def test_codex_window_is_rolling_not_reset_anchored(self):
+        row = dict(harness='codex', account=None, plan_type='pro', minutes=300, used_percent=10.0,
+                   resets_at='2026-12-08T14:00:00+00:00', observed_at='2026-12-08T11:58:00+00:00')
+        r = rec('codex', 'gpt-6-sol', 'openai', i=9, fresh_input=70); r.update(session='c', turn_id='t', ts='2026-12-08T08:00:00+00:00')  # 07:00-12:00 trailing window
+        out, _ = usage.scoped_windows([r], [row], self.table, '5h', NOW, self.assigned)
+        self.assertEqual(out[0]['totals']['total_tokens'], 70)
+
+    def test_last_known_reading_does_not_scope_a_window(self):
+        row = dict(harness='claude', account=None, plan_type=None, minutes=300, used_percent=10.0,
+                   resets_at='2026-12-08T14:00:00+00:00', observed_at='2026-12-08T08:00:00+00:00')
+        out, skipped = usage.scoped_windows(self.recs(), [row], self.table, '5h', NOW, self.assigned)
+        self.assertEqual(out, [])
+        self.assertIn('last known', skipped[0]['reason'])
+
+    def test_requested_window_without_a_meter_row_is_reported(self):
+        out, skipped = usage.scoped_windows(self.recs(), [], self.table, '5h', NOW, self.assigned, harnesses={'claude', 'pi'})
+        self.assertEqual([k['harness'] for k in skipped], ['claude'])
+        self.assertIn('no reading', skipped[0]['reason'])
 
     def test_window_without_a_current_reading_or_with_two_counters_is_skipped(self):
         base = dict(harness='claude', account=None, plan_type=None, minutes=300, used_percent=10.0,
