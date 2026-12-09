@@ -94,7 +94,8 @@ def _prs(commands: list[str], final: str | None) -> list[str]:
             found.append("created")
         found += ["#" + n for n in _PR_MERGE.findall(text)]
     found += ["#" + n for n in _PR_REF.findall(final or "")]
-    return list(dict.fromkeys(found))[:5]
+    found = list(dict.fromkeys(found))
+    return (["created"] if "created" in found else []) + [x for x in found if x != "created"][:5]
 
 
 def _stamp(value: object) -> str | None:
@@ -121,6 +122,42 @@ def _tools(raw: dict, harness: str, names_inputs: list[tuple[object, object]]) -
     raw["act"] = counts
 
 
+_ROW_CACHE = [False, None]  # [(path, mtime_ns, size), rows] for the file read last: callers that read many turns of one transcript parse it once
+
+
+def _rows(path) -> list:
+    """The decoded rows of a transcript. Within `reading_once()` the file read last is kept, never written anywhere."""
+    if _ROW_CACHE[0] is False:  # caching off
+        return list(_json_rows(path))
+    try:
+        st = os.stat(path)
+        key = (str(path), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return list(_json_rows(path))
+    if _ROW_CACHE[0] == key:
+        return _ROW_CACHE[1]
+    rows = list(_json_rows(path))
+    _ROW_CACHE[:] = [key, rows]
+    return rows
+
+
+class reading_once:
+    """`with reading_once():` turn_context calls reuse the decoded transcript of the file they read last (one file at a time, in memory only)."""
+    _depth = 0  # nested uses share the outer cache
+
+    def __enter__(self):
+        if reading_once._depth == 0:
+            _ROW_CACHE[:] = [(), None]
+        reading_once._depth += 1
+        return self
+
+    def __exit__(self, *exc):
+        reading_once._depth -= 1
+        if reading_once._depth == 0:
+            _ROW_CACHE[:] = [False, None]
+        return False
+
+
 def _first_file(sources: object, parent_only: bool = True):
     for source in sources if isinstance(sources, (list, tuple, set)) else [sources]:
         path = local_file(source)
@@ -135,7 +172,7 @@ def _blocks(message: dict, row: dict) -> list:
 
 def _claude(sources: object, session: str, turn_id: str) -> dict | None:
     for path in _first_file(sources):
-        rows = list(_json_rows(path))
+        rows = _rows(path)
         starts = [i for i, r in enumerate(rows) if _is_genuine_user_row(r) and _first_text(r, "uuid", "id") == turn_id]
         starts = starts or [i for i, r in enumerate(rows)
                             if _is_genuine_user_row(r) and _explicit_turn_id(r, _mapping(r.get("message"))) == turn_id]
@@ -146,7 +183,9 @@ def _claude(sources: object, session: str, turn_id: str) -> dict | None:
                     if _is_genuine_user_row(rows[i]) and not rows[i].get("isSidechain")), len(rows))
         head = rows[begin]
         titles = [r.get("customTitle") for r in rows if r.get("type") == "custom-title"]
-        raw["title"], raw["title_source"] = (titles[-1], "custom-title") if titles and titles[-1] else (None, None)
+        generated = [r.get("aiTitle") for r in rows if r.get("type") == "ai-title"]  # Claude Code's own generated title (TOKEN-227)
+        raw["title"], raw["title_source"] = (titles[-1], "custom-title") if titles and titles[-1] else (
+            (generated[-1], "ai-title") if generated and isinstance(generated[-1], str) and generated[-1] else (None, None))
         body = [r for r in rows[begin + 1:end] if not r.get("isSidechain")]
         message = _mapping(head.get("message"))
         raw["inputs"] = [_strip_claude_wrappers(_blocks_text(message.get("content", head.get("content"))))]
@@ -247,7 +286,7 @@ def _codex_title(index: Path, session: str) -> str | None:
 def _codex(sources: object, session: str, turn_id: str, index: Path) -> dict | None:
     candidates = []
     for path in _first_file(sources):
-        rows = list(_json_rows(path))
+        rows = _rows(path)
         meta = next((_mapping(r.get("payload")) for r in rows if r.get("type") == "session_meta"), {})
         found = _codex_replay(rows, turn_id) or _codex_legacy(rows, turn_id)
         if found:
@@ -392,7 +431,7 @@ def _opencode(sources: object, session: str, turn_id: str) -> dict | None:
 
 def _pi(sources: object, session: str, turn_id: str) -> dict | None:
     for path in _first_file(sources):
-        rows = list(_json_rows(path))
+        rows = _rows(path)
         begin = next((i for i, r in enumerate(rows) if r.get("id") == turn_id and r.get("type", "message") == "message"
                       and _mapping(r.get("message")).get("role") == "user"), None)
         if begin is None:

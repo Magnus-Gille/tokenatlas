@@ -96,6 +96,68 @@ def threads(records, assigned, cost_of, limit=10):
     return dict(rows=shown, hidden=len(rest), hidden_tokens=sum(g['total_tokens'] for g in rest), total_threads=sum(not g['unassigned'] for g in rows))
 
 
+def enrich_threads(view, records, assigned, local=frozenset(), max_turns=15, universe=None, memo=None):
+    """Opt-in (`usage --titles`): a human title and what a thread seems to have made, read from the local logs of its `max_turns` largest turns
+    through turn_context (no network, nothing stored, only logs the history recorded as collected on this machine: `local`, as for
+    `top --keep-text`). A turn's size counts its rolled-up subagent requests; only parent requests supply a log path. Everything is a sample
+    and says so: PR numbers are references seen (a final message or merge command may only mention one), `pr_create_commands` counts `gh pr create`
+    runs whether or not they succeeded, and commit subjects are the (at most five) subjects git showed during the turn. Outcomes cover each sampled turn whole, even where a window cuts it.
+    `universe` = (records, assigned) of the whole history: a turn's parent log paths come from there, since the parent request may lie outside `records`' range.
+    `memo` is shared between calls so a turn both tables sample is read once."""
+    from tokenatlas import prompt_store, provenance, turn_context
+    by_thread = {}
+    for r, a in zip(records, assigned):
+        if a and not r.get('id_synthetic'):
+            by_thread.setdefault((a[0], a[1]), []).append((r, a))
+    memo = {} if memo is None else memo
+    if 'sources' not in memo:
+        memo['sources'] = {}
+        for r, a in zip(*(universe or (records, assigned))):
+            if a and a[2] and a[3] == 'own' and not r.get('id_synthetic'):
+                memo['sources'].setdefault((a[0], a[1], a[2]), set()).update(x for x in provenance.local_sources(r.get('sources')) if x in local)
+    with turn_context.reading_once():
+        for row in (view or {}).get('rows', ()):
+            if row['unassigned']:
+                continue
+            turns = {}
+            for r, a in by_thread.get((row['harness'], row['session']), ()):
+                if not a[2]:
+                    continue
+                t = turns.setdefault(a[2], dict(tokens=0, first=r['ts'], last=r['ts']))
+                t['tokens'] += sum((r.get('tokens') or {}).get(k) or 0 for k in KINDS)
+                t['first'], t['last'] = min(t['first'], r['ts']), max(t['last'], r['ts'])
+            chosen = sorted(turns.items(), key=lambda kv: (-kv[1]['tokens'], kv[0]))[:max_turns]
+            title, refs, creates, subjects, edits, subagents, readable, edits_seen = None, set(), 0, set(), 0, 0, 0, 0
+            for turn_id, t in sorted(chosen, key=lambda kv: kv[1]['first']):
+                key = (row['harness'], row['session'], turn_id)
+                sources = memo['sources'].get(key)
+                if not sources:
+                    continue
+                if key not in memo:
+                    memo[key] = turn_context.turn_context(row['harness'], sorted(sources), row['session'], turn_id, t['first'], t['last'])
+                ctx = memo[key]
+                if prompt_store._blank(ctx):
+                    continue  # deleted log, textless digest or unknown format: unreadable, not "did nothing"
+                readable += 1
+                title = title or ctx.get('title')
+                prs = ctx['outcomes']['prs']
+                refs.update(x.lstrip('#') for x in prs if x != 'created')
+                creates += 'created' in prs  # turns where `gh pr create` ran; a turn counts once
+                subjects.update(ctx['outcomes']['commits'])
+                act = ctx['activity']
+                if isinstance(act.get('edits'), int):
+                    edits += act['edits']
+                    edits_seen += 1
+                if isinstance(act.get('subagents'), int):
+                    subagents += act['subagents']
+            row['title'] = title
+            row['context_turns'] = dict(read=readable, sampled=len(chosen), of=len(turns))
+            row['made'] = None if not readable else dict(
+                pr_refs=sorted(refs, key=lambda x: (len(x), x)), pr_create_commands=creates, commit_subjects=len(subjects),
+                edits=edits if edits_seen else None, edits_partial=bool(edits_seen) and edits_seen < readable, subagents=subagents)
+    return view
+
+
 def build(records, table, quota_rows=(), start=None, end=None, now=None, memo=None, assigned=None, top_threads=10):
     """The usage view of `records` (already filtered to the range) with `quota_rows` as meters. `assigned` (parallel to `records`) adds the threads table."""
     now = now or datetime.now(timezone.utc)
@@ -273,12 +335,38 @@ def _threads_text(view, tz, indent=''):
     for g in view['rows']:
         if g['unassigned']:
             label = 'unassigned (no turn owns these requests)'
+        elif g.get('title'):
+            title = terminal_safe(g['title'])
+            label = f"{title[:38] + '…' if len(title) > 40 else title} · {g['harness']} · {_day(g['first_ts'], tz)}"
         else:
             label = f"{terminal_safe(g['project'] or '?')} · {g['harness']} {str(g['session'])[:8]} · {_day(g['first_ts'], tz)}"
         out.append(f"{indent}  {label[:58]:<58} {_tok(g):>8} {_pct(g['token_share']):>5}  {_money(g['cost'], g['cost_complete']):>10}")
+        out.extend(_made_text(g, indent))
     if view['hidden']:
         out.append(f"{indent}  … {view['hidden']} more, {compact(view['hidden_tokens'])} tokens")
     return out
+
+
+def _made_text(g, indent):
+    ctx = g.get('context_turns')
+    if ctx is None:
+        return []
+    if not g.get('made'):
+        return [f"{indent}      made: no readable local log"] if ctx['sampled'] else []
+    m = g['made']
+    bits = ([f"PR refs {', '.join('#' + n for n in m['pr_refs'])}"] if m['pr_refs'] else []) + (
+        [f"gh pr create run in {m['pr_create_commands']} turn{'' if m['pr_create_commands'] == 1 else 's'}"] if m['pr_create_commands'] else []) + (
+        [f"{m['commit_subjects']} commit subject{'' if m['commit_subjects'] == 1 else 's'}"] if m['commit_subjects'] else []) + (
+        [('≥' if m['edits_partial'] else '') + f"{m['edits']} edits"] if m.get('edits') else [])
+    if not bits:
+        return []
+    if ctx['read'] >= ctx['of']:
+        scope = f"in all {ctx['of']} turns"
+    elif ctx['read'] < ctx['sampled']:
+        scope = f"in {ctx['read']} readable of the {ctx['sampled']} largest turns sampled, of {ctx['of']}"
+    else:
+        scope = f"in {ctx['read']} of the {ctx['of']} turns (the largest)"
+    return [f"{indent}      seen {scope}: " + ' · '.join(bits)]
 
 
 def _window_text(scoped, now, tz):
@@ -290,7 +378,7 @@ def _window_text(scoped, now, tz):
     return out
 
 
-def scoped_windows(records, rows, table, window, now, assigned_of, memo=None, top_threads=10, harnesses=()):
+def scoped_windows(records, rows, table, window, now, assigned_of, memo=None, top_threads=10, harnesses=(), enrich=None):
     """One section per harness with a meter for `window`: the requests of that harness inside the window. Claude's windows are anchored at
     their reset (`[resets_at - length, now]`); Codex's are rolling (`[now - length, now]`, as limits._fill). Only a meter in state `current` scopes a
     window; a harness (in `harnesses` or with a meter) without one, with an old or expired reading, or with several counters, is listed under
@@ -317,5 +405,7 @@ def scoped_windows(records, rows, table, window, now, assigned_of, memo=None, to
         chosen = [r for r in records if r['harness'] == harness and start <= _t(r['ts']) <= now]
         built = build(chosen, table, [], start, None, now, memo, assigned_of(chosen), top_threads)
         built['meter'] = m
+        if enrich is not None:
+            enrich(built['threads'], chosen)  # the window's own thread rows and requests (its largest turns need not match the main table's)
         out.append(built)
     return out, skipped
