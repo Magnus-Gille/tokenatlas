@@ -1,3 +1,4 @@
+import os
 import unittest
 from datetime import datetime, timezone
 
@@ -166,12 +167,15 @@ class ThreadsAndWindowTests(unittest.TestCase):
         self.assertIn('several counters', skipped[0]['reason'])
 
 
+XJ, LJ = os.path.abspath('/x.jsonl'), os.path.abspath('/local.jsonl')  # absolute on Windows too, where '/x' has no drive
+
+
 class TitlesTests(unittest.TestCase):
-    def thread(self, local=('/x.jsonl',), sources=('/x.jsonl',), max_turns=15, ctx=None):
+    def thread(self, local=(XJ,), sources=(XJ,), max_turns=15, ctx=None):
         from unittest import mock
         a = rec(fresh_input=100, i=1); a.update(session='s1', turn_id='t1', sources=list(sources))
         b = rec(fresh_input=10, i=2); b.update(session='s1', turn_id='t2', sources=list(sources))
-        sub = rec(fresh_input=5000, i=3); sub.update(session='s1', turn_id='t2', thread_kind='subagent', sources=['/x.jsonl/subagents/a.jsonl'])
+        sub = rec(fresh_input=5000, i=3); sub.update(session='s1', turn_id='t2', thread_kind='subagent', sources=[XJ + '/subagents/a.jsonl'])
         rs = [a, b, sub]
         assigned = [('claude', 's1', 't1', 'own'), ('claude', 's1', 't2', 'own'), ('claude', 's1', 't2', 'own_subagent')]
         calls = []
@@ -219,12 +223,12 @@ class TitlesTests(unittest.TestCase):
     def test_sources_are_collected_from_every_parent_request_of_a_turn(self):
         from unittest import mock
         a = rec(fresh_input=1, i=1); a.update(session='s', turn_id='t', sources=['m-' + '0' * 32 + ':/remote.jsonl'])
-        b = rec(fresh_input=1, i=2); b.update(session='s', turn_id='t', sources=['/local.jsonl'])
+        b = rec(fresh_input=1, i=2); b.update(session='s', turn_id='t', sources=[LJ])
         view = usage.build([a, b], pricing.load_prices(), now=NOW, assigned=[('claude', 's', 't', 'own')] * 2)['threads']
         seen = []
         with mock.patch('tokenatlas.turn_context.turn_context', lambda h, src, *a, **k: seen.append(list(src)) or {'title': 'T', 'outcomes': {'prs': [], 'commits': []}, 'activity': {}, 'inputs': {'count': 1}}):
-            usage.enrich_threads(view, [a, b], [('claude', 's', 't', 'own')] * 2, frozenset({'/local.jsonl', '/remote.jsonl'}))
-        self.assertEqual(seen, [['/local.jsonl']])
+            usage.enrich_threads(view, [a, b], [('claude', 's', 't', 'own')] * 2, frozenset({LJ, '/remote.jsonl'}))
+        self.assertEqual(seen, [[LJ]])
 
     def test_an_empty_context_is_unreadable_not_zero_activity(self):
         empty = {'title': None, 'outcomes': {'prs': [], 'commits': []}, 'activity': {'shell': None, 'edits': None, 'web': None, 'subagents': None},
@@ -253,16 +257,16 @@ class TitlesTests(unittest.TestCase):
 
     def test_parent_sources_come_from_the_whole_history_and_turns_are_read_once(self):
         from unittest import mock
-        parent = rec(fresh_input=1, i=1); parent.update(session='s', turn_id='t', sources=['/local.jsonl'])
-        child = rec(fresh_input=9, i=2); child.update(session='s', turn_id='t', thread_kind='subagent', sources=['/local.jsonl/subagents/a.jsonl'])
+        parent = rec(fresh_input=1, i=1); parent.update(session='s', turn_id='t', sources=[LJ])
+        child = rec(fresh_input=9, i=2); child.update(session='s', turn_id='t', thread_kind='subagent', sources=[LJ + '/subagents/a.jsonl'])
         a_all = [('claude', 's', 't', 'own'), ('claude', 's', 't', 'own_subagent')]
         view = usage.build([child], pricing.load_prices(), now=NOW, assigned=a_all[1:])['threads']
         seen, memo = [], {}
         fake = lambda h, src, *a, **k: seen.append(list(src)) or {'title': 'T', 'outcomes': {'prs': [], 'commits': []}, 'activity': {}, 'inputs': {'count': 1}}
         with mock.patch('tokenatlas.turn_context.turn_context', fake):
             for _ in range(2):  # the main table, then a window sampling the same turn
-                usage.enrich_threads(view, [child], a_all[1:], frozenset({'/local.jsonl'}), universe=([parent, child], a_all), memo=memo)
-        self.assertEqual(seen, [['/local.jsonl']])
+                usage.enrich_threads(view, [child], a_all[1:], frozenset({LJ}), universe=([parent, child], a_all), memo=memo)
+        self.assertEqual(seen, [[LJ]])
 
     def test_label_names_unreadable_turns_among_the_sampled(self):
         view, _ = self.thread(ctx=lambda t: {'title': None, 'outcomes': {'prs': ['1'], 'commits': []}, 'inputs': {'count': 1}, 'activity': {}} if t == 't1' else
