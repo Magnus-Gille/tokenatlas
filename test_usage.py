@@ -68,5 +68,47 @@ class MeterTests(unittest.TestCase):
         self.assertEqual(usage.meters([self.row(minutes=10080)], NOW)[0]['window'], '7d')
 
 
+class ThreadsAndWindowTests(unittest.TestCase):
+    def setUp(self):
+        self.table = pricing.load_prices()
+
+    def recs(self):
+        a = rec(fresh_input=100, i=1); a.update(session='s1', turn_id='t1')
+        b = rec(fresh_input=300, i=2); b.update(session='s2', turn_id='t2', ts='2026-12-08T09:00:00+00:00')
+        c = rec(fresh_input=100, i=3); c.update(session='s3', turn_id=None)
+        old = rec(fresh_input=999, i=4); old.update(session='s1', turn_id='t1', ts='2026-12-01T09:00:00+00:00')
+        return [a, b, c, old]
+
+    def assigned(self, rs):
+        return [(r['harness'], r['session'], r['turn_id'], 'own') if r.get('turn_id') else None for r in rs]
+
+    def test_thread_shares_add_up_with_unassigned_row(self):
+        rs = self.recs()[:3]
+        out = usage.build(rs, self.table, now=NOW, assigned=self.assigned(rs), top_threads=2)
+        view = out['threads']
+        self.assertEqual([g['session'] for g in view['rows']], ['s2', 's1'])
+        self.assertEqual(view['hidden'], 1)
+        self.assertEqual(view['total_threads'], 2)
+        full = usage.build(rs, self.table, now=NOW, assigned=self.assigned(rs))['threads']
+        self.assertAlmostEqual(sum(g['token_share'] for g in full['rows']), 1.0)
+        self.assertTrue(any(g['unassigned'] for g in full['rows']))
+
+    def test_window_counts_only_requests_since_the_window_began(self):
+        row = dict(harness='claude', account=None, plan_type=None, minutes=300, used_percent=10.0,
+                   resets_at='2026-12-08T14:00:00+00:00', observed_at='2026-12-08T11:58:00+00:00')  # began 09:00
+        out, skipped = usage.scoped_windows(self.recs(), [row], self.table, '5h', NOW, self.assigned)
+        self.assertEqual(skipped, [])
+        self.assertEqual(out[0]['totals']['total_tokens'], 500)  # a (10:00), b (09:00 inclusive), c; not the week-old request
+
+    def test_window_without_a_current_reading_or_with_two_counters_is_skipped(self):
+        base = dict(harness='claude', account=None, plan_type=None, minutes=300, used_percent=10.0,
+                    resets_at='2026-12-08T14:00:00+00:00', observed_at='2026-12-08T11:58:00+00:00')
+        out, skipped = usage.scoped_windows(self.recs(), [dict(base, resets_at='2026-12-08T11:00:00+00:00')], self.table, '5h', NOW, self.assigned)
+        self.assertEqual((out, skipped[0]['harness']), ([], 'claude'))
+        out, skipped = usage.scoped_windows(self.recs(), [base, dict(base, account='other')], self.table, '5h', NOW, self.assigned)
+        self.assertEqual(out, [])
+        self.assertIn('several counters', skipped[0]['reason'])
+
+
 if __name__ == '__main__':
     unittest.main()

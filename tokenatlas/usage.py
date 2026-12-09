@@ -49,8 +49,42 @@ def meters(rows, now):
     return out
 
 
-def build(records, table, quota_rows=(), start=None, end=None, now=None, memo=None):
-    """The usage view of `records` (already filtered to the range) with `quota_rows` as meters."""
+def threads(records, assigned, cost_of, limit=10):
+    """Root threads by tokens. `assigned` is parallel to `records` (prompts.assign_prompts): a request is counted on its root session, a
+    subagent's on its parent's. Requests no turn owns go to one `unassigned` row, so the shares always add up to the whole."""
+    groups, total = {}, 0
+    cost_total = 0.0
+    for r, a in zip(records, assigned):
+        key = (a[0], a[1]) if a else None
+        g = groups.setdefault(key, dict(harness=a[0] if a else None, session=a[1] if a else None, unassigned=a is None, requests=0, total_tokens=0,
+                                        cost=0.0, unpriced_requests=0, first_ts=r['ts'], last_ts=r['ts'], models=set(), project=None))
+        n = sum((r.get('tokens') or {}).get(k) or 0 for k in KINDS)
+        g['requests'] += 1
+        g['total_tokens'] += n
+        total += n
+        c = cost_of(r)
+        if c is None:
+            g['unpriced_requests'] += 1
+        else:
+            g['cost'] += c
+            cost_total += c
+        g['first_ts'], g['last_ts'] = min(g['first_ts'], r['ts']), max(g['last_ts'], r['ts'])
+        g['models'].add(r.get('model') or 'unknown')
+        if g['project'] is None and r.get('thread_kind') != 'subagent':
+            g['project'] = r.get('project_label') or r.get('project_id')
+    rows = sorted(groups.values(), key=lambda g: (-g['total_tokens'], g['unassigned'], str(g['session'])))
+    for g in rows:
+        g['models'] = sorted(g['models'])
+        g['cost_complete'] = g['unpriced_requests'] == 0
+        g['token_share'] = _share(g['total_tokens'], total)
+        g['cost_share'] = _share(g['cost'], cost_total)
+    shown = rows[:limit]
+    rest = rows[limit:]
+    return dict(rows=shown, hidden=len(rest), hidden_tokens=sum(g['total_tokens'] for g in rest), total_threads=sum(not g['unassigned'] for g in rows))
+
+
+def build(records, table, quota_rows=(), start=None, end=None, now=None, memo=None, assigned=None, top_threads=10):
+    """The usage view of `records` (already filtered to the range) with `quota_rows` as meters. `assigned` (parallel to `records`) adds the threads table."""
     now = now or datetime.now(timezone.utc)
     cost_of = insights.memo_cost(table, memo if memo is not None else {})
     kinds = dict.fromkeys(KINDS, 0)
@@ -95,7 +129,9 @@ def build(records, table, quota_rows=(), start=None, end=None, now=None, memo=No
         h['token_share'] = _share(h['total_tokens'], total)
         h['cost_share'] = _share(h['cost'], cost)
         h['cost_complete'] = h['unpriced_requests'] == 0
+    thread_view = threads(records, assigned, cost_of, top_threads) if assigned is not None else None
     return dict(
+        threads=thread_view,
         window=dict(start=start.isoformat() if start else None, end=end.isoformat() if end else None, now=now.isoformat()),
         meters=meters(quota_rows, now),
         totals=dict(requests=len(records), total_tokens=total, tokens=kinds, token_shares={k: _share(v, total) for k, v in kinds.items()},
@@ -198,6 +234,60 @@ def render_text(result, tz=None):
         for g in (g for g in result['models'] if g['harness'] == h['harness']):
             name = '  ' + terminal_safe(g['model'])
             out.append(f"{name[:40]:<40} {compact(g['total_tokens']):>8} {_pct(g['token_share']):>6} {_money(g['cost'], g['cost_complete']):>12} {_pct(g['cost_share']):>10}")
+    out.extend(_threads_text(result.get('threads'), tz))
+    for k in result.get('windows_skipped') or ():
+        out.append(f"\nNo {k['window']} window view for {k['harness']}: {k['reason']}")
+    for scoped in result.get('windows') or ():
+        out.extend(_window_text(scoped, now, tz))
     out.append('')
     out.extend(result['notes'])
     return '\n'.join(out)
+
+
+def _threads_text(view, tz, indent=''):
+    if not view or not view['rows']:
+        return []
+    out = ['', f"{indent}Threads using the most (share of the tokens tokenatlas saw in this range)"]
+    for g in view['rows']:
+        if g['unassigned']:
+            label = 'unassigned (no turn owns these requests)'
+        else:
+            label = f"{terminal_safe(g['project'] or '?')} · {g['harness']} {str(g['session'])[:8]} · {_day(g['first_ts'], tz)}"
+        out.append(f"{indent}  {label[:58]:<58} {compact(g['total_tokens']):>8} {_pct(g['token_share']):>5}  {_money(g['cost'], g['cost_complete']):>10}")
+    if view['hidden']:
+        out.append(f"{indent}  … {view['hidden']} more, {compact(view['hidden_tokens'])} tokens")
+    return out
+
+
+def _window_text(scoped, now, tz):
+    m = scoped['meter']
+    t = scoped['totals']
+    head = f"{m['harness']} {m['window']} window ({_local(scoped['window']['start'], tz)} to {_local(scoped['meter']['resets_at'], tz)})"
+    out = ['', f"Inside the current {head}: {compact(t['total_tokens'])} tokens, list price {_money(t['cost'], t['cost_complete'])}"]
+    out.extend(_threads_text(scoped.get('threads'), tz, '  '))
+    return out
+
+
+def scoped_windows(records, rows, table, window, now, assigned_of, memo=None, top_threads=10):
+    """One section per (harness, window) meter: the requests of that harness since the window began, `[resets_at - length, now]`. A window with no
+    current reading (reset passed, unknown) or with more than one counter for the harness (several accounts) is listed under `skipped`, never guessed."""
+    now_t = now
+    out, skipped = [], []
+    by_scope = {}
+    for m in meters(rows, now):
+        if m['window'] == window:
+            by_scope.setdefault(m['harness'], []).append(m)
+    for harness, ms in sorted(by_scope.items()):
+        if len(ms) > 1:
+            skipped.append(dict(harness=harness, window=window, reason='several counters (accounts) for this harness'))
+            continue
+        m = ms[0]
+        if m['state'] in ('awaiting', 'unknown') or not m['resets_at']:
+            skipped.append(dict(harness=harness, window=window, reason='no current reading: ' + m['state']))
+            continue
+        start = _t(m['resets_at']) - timedelta(minutes=m['minutes'])
+        chosen = [r for r in records if r['harness'] == harness and start <= _t(r['ts']) <= now_t]
+        built = build(chosen, table, [], start, None, now, memo, assigned_of(chosen), top_threads)
+        built['meter'] = m
+        out.append(built)
+    return out, skipped

@@ -6,7 +6,7 @@ All notable changes to this project are documented in this file. The project fol
 
 ### Added
 
-- `tokenatlas usage` (TOKEN-224, first part of TOKEN-223): one glance with plan meters and reset times (Claude and Codex; stale, expired or missing readings are labelled, never 0% or 100%), the token mix (input, cache write, cache read, output) and tokens, list price and share by harness and model, for `--days` (default 7), `--start/--end`, `--harness`, `--project`. `--json` schema `tokenatlas.usage/1`. Shares are of what tokenatlas saw, not of the vendor's meter.
+- `tokenatlas usage` (TOKEN-224, first part of TOKEN-223): one glance with plan meters and reset times (Claude and Codex; stale, expired or missing readings are labelled, never 0% or 100%), the token mix (input, cache write, cache read, output) and tokens, list price and share by harness and model, for `--days` (default 7), `--start/--end`, `--harness`, `--project`. `--json` schema `tokenatlas.usage/1`. Shares are of what tokenatlas saw, not of the vendor's meter. It also lists the threads using the most (`--threads N`, per root session, subagents rolled up, an `unassigned` row so shares add up) and, with `--window 5h|7d`, what ran inside the current vendor window per harness (TOKEN-225); a window without a current reading, or with several accounts' counters, is listed as skipped, never guessed.
 - `tokenatlas top` text output labels a turn that rolls up child sessions over a day or more (`spans N days, includes M child requests from K subagents`, TOKEN-220). Accounting is unchanged; `top --json` gains the additive per-prompt fields `rolled_up_requests` and `rolled_up_subagents`.
 
 ### Fixed
