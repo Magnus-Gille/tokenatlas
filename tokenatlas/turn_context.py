@@ -94,7 +94,8 @@ def _prs(commands: list[str], final: str | None) -> list[str]:
             found.append("created")
         found += ["#" + n for n in _PR_MERGE.findall(text)]
     found += ["#" + n for n in _PR_REF.findall(final or "")]
-    return list(dict.fromkeys(found))[:5]
+    found = list(dict.fromkeys(found))
+    return (["created"] if "created" in found else []) + [x for x in found if x != "created"][:5]
 
 
 def _stamp(value: object) -> str | None:
@@ -142,12 +143,18 @@ def _rows(path) -> list:
 
 class reading_once:
     """`with reading_once():` turn_context calls reuse the decoded transcript of the file they read last (one file at a time, in memory only)."""
+    _depth = 0  # nested uses share the outer cache
+
     def __enter__(self):
-        _ROW_CACHE[:] = [(), None]
+        if reading_once._depth == 0:
+            _ROW_CACHE[:] = [(), None]
+        reading_once._depth += 1
         return self
 
     def __exit__(self, *exc):
-        _ROW_CACHE[:] = [False, None]
+        reading_once._depth -= 1
+        if reading_once._depth == 0:
+            _ROW_CACHE[:] = [False, None]
         return False
 
 

@@ -200,7 +200,7 @@ class TitlesTests(unittest.TestCase):
         text = self.render(view)
         self.assertIn('Fix the bug', text)
         self.assertIn('PR refs #240', text)
-        self.assertIn('gh pr create run 1x', text)
+        self.assertIn('gh pr create run in 1 turn', text)
         self.assertIn('2 commit subjects', text)
         self.assertNotIn('made: PR', text)
 
@@ -250,6 +250,24 @@ class TitlesTests(unittest.TestCase):
         out, _ = usage.scoped_windows([r], [row], pricing.load_prices(), '5h', NOW, lambda rs: [('claude', 'w', 't', 'own')] * len(rs),
                                       enrich=lambda view, rs: seen.append((view['rows'][0]['session'], len(rs))))
         self.assertEqual(seen, [('w', 1)])
+
+    def test_parent_sources_come_from_the_whole_history_and_turns_are_read_once(self):
+        from unittest import mock
+        parent = rec(fresh_input=1, i=1); parent.update(session='s', turn_id='t', sources=['/local.jsonl'])
+        child = rec(fresh_input=9, i=2); child.update(session='s', turn_id='t', thread_kind='subagent', sources=['/local.jsonl/subagents/a.jsonl'])
+        a_all = [('claude', 's', 't', 'own'), ('claude', 's', 't', 'own_subagent')]
+        view = usage.build([child], pricing.load_prices(), now=NOW, assigned=a_all[1:])['threads']
+        seen, memo = [], {}
+        fake = lambda h, src, *a, **k: seen.append(list(src)) or {'title': 'T', 'outcomes': {'prs': [], 'commits': []}, 'activity': {}, 'inputs': {'count': 1}}
+        with mock.patch('tokenatlas.turn_context.turn_context', fake):
+            for _ in range(2):  # the main table, then a window sampling the same turn
+                usage.enrich_threads(view, [child], a_all[1:], frozenset({'/local.jsonl'}), universe=([parent, child], a_all), memo=memo)
+        self.assertEqual(seen, [['/local.jsonl']])
+
+    def test_label_names_unreadable_turns_among_the_sampled(self):
+        view, _ = self.thread(ctx=lambda t: {'title': None, 'outcomes': {'prs': ['1'], 'commits': []}, 'inputs': {'count': 1}, 'activity': {}} if t == 't1' else
+                              {'title': None, 'outcomes': {'prs': [], 'commits': []}, 'activity': {'shell': None, 'edits': None, 'web': None, 'subagents': None}, 'inputs': {'count': None}})
+        self.assertIn('in 1 readable of the 2 largest turns sampled, of 2', self.render(view))
 
     def test_unassigned_row_is_left_alone(self):
         view = usage.build([rec(fresh_input=1, i=1)], pricing.load_prices(), now=NOW, assigned=[None])['threads']
