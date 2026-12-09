@@ -22,6 +22,7 @@ const file = path.resolve(process.argv[2]);
   assert.ok(Math.abs(all.widths.reduce((a, b) => a + b, 0) - 100) < 0.01, 'segments add up to the four kinds');
   assert.match(all.label, /Input|Cache/);
   assert.match(all.head, /Token mix/);
+  assert.equal(await page.locator('#mix-legend li').count(), all.widths.length, 'one legend entry per segment');
   const rows = await page.locator('#ranking .rank-row .line').evaluateAll(n => n.map(x => x.textContent));
   assert.ok(rows.length > 0);
   assert.ok(rows.every(t => /\d%$/.test(t)), 'every ranking row shows its share: ' + rows.join(' | '));
