@@ -7,10 +7,10 @@ const playwright = require(process.env.PLAYWRIGHT_MODULE || '/usr/local/lib/node
 const zlib = require('node:zlib');
 const L = {
   sv: {lang:'sv', locale:'sv-SE', h1:'Tokenanvändning', prompts:'Dyraste turerna', inputs:'Inmatningar', labels:['Titel','Första inmatningen','Plats','Slutrapport','Aktivitet','PR:er','Commits'], activity:'1 842 shell · 1 redigering · 21 webb', total:'Totalt', totalRe:/^Totalt( \(minst\))?$/, atLeast:/ \(minst\)$/,
-    note:/^[\d\s\u00a0\u202f]+ anrop · [\d\s\u00a0\u202f]+ (?:sessioner|session)$/, cache:/^(—|\d+,\d % av all input)$/, selection:/ anrop · /, reasoning:/^varav reasoning |^inkl\. reasoning$/,
+    note:/^[\d\s\u00a0\u202f]+ anrop · [\d\s\u00a0\u202f]+ (?:sessioner|session)$/, cache:/^(—|\d+,\d % av input-tokens \(inkl\. cache\))$/, selection:/ anrop · /, reasoning:/^varav reasoning |^inkl\. reasoning$/,
     unknown:'Okänt', short:['43,8 mdr','136,5 milj.',(12345).toLocaleString('sv-SE')], money:['$9,00','≥$3,00','$0,60','n/a'], credit:'≈ 15,0 krediter', creditFact:'≈ 15,0 krediter', toggleLabel:'Språk'},
   en: {lang:'en', locale:'en-US', h1:'Token usage', prompts:'Costliest turns', inputs:'Inputs', labels:['Title','Initiating input','Place','Final message','Activity','PRs','Commits'], activity:'1,842 shell · 1 edit · 21 web', total:'Total', totalRe:/^Total( \(at least\))?$/, atLeast:/ \(at least\)$/,
-    note:/^[\d,]+ requests? · [\d,]+ sessions?$/, cache:/^(—|\d+\.\d% of all input)$/, selection:/ requests · /, reasoning:/^of which reasoning |^incl\. reasoning$/,
+    note:/^[\d,]+ requests? · [\d,]+ sessions?$/, cache:/^(—|\d+\.\d% of input tokens \(incl\. cache\))$/, selection:/ requests · /, reasoning:/^of which reasoning |^incl\. reasoning$/,
     unknown:'Unknown', short:['43.8B','136.5M','12.3K'], money:['$9.00','≥$3.00','$0.60','n/a'], credit:'≈ 15.0 credits', creditFact:'≈ 15.0 credits', toggleLabel:'Language'},
 };
 // Cost facts card (fixed fixture clock 2026-09-20): window texts, provenance badges and the figures of both windows.

@@ -95,7 +95,7 @@ jobs:
           python -m unittest test_efficiency_integration.SurfaceParity -v
           node test_efficiency_browser.cjs "${{ runner.temp }}/tokenatlas-smoke.html"
           node test_subscriptions_browser.cjs "${{ runner.temp }}/tokenatlas-smoke.html"
-          node test_mix_browser.cjs "${{ runner.temp }}/tokenatlas-smoke.html"
+          node test_mix_browser.cjs "${{ runner.temp }}/tokenatlas-smoke.html" "${{ runner.temp }}/tokenatlas-prompts.html"
           node test_view_browser.cjs
           python scripts/plans_fixture.py "${{ runner.temp }}/tokenatlas-plans.html"
           node test_plans_browser.cjs "${{ runner.temp }}/tokenatlas-plans.html"
