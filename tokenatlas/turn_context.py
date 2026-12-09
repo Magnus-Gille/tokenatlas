@@ -146,7 +146,9 @@ def _claude(sources: object, session: str, turn_id: str) -> dict | None:
                     if _is_genuine_user_row(rows[i]) and not rows[i].get("isSidechain")), len(rows))
         head = rows[begin]
         titles = [r.get("customTitle") for r in rows if r.get("type") == "custom-title"]
-        raw["title"], raw["title_source"] = (titles[-1], "custom-title") if titles and titles[-1] else (None, None)
+        generated = [r.get("aiTitle") for r in rows if r.get("type") == "ai-title"]  # Claude Code's own generated title (TOKEN-227)
+        raw["title"], raw["title_source"] = (titles[-1], "custom-title") if titles and titles[-1] else (
+            (generated[-1], "ai-title") if generated and isinstance(generated[-1], str) and generated[-1] else (None, None))
         body = [r for r in rows[begin + 1:end] if not r.get("isSidechain")]
         message = _mapping(head.get("message"))
         raw["inputs"] = [_strip_claude_wrappers(_blocks_text(message.get("content", head.get("content"))))]

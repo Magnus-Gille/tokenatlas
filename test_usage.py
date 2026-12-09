@@ -166,5 +166,38 @@ class ThreadsAndWindowTests(unittest.TestCase):
         self.assertIn('several counters', skipped[0]['reason'])
 
 
+class TitlesTests(unittest.TestCase):
+    def test_enrich_reads_title_and_outcomes_from_turn_context(self):
+        from unittest import mock
+        a = rec(fresh_input=100, i=1); a.update(session='s1', turn_id='t1', sources=['/x.jsonl'])
+        b = rec(fresh_input=900, i=2); b.update(session='s1', turn_id='t2', sources=['/x.jsonl'])
+        sub = rec(fresh_input=50, i=3); sub.update(session='s1', turn_id='t2', thread_kind='subagent')
+        rs = [a, b, sub]
+        assigned = [('claude', 's1', 't1', 'own'), ('claude', 's1', 't2', 'own'), ('claude', 's1', 't2', 'own_subagent')]
+        calls = []
+
+        def fake(harness, sources, session, turn_id, start=None, end=None, **kw):
+            calls.append(turn_id)
+            return {'title': 'Fix the bug' if turn_id == 't1' else None, 'outcomes': {'prs': ['created', '240'] if turn_id == 't2' else [], 'commits': ['abc']},
+                    'activity': {'edits': 3, 'subagents': 1}}
+        view = usage.build(rs, pricing.load_prices(), now=NOW, assigned=assigned)['threads']
+        with mock.patch('tokenatlas.turn_context.turn_context', fake):
+            usage.enrich_threads(view, rs, assigned)
+        row = view['rows'][0]
+        self.assertEqual(row['title'], 'Fix the bug')
+        self.assertEqual(row['made'], dict(prs=['240', 'created'], commits=1, edits=6, subagents=2))
+        self.assertEqual(sorted(calls), ['t1', 't2'], 'only a turn\'s own parent requests are read')
+        text = usage.render_text(dict(window=dict(start=None, end=None, now=NOW.isoformat()), meters=[], totals=usage.build(rs, pricing.load_prices(), now=NOW)['totals'],
+                                      harnesses=[], models=[], notes=[], threads=view), timezone.utc)
+        self.assertIn('Fix the bug', text)
+        self.assertIn('PR #240', text)
+        self.assertIn('PR created', text)
+
+    def test_unassigned_row_is_left_alone(self):
+        view = usage.build([rec(fresh_input=1, i=1)], pricing.load_prices(), now=NOW, assigned=[None])['threads']
+        usage.enrich_threads(view, [rec(fresh_input=1, i=1)], [None])
+        self.assertNotIn('title', view['rows'][0])
+
+
 if __name__ == '__main__':
     unittest.main()

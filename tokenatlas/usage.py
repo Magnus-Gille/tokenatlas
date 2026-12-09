@@ -96,6 +96,44 @@ def threads(records, assigned, cost_of, limit=10):
     return dict(rows=shown, hidden=len(rest), hidden_tokens=sum(g['total_tokens'] for g in rest), total_threads=sum(not g['unassigned'] for g in rows))
 
 
+def enrich_threads(view, records, assigned, max_turns=15):
+    """Opt-in (`usage --titles`): a human title and what a thread made (pull requests, commits, edits), read from the local logs of its
+    `max_turns` largest turns through turn_context (no network, nothing stored). Titles are the user's own text; the result is only printed, never
+    kept in the history. A thread without readable local logs (a cloud digest, a removed file) simply gets none."""
+    from tokenatlas import turn_context
+    by_thread = {}
+    for r, a in zip(records, assigned):
+        if a and not r.get('id_synthetic'):
+            by_thread.setdefault((a[0], a[1]), []).append((r, a))
+    for row in (view or {}).get('rows', ()):
+        if row['unassigned']:
+            continue
+        turns = {}
+        for r, a in by_thread.get((row['harness'], row['session']), ()):
+            if a[3] != 'own' or not a[2]:
+                continue  # a turn's own parent requests carry its log path; rolled-up subagent requests do not
+            t = turns.setdefault(a[2], dict(tokens=0, first=r['ts'], last=r['ts'], sources=r.get('sources')))
+            t['tokens'] += sum((r.get('tokens') or {}).get(k) or 0 for k in KINDS)
+            t['first'], t['last'] = min(t['first'], r['ts']), max(t['last'], r['ts'])
+        chosen = sorted(turns.items(), key=lambda kv: -kv[1]['tokens'])[:max_turns]
+        title, prs, commits, edits, subagents, seen_edits = None, set(), set(), 0, 0, False
+        for turn_id, t in sorted(chosen, key=lambda kv: kv[1]['first']):
+            ctx = turn_context.turn_context(row['harness'], t['sources'], row['session'], turn_id, t['first'], t['last'])
+            title = title or ctx.get('title')
+            prs.update(ctx['outcomes']['prs'])
+            commits.update(ctx['outcomes']['commits'])
+            act = ctx['activity']
+            if isinstance(act.get('edits'), int):
+                edits += act['edits']
+                seen_edits = True
+            if isinstance(act.get('subagents'), int):
+                subagents += act['subagents']
+        row['title'] = title
+        row['made'] = dict(prs=sorted(prs, key=lambda x: (len(str(x)), str(x))), commits=len(commits), edits=edits if seen_edits else None, subagents=subagents)
+        row['context_turns'] = dict(read=len(chosen), of=len(turns))
+    return view
+
+
 def build(records, table, quota_rows=(), start=None, end=None, now=None, memo=None, assigned=None, top_threads=10):
     """The usage view of `records` (already filtered to the range) with `quota_rows` as meters. `assigned` (parallel to `records`) adds the threads table."""
     now = now or datetime.now(timezone.utc)
@@ -273,9 +311,19 @@ def _threads_text(view, tz, indent=''):
     for g in view['rows']:
         if g['unassigned']:
             label = 'unassigned (no turn owns these requests)'
+        elif g.get('title'):
+            label = f"{terminal_safe(g['title'])} · {g['harness']} · {_day(g['first_ts'], tz)}"
         else:
             label = f"{terminal_safe(g['project'] or '?')} · {g['harness']} {str(g['session'])[:8]} · {_day(g['first_ts'], tz)}"
         out.append(f"{indent}  {label[:58]:<58} {_tok(g):>8} {_pct(g['token_share']):>5}  {_money(g['cost'], g['cost_complete']):>10}")
+        made = g.get('made')
+        if made:
+            nums = [str(n).lstrip('#') for n in made['prs'] if str(n).lstrip('#').isdigit()]
+            bits = (['PR ' + ', '.join('#' + n for n in nums)] if nums else []) + (['PR created'] if 'created' in made['prs'] else []) + (
+                [f"{made['commits']} commits"] if made['commits'] else []) + ([f"{made['edits']} edits"] if made.get('edits') else [])
+            if bits:
+                ctx = g['context_turns']
+                out.append(f"{indent}      made: " + ' · '.join(bits) + ('' if ctx['read'] == ctx['of'] else f" (from the {ctx['read']} largest of {ctx['of']} turns)"))
     if view['hidden']:
         out.append(f"{indent}  … {view['hidden']} more, {compact(view['hidden_tokens'])} tokens")
     return out

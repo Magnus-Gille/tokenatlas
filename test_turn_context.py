@@ -65,6 +65,13 @@ class ClaudeTests(TmpCase):
         self.assertEqual(got["outcomes"]["prs"], ["created", "#45", "#46"])
         self.assertEqual(turn_context("claude", [str(path)], "s1", "u2")["final"], "other")
 
+    def test_generated_title_is_used_when_there_is_no_custom_title(self):
+        path = write_jsonl(self.tmp / "s1.jsonl", [{"type": "ai-title", "aiTitle": "Generated title"}, claude_row("u1", "user", "hi")])
+        got = turn_context("claude", [str(path)], "s1", "u1")
+        self.assertEqual((got["title"], got["title_source"]), ("Generated title", "ai-title"))
+        both = write_jsonl(self.tmp / "s2.jsonl", [{"type": "ai-title", "aiTitle": "Generated"}, {"type": "custom-title", "customTitle": "Mine"}, claude_row("u1", "user", "hi")])
+        self.assertEqual(turn_context("claude", [str(both)], "s2", "u1")["title"], "Mine")
+
     def test_sparse_and_unreadable(self):
         path = write_jsonl(self.tmp / "s1.jsonl", [claude_row("u1", "user", "hi")])
         got = turn_context("claude", [str(path)], "s1", "u1")
