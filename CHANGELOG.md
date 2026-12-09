@@ -12,6 +12,7 @@ All notable changes to this project are documented in this file. The project fol
 
 ### Fixed
 
+- `tokenatlas quota show` no longer goes silent after `Read history`: the automatic budgets, the `--used` comparison and the budget cap check each show a progress line with elapsed time.
 - Remote sync back-off (Codex and Fable review of #207): state is kept per destination database and bound to the host behind the tag; a host without tokenatlas no longer counts as a successful sync; a `collect` time-limit stop is recorded as a timeout of the active host while a cancellation records nothing; one out-of-range timestamp no longer breaks `doctor` or the report; `backing_off` honours `TOKENATLAS_BACKOFF_MAX`; `TOKENATLAS_FORCE_SYNC` must be exactly `1`; a never-synced host shows `never`; shared reports are no longer rebuilt for host failures they do not show.
 - A new forked Codex session is counted on itself, not on its parent (TOKEN-221): a fork rollout also holds a copy of the parent's `session_meta`, which used to win. Forks already recorded in the history stay as they were; see `docs/history-accounting.md`.
 - Cache spend: the TTL card states its coverage and qualifies equal amounts, and the section stays visible when only one of the two windows has data (Codex review of #203 and #188).

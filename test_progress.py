@@ -256,6 +256,12 @@ class Cli(unittest.TestCase):
         self.assertIn('Report: ', proc.stderr)
         self.assertEqual(json.loads(proc.stdout)['observations'], 1)
 
+    def test_quota_show_names_every_slow_phase_after_reading_the_history(self):
+        proc = run(self.db, 'quota', 'show', '--used', '40%', '--at', '2026-09-10T11:00:00Z', '--resets', '2026-09-12T00:00:00Z', progress='1')
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for label in ('Read history', 'Automatic budgets', 'Compare with your reading'):
+            self.assertIn(f'{label} done', proc.stderr)
+
     def test_statusline_and_doctor_show_no_progress(self):
         for argv in (('doctor',), ('statusline',)):
             self.assertNotIn('...', run(self.db, *argv, progress='1').stderr)
