@@ -48,10 +48,13 @@ def error(command, exc, json_mode):
     return status
 
 
+LOCAL = object()  # sentinel: naive dates take the platform's local UTC offset for that very date (DST-correct without an IANA key)
+
+
 def iso_date(text, name, timezone='UTC'):
     try:
         value = datetime.fromisoformat(text.replace('Z', '+00:00'))
-        return value if value.tzinfo else value.replace(tzinfo=ZoneInfo(timezone))
+        return value if value.tzinfo else (value.replace(tzinfo=ZoneInfo(timezone)) if isinstance(timezone, str) else value.astimezone() if timezone is LOCAL else value.replace(tzinfo=timezone))
     except ValueError as exc:
         raise CLIError(f'--{name}: dates are ISO 8601, e.g. 2026-10-03 or 2026-10-03T14:00; optionally add Z or an offset.',
                        hint=f'Use --{name} 2026-10-03T14:00Z for UTC; without an offset the command timezone is used.') from exc
@@ -71,6 +74,7 @@ EXAMPLES = {
     'top': 'tokenatlas top -n 1 --start 2026-10-03 --end 2026-10-04 --json',
     'cache': 'tokenatlas cache --days 30\n  tokenatlas cache --json --top 5',
     'insights': 'tokenatlas insights --days 7 --json\n  tokenatlas insights --start 2026-10-03 --end 2026-10-04 --json',
+    'usage': 'tokenatlas usage\n  tokenatlas usage --days 30 --harness codex --json',
     'overhead': 'tokenatlas overhead --refresh --json',
     'collect': 'tokenatlas collect --no-report --json',
     'schedule': 'tokenatlas schedule --status --json\n  tokenatlas schedule --every 30m --dry-run --json',

@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from tokenatlas.cli_contract import EXAMPLES, Parser, CLIError, NotFound, NoData, configure_json, emit, error, iso_date
+from tokenatlas.cli_contract import LOCAL as _LocalZone, EXAMPLES, Parser, CLIError, NotFound, NoData, configure_json, emit, error, iso_date
 from tokenatlas import __version__
 from tokenatlas import cloud_sync, progress, shared, statusline, usage_profiles
 from tokenatlas.terminal import terminal_safe
@@ -554,6 +554,16 @@ def _main(argv=None):
     top.add_argument('--keep-text',action='store_true',help='Store the text and context of the current global top -n turns in top-prompts.json next to the history (0600).')
     top.add_argument('--forget-text',action='store_true',help='Delete the stored prompt text.')
     top.add_argument('--with-text',action='store_true',help='With --json: include stored text and turn context.')
+    usage=commands.add_parser('usage',help='One glance: plan meters with reset times, the token mix (input/output/cache) and tokens and list price by harness and model, for a date range.')
+    usage.add_argument('--days',type=int,help='Only the last N days (default 7).')
+    usage.add_argument('--start',help='Inclusive ISO 8601 date/time; no offset uses --timezone.')
+    usage.add_argument('--end',help='Exclusive ISO 8601 date/time; no offset uses --timezone.')
+    usage.add_argument('--window',choices=('5h','7d'),help='Also show, per harness, what ran inside the current vendor window (reset time minus its length, until now).')
+    usage.add_argument('--threads',type=int,default=10,help='How many threads to list (largest first).')
+    usage.add_argument('--harness',choices=('claude','codex','pi','opencode'))
+    usage.add_argument('--project',help='A project: its id, a saved directory or its label.')
+    usage.add_argument('--timezone',help='IANA timezone for dates and reset times (default: this machine\'s).')
+    usage.add_argument('--prices',type=Path,help='Price table JSON; default the packaged price table.')
     cache=commands.add_parser('cache',help='Explain cache spend: full re-caches by cause (idle gap, model switch, ...), the resume tax per session and a 5-minute versus 1-hour TTL what-if (Claude; list-price estimates).')
     cache.add_argument('--days',type=int,help='Only the last N days (default: all history).')
     cache.add_argument('--start',help='Inclusive ISO 8601 date/time; no offset uses the command timezone (UTC).')
@@ -696,7 +706,7 @@ def _main(argv=None):
                     data=usage_profiles.save(args.db,data)
         except (OSError,ValueError) as exc:raise
         emit(args.command,data);return 0
-    slow=args.command in ('refresh','sync-cloud','open','report','top','insights','cache','session','rate','import','import-emissions','snapshot','collect') or args.command=='quota' and args.quota in ('show','calibrate') or args.command=='overhead'
+    slow=args.command in ('refresh','sync-cloud','open','report','top','insights','cache','usage','session','rate','import','import-emissions','snapshot','collect') or args.command=='quota' and args.quota in ('show','calibrate') or args.command=='overhead'
     owned=slow and progress.start()
     done=lambda:progress.finish() if owned else None  # before any result goes to stdout
     try:
@@ -717,7 +727,10 @@ def _main(argv=None):
             if args.min_write<1:raise ValueError('--min-write must be at least 1')
             if not 0<=args.share<=1:raise ValueError('--share must be between 0 and 1')
             if args.top<1:raise ValueError('--top must be at least 1')
-        if args.command in ('report','top','insights','cache'):
+        if args.command=='usage':
+            if args.days is not None and (args.days<1 or args.start or args.end):raise ValueError('--days must be at least 1 and cannot be combined with --start or --end')
+            if args.timezone:ZoneInfo(args.timezone)
+        if args.command in ('report','top','insights','cache','usage'):
             if args.command=='report':
                 max_age=parse_duration(args.max_age) if args.max_age is not None else None
                 if (args.if_changed or max_age is not None) and not args.html:raise ValueError('--if-changed and --max-age need --html')
@@ -725,11 +738,11 @@ def _main(argv=None):
             for name in ('start','end'):
                 value=getattr(args,name)
                 if value:
-                    parsed=iso_date(value,name,getattr(args,'timezone','UTC'))
+                    parsed=iso_date(value,name,(getattr(args,'timezone',None) or (__import__('tokenatlas.usage',fromlist=['x']).local_zone() or _LocalZone if args.command=='usage' else 'UTC')))
                     if name=='start':start=parsed
                     else:end=parsed
             if start and end and start>=end:raise ValueError('--start must precede --end')
-            if args.command in ('insights','cache') and args.days:end=datetime.now(ZoneInfo('UTC'));start=end-timedelta(days=args.days)  # one captured now: the exclusive end
+            if args.command in ('insights','cache','usage') and (args.days or args.command=='usage' and not (args.start or args.end)):end=datetime.now(ZoneInfo('UTC'));start=end-timedelta(days=args.days or 7)  # one captured now: the exclusive end
             if args.command=='report' and args.html:_output_path(args.html,args.db)
         if args.command=='open':path=_output_path(args.html or args.db.parent/'report.html',args.db)
         if args.command=='collect':
@@ -795,10 +808,35 @@ def _main(argv=None):
         if args.command=='rate' and (args.unit or args.thread or args.outcome) and not (args.unit and args.thread and args.outcome):
             raise ValueError('rating needs --unit, --thread and --outcome')
         if args.command=='import' and not args.snapshot.expanduser().is_file():raise NotFound(f'snapshot not found: {args.snapshot}')
-        read_only = (args.command in ('report', 'insights', 'cache', 'session', 'doctor')
+        read_only = (args.command in ('report', 'insights', 'cache', 'usage', 'session', 'doctor')
                      or args.command == 'top' and not args.keep_text and not args.forget_text
                      or args.command == 'quota' and args.quota == 'show')
         with History(args.db, read_only=read_only) as history:
+            if args.command=='usage':
+                from tokenatlas import quota_status, usage as _usage
+                history.connection.execute('BEGIN')
+                table=shared.call(pricing.load_prices,args.prices)
+                with progress.step('Read history'):everything,events=_plan_history(history)
+                args.project=_project_arg(history,args.project)
+                selected=_select_records(everything,start,end,args.harness,args.project)
+                now=datetime.now(ZoneInfo('UTC'))
+                with progress.step('Plan meters'):
+                    assigned=shared.call(prompts.assign_prompts,everything)
+                    claude=_claude_quota(args.db)
+                    snaps=quota_share.snapshots_from_records(everything,assigned=assigned,events=events,claude=claude)
+                    rows=[r for r in quota_status.collect(everything,events,claude=claude,now=now,snapshots=snaps) if args.harness in (None,r['harness'])]
+                if not selected and not rows:raise NoData()  # meters are account-wide: with readings, an empty range still shows them
+                owner={id(r):a for r,a in zip(everything,assigned)}
+                assign=lambda rs:[owner[id(r)] for r in rs]
+                with progress.step('Usage'):
+                    memo={};result=_usage.build(selected,table,rows,start,end,now,memo,assign(selected),max(1,args.threads))
+                    if args.window:
+                        scope=_select_records(everything,None,None,args.harness,args.project)
+                        result['windows'],result['windows_skipped']=_usage.scoped_windows(scope,rows,table,args.window,now,assign,memo,max(1,args.threads),{r['harness'] for r in scope})
+                done()
+                if args.json:emit('usage',result)
+                else:print(_usage.render_text(result,ZoneInfo(args.timezone) if args.timezone else None))
+                return 0
             if args.command=='cache':
                 from tokenatlas import cache_spend
                 history.connection.execute('BEGIN')
