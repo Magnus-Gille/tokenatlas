@@ -9,7 +9,9 @@ const playwright = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const file = path.resolve(process.argv[2]);
 (async () => {
   const browser = await playwright[process.env.BROWSER || 'chromium'].launch({headless: true});
-  const context = await browser.newContext({offline: true, viewport: {width: 1440, height: 1000}, locale: 'en-US'});
+  const context = await browser.newContext({viewport: {width: 1440, height: 1000}, locale: 'en-US'});
+  // WebKit's simulated offline mode rejects file: navigation: block every network URL instead.
+  await context.route('**/*', route => route.request().url().startsWith('file:') ? route.continue() : route.abort());
   const page = await context.newPage(), errors = [];
   page.on('pageerror', e => errors.push(String(e)));
   page.on('console', m => m.type() === 'error' && errors.push(m.text()));
