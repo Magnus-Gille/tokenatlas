@@ -167,31 +167,89 @@ class ThreadsAndWindowTests(unittest.TestCase):
 
 
 class TitlesTests(unittest.TestCase):
-    def test_enrich_reads_title_and_outcomes_from_turn_context(self):
+    def thread(self, local=('/x.jsonl',), sources=('/x.jsonl',), max_turns=15, ctx=None):
         from unittest import mock
-        a = rec(fresh_input=100, i=1); a.update(session='s1', turn_id='t1', sources=['/x.jsonl'])
-        b = rec(fresh_input=900, i=2); b.update(session='s1', turn_id='t2', sources=['/x.jsonl'])
-        sub = rec(fresh_input=50, i=3); sub.update(session='s1', turn_id='t2', thread_kind='subagent')
+        a = rec(fresh_input=100, i=1); a.update(session='s1', turn_id='t1', sources=list(sources))
+        b = rec(fresh_input=10, i=2); b.update(session='s1', turn_id='t2', sources=list(sources))
+        sub = rec(fresh_input=5000, i=3); sub.update(session='s1', turn_id='t2', thread_kind='subagent', sources=['/x.jsonl/subagents/a.jsonl'])
         rs = [a, b, sub]
         assigned = [('claude', 's1', 't1', 'own'), ('claude', 's1', 't2', 'own'), ('claude', 's1', 't2', 'own_subagent')]
         calls = []
 
         def fake(harness, sources, session, turn_id, start=None, end=None, **kw):
-            calls.append(turn_id)
-            return {'title': 'Fix the bug' if turn_id == 't1' else None, 'outcomes': {'prs': ['created', '240'] if turn_id == 't2' else [], 'commits': ['abc']},
-                    'activity': {'edits': 3, 'subagents': 1}}
+            calls.append((turn_id, tuple(sources)))
+            if ctx is not None:
+                return ctx(turn_id)
+            return {'title': 'Fix the bug' if turn_id == 't1' else None, 'outcomes': {'prs': ['created', '240'] if turn_id == 't2' else [], 'commits': ['abc', 'abc2']},
+                    'activity': {'edits': 3, 'subagents': 1}, 'inputs': {'count': 1}}
         view = usage.build(rs, pricing.load_prices(), now=NOW, assigned=assigned)['threads']
         with mock.patch('tokenatlas.turn_context.turn_context', fake):
-            usage.enrich_threads(view, rs, assigned)
+            usage.enrich_threads(view, rs, assigned, frozenset(local), max_turns)
+        return view, calls
+
+    def render(self, view):
+        return usage.render_text(dict(window=dict(start=None, end=None, now=NOW.isoformat()), meters=[], totals=usage.build([rec(fresh_input=1)], pricing.load_prices(), now=NOW)['totals'],
+                                      harnesses=[], models=[], notes=[], threads=view), timezone.utc)
+
+    def test_title_and_sampled_outcomes_are_labelled_as_references(self):
+        view, calls = self.thread()
         row = view['rows'][0]
         self.assertEqual(row['title'], 'Fix the bug')
-        self.assertEqual(row['made'], dict(prs=['240', 'created'], commits=1, edits=6, subagents=2))
-        self.assertEqual(sorted(calls), ['t1', 't2'], 'only a turn\'s own parent requests are read')
-        text = usage.render_text(dict(window=dict(start=None, end=None, now=NOW.isoformat()), meters=[], totals=usage.build(rs, pricing.load_prices(), now=NOW)['totals'],
-                                      harnesses=[], models=[], notes=[], threads=view), timezone.utc)
+        self.assertEqual(row['made'], dict(pr_refs=['240'], pr_create_commands=1, commit_subjects=2, edits=6, edits_partial=False, subagents=2))
+        self.assertEqual(sorted(c[0] for c in calls), ['t1', 't2'])
+        text = self.render(view)
         self.assertIn('Fix the bug', text)
-        self.assertIn('PR #240', text)
-        self.assertIn('PR created', text)
+        self.assertIn('PR refs #240', text)
+        self.assertIn('gh pr create run 1x', text)
+        self.assertIn('2 commit subjects', text)
+        self.assertNotIn('made: PR', text)
+
+    def test_a_source_the_history_did_not_collect_locally_is_never_read(self):
+        view, calls = self.thread(local=())
+        self.assertEqual(calls, [])
+        self.assertIsNone(view['rows'][0]['made'])
+        self.assertIn('no readable local log', self.render(view))
+
+    def test_rolled_up_subagent_tokens_rank_the_parent_turn(self):
+        view, calls = self.thread(max_turns=1)
+        self.assertEqual([c[0] for c in calls], ['t2'], 't2 carries 5010 tokens through its subagent, t1 only 100')
+        self.assertEqual(view['rows'][0]['context_turns'], dict(read=1, sampled=1, of=2))
+        self.assertIn('in 1 of the 2 turns (the largest)', self.render(view))
+
+    def test_sources_are_collected_from_every_parent_request_of_a_turn(self):
+        from unittest import mock
+        a = rec(fresh_input=1, i=1); a.update(session='s', turn_id='t', sources=['m-' + '0' * 32 + ':/remote.jsonl'])
+        b = rec(fresh_input=1, i=2); b.update(session='s', turn_id='t', sources=['/local.jsonl'])
+        view = usage.build([a, b], pricing.load_prices(), now=NOW, assigned=[('claude', 's', 't', 'own')] * 2)['threads']
+        seen = []
+        with mock.patch('tokenatlas.turn_context.turn_context', lambda h, src, *a, **k: seen.append(list(src)) or {'title': 'T', 'outcomes': {'prs': [], 'commits': []}, 'activity': {}, 'inputs': {'count': 1}}):
+            usage.enrich_threads(view, [a, b], [('claude', 's', 't', 'own')] * 2, frozenset({'/local.jsonl', '/remote.jsonl'}))
+        self.assertEqual(seen, [['/local.jsonl']])
+
+    def test_an_empty_context_is_unreadable_not_zero_activity(self):
+        empty = {'title': None, 'outcomes': {'prs': [], 'commits': []}, 'activity': {'shell': None, 'edits': None, 'web': None, 'subagents': None},
+                 'inputs': {'count': None, 'first': None, 'followups': []}, 'final': None}
+        view, _ = self.thread(ctx=lambda t: empty)
+        self.assertIsNone(view['rows'][0]['made'])
+        self.assertEqual(view['rows'][0]['context_turns']['read'], 0)
+
+    def test_partial_edit_counts_are_marked(self):
+        def ctx(t):
+            return {'title': None, 'outcomes': {'prs': [], 'commits': []}, 'inputs': {'count': 1},
+                    'activity': {'edits': 4 if t == 't1' else None, 'subagents': None}}
+        view, _ = self.thread(ctx=ctx)
+        self.assertTrue(view['rows'][0]['made']['edits_partial'])
+        self.assertIn('≥4 edits', self.render(view))
+
+    def test_window_threads_are_enriched_too(self):
+        from unittest import mock
+        row = dict(harness='claude', account=None, plan_type=None, minutes=300, used_percent=10.0,
+                   resets_at='2026-12-08T14:00:00+00:00', observed_at='2026-12-08T11:58:00+00:00')
+        r = rec(fresh_input=7, i=1); r.update(session='w', turn_id='t')
+        seen = []
+        out, _ = usage.scoped_windows([r], [row], pricing.load_prices(), '5h', NOW, lambda rs: [('claude', 'w', 't', 'own')] * len(rs),
+                                      enrich=lambda view, rs: seen.append((view['rows'][0]['session'], len(rs))))
+        self.assertEqual(seen, [('w', 1)])
 
     def test_unassigned_row_is_left_alone(self):
         view = usage.build([rec(fresh_input=1, i=1)], pricing.load_prices(), now=NOW, assigned=[None])['threads']

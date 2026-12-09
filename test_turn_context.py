@@ -72,6 +72,19 @@ class ClaudeTests(TmpCase):
         both = write_jsonl(self.tmp / "s2.jsonl", [{"type": "ai-title", "aiTitle": "Generated"}, {"type": "custom-title", "customTitle": "Mine"}, claude_row("u1", "user", "hi")])
         self.assertEqual(turn_context("claude", [str(both)], "s2", "u1")["title"], "Mine")
 
+    def test_reading_once_parses_a_transcript_one_time_and_gives_the_same_answers(self):
+        path = self.fixture()
+        plain = [turn_context("claude", [str(path)], "s1", t) for t in ("u1", "u2")]
+        with patch.object(tc, "_json_rows", wraps=tc._json_rows) as rows, tc.reading_once():
+            cached = [turn_context("claude", [str(path)], "s1", t) for t in ("u1", "u2", "u1")]
+            self.assertEqual(rows.call_count, 1)
+        self.assertEqual(cached[:2], plain)
+        self.assertEqual(cached[2], plain[0])
+        with patch.object(tc, "_json_rows", wraps=tc._json_rows) as rows:
+            turn_context("claude", [str(path)], "s1", "u1")
+            turn_context("claude", [str(path)], "s1", "u2")
+            self.assertEqual(rows.call_count, 2, "no caching outside reading_once")
+
     def test_sparse_and_unreadable(self):
         path = write_jsonl(self.tmp / "s1.jsonl", [claude_row("u1", "user", "hi")])
         got = turn_context("claude", [str(path)], "s1", "u1")

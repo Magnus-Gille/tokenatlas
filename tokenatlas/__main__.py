@@ -827,15 +827,16 @@ def _main(argv=None):
                     snaps=quota_share.snapshots_from_records(everything,assigned=assigned,events=events,claude=claude)
                     rows=[r for r in quota_status.collect(everything,events,claude=claude,now=now,snapshots=snaps) if args.harness in (None,r['harness'])]
                 if not selected and not rows:raise NoData()  # meters are account-wide: with readings, an empty range still shows them
+                local=frozenset(history.local_source_paths()) if args.titles else frozenset()
                 owner={id(r):a for r,a in zip(everything,assigned)}
                 assign=lambda rs:[owner[id(r)] for r in rs]
                 with progress.step('Usage'):
                     memo={};result=_usage.build(selected,table,rows,start,end,now,memo,assign(selected),max(1,args.threads))
                     if args.titles:
-                        with progress.step('Thread titles and outcomes'):_usage.enrich_threads(result['threads'],selected,assign(selected))
+                        with progress.step('Thread titles and outcomes'):_usage.enrich_threads(result['threads'],selected,assign(selected),local)
                     if args.window:
                         scope=_select_records(everything,None,None,args.harness,args.project)
-                        result['windows'],result['windows_skipped']=_usage.scoped_windows(scope,rows,table,args.window,now,assign,memo,max(1,args.threads),{r['harness'] for r in scope})
+                        result['windows'],result['windows_skipped']=_usage.scoped_windows(scope,rows,table,args.window,now,assign,memo,max(1,args.threads),{r['harness'] for r in scope},(lambda view,rs:_usage.enrich_threads(view,rs,assign(rs),local)) if args.titles else None)
                 done()
                 if args.json:emit('usage',result)
                 else:print(_usage.render_text(result,ZoneInfo(args.timezone) if args.timezone else None))
