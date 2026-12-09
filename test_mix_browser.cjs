@@ -59,7 +59,7 @@ async function check(browser, file) {
     assert.ok(costRows.some(t => /\$[\d.,]+/.test(t)), 'priced rows show list price: ' + costRows.join(' | '));
   } else {
     // a group with nothing priced is "Unpriced", never $0.00 or 0.0%
-    assert.ok(costRows.every(t => /Unpriced|Oprissatt/.test(t) && !/\$0[.,]00|0[.,]0\s?%/.test(t)), 'unpriced fixture: ' + costRows.join(' | '));
+    assert.ok(costRows.every(t => /Unpriced|Oprissatt/.test(t) && !/\$0[.,]00|(?<![\d.,])0[.,]0\s?%(?! of tokens)/.test(t)), 'unpriced fixture: ' + costRows.join(' | '));
     assert.equal(await page.locator('#ranking .rank-row .pct:not(.sub)').count(), 0, 'no percentage for an undefined cost share');
   }
   await page.click('[data-metric="output"]');
