@@ -44,12 +44,35 @@ def _valid_name(value: object) -> str | None:
 
 def _clean(data: object) -> dict:
     if not isinstance(data, dict):
-        return {"plans": {}, "local_providers": []}
+        return {"plans": {}, "plan_prices": {}, "credits": {}, "local_providers": []}
     plans = data.get("plans") if isinstance(data.get("plans"), dict) else {}
     local = data.get("local_providers") if isinstance(data.get("local_providers"), list) else []
     plans = {h: _valid_name(v) for h, v in plans.items() if h in ("claude", "codex") and _valid_name(v)}
     local = sorted({_valid_name(v) for v in local if _valid_name(v)})
-    return {"plans": plans, "local_providers": local}
+    prices = data.get("plan_prices") if isinstance(data.get("plan_prices"), dict) else {}
+    prices = {h: float(v) for h, v in prices.items() if h in ("claude", "codex") and valid_price(v)}
+    credits = data.get("credits") if isinstance(data.get("credits"), dict) else {}
+    credits = {h: {"balance": float(v["balance"]), "entered_at": v["entered_at"]} for h, v in credits.items()
+               if h == "codex" and isinstance(v, dict) and valid_balance(v.get("balance")) and _aware_iso(v.get("entered_at"))}
+    return {"plans": plans, "plan_prices": prices, "credits": credits, "local_providers": local}
+
+
+def _aware_iso(value: object) -> bool:
+    from datetime import datetime
+    try:
+        return isinstance(value, str) and len(value) <= 40 and datetime.fromisoformat(value).tzinfo is not None
+    except ValueError:
+        return False
+
+
+def valid_balance(value: object) -> bool:
+    """A manually entered credits balance: a finite number from 0 to 10 million (bool is not a number here)."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value == value and 0 <= value <= 10_000_000
+
+
+def valid_price(value: object) -> bool:
+    """A monthly plan price in USD: a finite number, above 0 and at most 100000 (bool is not a number here)."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value == value and 0 < value <= 100000
 
 
 def load(db_path: str | os.PathLike[str]) -> dict:
@@ -59,10 +82,10 @@ def load(db_path: str | os.PathLike[str]) -> dict:
         owner_bad = os.name != "nt" and st.st_uid != os.getuid()
         mode_bad = os.name != "nt" and st.st_mode & 0o077
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or owner_bad or mode_bad:
-            return {"plans": {}, "local_providers": []}
+            return {"plans": {}, "plan_prices": {}, "credits": {}, "local_providers": []}
         return _clean(json.loads(path.read_text(encoding="utf-8")))
     except (FileNotFoundError, OSError, ValueError, TypeError):
-        return {"plans": {}, "local_providers": []}
+        return {"plans": {}, "plan_prices": {}, "credits": {}, "local_providers": []}
 
 
 def save(db_path: str | os.PathLike[str], data: object) -> dict:
@@ -76,7 +99,7 @@ def save(db_path: str | os.PathLike[str], data: object) -> dict:
             if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or owner_bad or mode_bad:
                 raise ValueError(f"refusing to replace unsafe usage profile {path}")
             raw = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict) or ("plans" in raw and not isinstance(raw["plans"], dict)) or ("local_providers" in raw and not isinstance(raw["local_providers"], list)):
+            if not isinstance(raw, dict) or ("plans" in raw and not isinstance(raw["plans"], dict)) or ("local_providers" in raw and not isinstance(raw["local_providers"], list)) or ("plan_prices" in raw and not isinstance(raw["plan_prices"], dict)) or ("credits" in raw and not isinstance(raw["credits"], dict)):
                 raise ValueError(f"refusing to replace malformed usage profile {path}")
         except ValueError:
             raise

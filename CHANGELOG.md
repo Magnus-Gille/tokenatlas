@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file. The project fol
 
 ## [Unreleased]
 
+### Added
+
+- `tokenatlas usage --by day|week` (TOKEN-230): the token mix and list price per local day or week, per harness (models in `--json`), with the cache-read share of each bucket so a rising or falling cache share shows. Same honesty rules as the rest of `usage`: unpriced or incomplete requests make a bucket a lower bound (≥), ambiguous-identity requests are in no bucket.
+- `tokenatlas plan price set --harness claude|codex USD` / `remove` (TOKEN-231): your monthly plan price, kept locally. When set, `usage` shows per calendar month the list-price value of what tokenatlas saw versus the plan price (multiple, break-even reached or the list-price use still missing), labelled as an API-equivalent estimate and a floor (other devices, chat and cloud may be missing). No provider account data is read.
+- `tokenatlas plan credits set --harness codex N` / `remove` (TOKEN-228): a credits balance you read in the app, shown by `usage` with the date you entered it. It is never updated by tokenatlas, since credits are drawn only after the plan's included usage.
+- `usage --titles` also shows the lines Claude's Edit, MultiEdit and Write calls wrote and replaced (TOKEN-228), numbers only; other harnesses show none. Codex per-model limits (a separate `limit_id`) are their own meters, covered by a test.
+
 ## [1.33.0] - 2026-12-08
 
 ### Added

@@ -343,6 +343,8 @@ plans inherit a dated snapshot in the same session when available, otherwise the
 tokenatlas plan set --harness claude max-5x
 tokenatlas plan show
 tokenatlas plan remove --harness claude
+tokenatlas plan price set --harness claude 100   # monthly price: usage then shows list-price value vs price
+tokenatlas plan credits set --harness codex 250  # a dated note of your Codex credits balance
 tokenatlas profile provider add my-local-server
 tokenatlas profile provider show
 tokenatlas profile provider remove my-local-server

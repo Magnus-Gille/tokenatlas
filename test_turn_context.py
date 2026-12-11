@@ -51,6 +51,33 @@ class ClaudeTests(TmpCase):
             claude_row("a3", "assistant", [{"type": "text", "text": "other"}]),
         ])
 
+    def test_edit_and_write_line_counts_are_numbers_only(self):
+        path = write_jsonl(self.tmp / "s1.jsonl", [
+            claude_row("u1", "user", "go"),
+            claude_row("a1", "assistant", [use("Edit", file_path="/w/a", old_string="x\ny", new_string="x\ny\nz\nw"),
+                                           use("Write", file_path="/w/b", content="1\n2\n3\n"),
+                                           use("MultiEdit", file_path="/w/c", edits=[dict(old_string="a", new_string="a\nb"), dict(old_string="c\nd", new_string="")]),
+                                           use("NotebookEdit", notebook_path="/w/n.ipynb", new_source="q")]),
+        ])
+        why.collect_claude(self.tmp, START, END, paths=[path])
+        got = turn_context("claude", [str(path)], "s1", "u1")
+        self.assertEqual(got["activity"]["edits"], 4)
+        self.assertEqual((got["activity"]["lines_added"], got["activity"]["lines_removed"]), (4 + 3 + 2, 2 + 3))
+        self.assertNotIn("x", json.dumps(got["activity"]))  # counts only, never the text
+
+    def test_line_counts_skip_repeated_ids_and_failed_calls(self):
+        same = {"type": "tool_use", "id": "dup", "name": "Edit", "input": {"old_string": "a", "new_string": "b\nc"}}
+        bad = {"type": "tool_use", "id": "bad", "name": "Edit", "input": {"old_string": "a", "new_string": "x\ny\nz"}}
+        path = write_jsonl(self.tmp / "s1.jsonl", [
+            claude_row("u1", "user", "go"),
+            claude_row("a1", "assistant", [same, bad]),
+            claude_row("a2", "assistant", [same]),
+            claude_row("r1", "user", [{"type": "tool_result", "tool_use_id": "bad", "is_error": True, "content": "no match"}]),
+        ])
+        why.collect_claude(self.tmp, START, END, paths=[path])
+        got = turn_context("claude", [str(path)], "s1", "u1")
+        self.assertEqual((got["activity"]["lines_added"], got["activity"]["lines_removed"]), (2, 1))
+
     def test_full(self):
         path = self.fixture()
         records = why.collect_claude(self.tmp, START, END, paths=[path])

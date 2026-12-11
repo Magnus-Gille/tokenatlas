@@ -561,6 +561,7 @@ def _main(argv=None):
     usage.add_argument('--window',choices=('5h','7d'),help='Also show, per harness, what ran inside the current vendor window (reset time minus its length, until now).')
     usage.add_argument('--threads',type=int,default=10,help='How many threads to list (largest first).')
     usage.add_argument('--titles',action='store_true',help='Also read each listed thread\'s title and what it made (pull requests, commits, edits) from your local logs. Printed only, never stored; cloud sessions have none.')
+    usage.add_argument('--by',choices=('day','week'),help='Also show the token mix and list price per local day or week, per harness (a trend; --json has the models too).')
     usage.add_argument('--harness',choices=('claude','codex','pi','opencode'))
     usage.add_argument('--project',help='A project: its id, a saved directory or its label.')
     usage.add_argument('--timezone',help='IANA timezone for dates and reset times (default: this machine\'s).')
@@ -650,7 +651,19 @@ def _main(argv=None):
     plan_set.add_argument('name')
     plan_remove=plan_sub.add_parser('remove',help='Remove a manually configured plan label.')
     plan_remove.add_argument('--harness',choices=('claude',),required=True)
-    plan_sub.add_parser('show',help='Show configured plan labels.')
+    plan_sub.add_parser('show',help='Show configured plan labels and plan prices.')
+    price=plan_sub.add_parser('price',help='Your monthly plan price in USD, so usage can show list-price value versus what the plan costs (kept locally; no provider account data is read).').add_subparsers(dest='price_action',required=True)
+    price_set=price.add_parser('set',help='Set the monthly price you pay for a plan.')
+    price_set.add_argument('--harness',choices=('claude','codex'),required=True)
+    price_set.add_argument('usd',type=float,help='Monthly price in USD, for example 100.')
+    credits=plan_sub.add_parser('credits',help='A credits balance you read in the vendor\'s app, kept with the date you entered it (never updated by tokenatlas: credits are drawn only after the plan\'s included usage, which logs do not show).').add_subparsers(dest='credits_action',required=True)
+    credits_set=credits.add_parser('set',help='Record the balance you see now.')
+    credits_set.add_argument('--harness',choices=('codex',),required=True)
+    credits_set.add_argument('balance',type=float)
+    credits_remove=credits.add_parser('remove',help='Forget the recorded balance.')
+    credits_remove.add_argument('--harness',choices=('codex',),required=True)
+    price_remove=price.add_parser('remove',help='Remove a plan price.')
+    price_remove.add_argument('--harness',choices=('claude','codex'),required=True)
     profile=commands.add_parser('profile',help='Configure report-only local provider labels.')
     profile_sub=profile.add_subparsers(dest='profile_action',required=True)
     provider=profile_sub.add_parser('provider',help='Manage local provider names.')
@@ -685,11 +698,24 @@ def _main(argv=None):
     if args.db is None:args.db=default_db()
     if args.command=='view':return view.run(args)
     if args.command in ('plan','profile'):
-        from tokenatlas import usage_profiles
         try:
             data=usage_profiles.load(args.db)
             if args.command=='plan':
-                if args.plan_action=='set':
+                if args.plan_action=='price':
+                    if args.price_action=='set':
+                        if not usage_profiles.valid_price(args.usd):
+                            parser.exit(2, 'usage: plan price must be above 0 and at most 100000 USD per month\n')
+                        data.setdefault('plan_prices',{})[args.harness]=args.usd
+                    else:data.setdefault('plan_prices',{}).pop(args.harness,None)
+                    data=usage_profiles.save(args.db,data)
+                elif args.plan_action=='credits':
+                    if args.credits_action=='set':
+                        if not usage_profiles.valid_balance(args.balance):
+                            parser.exit(2, 'usage: credits balance must be between 0 and 10000000\n')
+                        data.setdefault('credits',{})[args.harness]=dict(balance=args.balance,entered_at=datetime.now(ZoneInfo('UTC')).isoformat(timespec='seconds'))
+                    else:data.setdefault('credits',{}).pop(args.harness,None)
+                    data=usage_profiles.save(args.db,data)
+                elif args.plan_action=='set':
                     if not usage_profiles._valid_name(args.name):
                         parser.exit(2, 'usage: plan name must be 1–120 printable characters\n')
                     data.setdefault('plans',{})[args.harness]=args.name
@@ -838,9 +864,20 @@ def _main(argv=None):
                     if args.window:
                         scope=_select_records(everything,None,None,args.harness,args.project)
                         result['windows'],result['windows_skipped']=_usage.scoped_windows(scope,rows,table,args.window,now,assign,memo,max(1,args.threads),{r['harness'] for r in scope},(lambda view,rs:_usage.enrich_threads(view,rs,assign(rs),local,universe=(everything,assigned),memo=titles_memo)) if args.titles else None)
+                zone=ZoneInfo(args.timezone) if args.timezone else _usage.local_zone()  # None: the platform's rules for each date
+                if args.by:result['trend']=_usage.trend(selected,table,args.by,zone,memo,start,end,now)
+                profile=usage_profiles.load(args.db)
+                if profile.get('credits'):result['credits']=profile['credits']
+                prices=profile.get('plan_prices') or {}
+                if prices:  # every calendar month the range touches, all projects (a plan is account-wide); the whole history, so the first month of collection is marked partial
+                    lo=start.astimezone(zone) if start else None;hi=((end or now)-timedelta(microseconds=1)).astimezone(zone)
+                    result['plan_value']=_usage.plan_value(_select_records(everything,None,None,args.harness,None),table,prices,zone,end,now,memo,(f'{lo.year:04d}-{lo.month:02d}' if lo else '0000-00',f'{hi.year:04d}-{hi.month:02d}'))
                 done()
                 if args.json:emit('usage',result)
-                else:print(_usage.render_text(result,ZoneInfo(args.timezone) if args.timezone else None))
+                else:
+                    text=_usage.render_text(result,ZoneInfo(args.timezone) if args.timezone else None)
+                    extra=(_usage.render_trend(result['trend']) if result.get('trend') else [])+(_usage.render_plan_value(result['plan_value']) if result.get('plan_value') else [])+_usage.render_credits(result.get('credits'),now,zone,args.harness)
+                    print(text+('\n'+'\n'.join(extra) if extra else ''))
                 return 0
             if args.command=='cache':
                 from tokenatlas import cache_spend
