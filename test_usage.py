@@ -387,6 +387,7 @@ class ReviewFixTests(unittest.TestCase):
         view = usage.plan_value(records, pricing.load_prices(), {'claude': 5.0}, timezone.utc, None, NOW)
         self.assertTrue(view['rows'][0]['partial'])
 
+    @unittest.skipUnless(hasattr(__import__('time'), 'tzset'), 'needs POSIX tzset')
     def test_no_zone_uses_platform_rules_per_date(self):
         import os, time
         old = os.environ.get('TZ')
