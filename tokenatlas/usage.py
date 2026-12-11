@@ -128,6 +128,8 @@ def enrich_threads(view, records, assigned, local=frozenset(), max_turns=15, uni
                 t['first'], t['last'] = min(t['first'], r['ts']), max(t['last'], r['ts'])
             chosen = sorted(turns.items(), key=lambda kv: (-kv[1]['tokens'], kv[0]))[:max_turns]
             title, refs, creates, subjects, edits, subagents, readable, edits_seen = None, set(), 0, set(), 0, 0, 0, 0
+            added = removed = 0
+            lines_seen = False
             for turn_id, t in sorted(chosen, key=lambda kv: kv[1]['first']):
                 key = (row['harness'], row['session'], turn_id)
                 sources = memo['sources'].get(key)
@@ -148,13 +150,18 @@ def enrich_threads(view, records, assigned, local=frozenset(), max_turns=15, uni
                 if isinstance(act.get('edits'), int):
                     edits += act['edits']
                     edits_seen += 1
+                if isinstance(act.get('lines_added'), int) and isinstance(act.get('lines_removed'), int):
+                    added += act['lines_added']
+                    removed += act['lines_removed']
+                    lines_seen = True
                 if isinstance(act.get('subagents'), int):
                     subagents += act['subagents']
             row['title'] = title
             row['context_turns'] = dict(read=readable, sampled=len(chosen), of=len(turns))
             row['made'] = None if not readable else dict(
                 pr_refs=sorted(refs, key=lambda x: (len(x), x)), pr_create_commands=creates, commit_subjects=len(subjects),
-                edits=edits if edits_seen else None, edits_partial=bool(edits_seen) and edits_seen < readable, subagents=subagents)
+                edits=edits if edits_seen else None, edits_partial=bool(edits_seen) and edits_seen < readable, subagents=subagents,
+                lines_added=added if lines_seen else None, lines_removed=removed if lines_seen else None)
     return view
 
 
@@ -218,6 +225,159 @@ def build(records, table, quota_rows=(), start=None, end=None, now=None, memo=No
         notes=(['Requests with an ambiguous identity (synthetic ids) are left out of every total and share: they may overlap identified requests.'] if synthetic else [])
         + ['Meters are the vendor\'s account-wide counters (every device, chat and cloud use); the shares are shares of what tokenatlas saw in this range.',
                'Costs are list prices, not what was paid; "≥" marks a lower bound because some requests have no price or incomplete counters.'])
+
+
+def _bucket(ts, by, tz):
+    """Local calendar day, or the Monday of the local ISO week, as an ISO date."""
+    d = _t(ts).astimezone(tz).date()
+    return (d - timedelta(days=d.weekday()) if by == 'week' else d).isoformat()
+
+
+def _tz(tz):
+    return tz or datetime.now().astimezone().tzinfo
+
+
+def trend(records, table, by='day', tz=None, memo=None):
+    """TOKEN-230: token mix and list-price cost per local day or week, per harness and model. Same rules as `build`: synthetic-identity requests
+    are in no bucket; tokens and cost are lower bounds when a request is incomplete or unpriced (never a 0). `cache_read_share` is the cache-read
+    share of the bucket's tokens, so a rising or falling cache share shows up. Buckets are sorted oldest first; days without requests are absent."""
+    if by not in ('day', 'week'):
+        raise ValueError("by must be 'day' or 'week'")
+    tz = _tz(tz)
+    cost_of = insights.memo_cost(table, memo if memo is not None else {})
+    cells, synthetic = {}, 0
+    for r in records:
+        if r.get('id_synthetic'):
+            synthetic += 1
+            continue
+        key = (_bucket(r['ts'], by, tz), r['harness'], r.get('provider'), r.get('model') or 'unknown')
+        g = cells.setdefault(key, dict(bucket=key[0], harness=key[1], provider=key[2], model=key[3], requests=0, tokens=dict.fromkeys(KINDS, 0), cost=0.0,
+                                       priced_requests=0, unpriced_requests=0, incomplete_requests=0))
+        g['requests'] += 1
+        for k in KINDS:
+            g['tokens'][k] += (r.get('tokens') or {}).get(k) or 0
+        c = cost_of(r)
+        if c is None:
+            g['unpriced_requests'] += 1
+        else:
+            g['cost'] += c
+            g['priced_requests'] += 1
+        g['incomplete_requests'] += r.get('complete') is False
+
+    def finish(g):
+        g['total_tokens'] = sum(g['tokens'].values())
+        g['cache_read_share'] = _share(g['tokens']['cache_read'], g['total_tokens'])
+        g['tokens_complete'] = g['incomplete_requests'] == 0
+        g['cost_complete'] = g['unpriced_requests'] == 0 and g['incomplete_requests'] == 0
+        if g['priced_requests'] == 0:
+            g['cost'] = None
+        return g
+
+    def merge(parts, **ident):
+        g = dict(ident, requests=0, tokens=dict.fromkeys(KINDS, 0), cost=0.0, priced_requests=0, unpriced_requests=0, incomplete_requests=0)
+        for p in parts:
+            for f in ('requests', 'priced_requests', 'unpriced_requests', 'incomplete_requests'):
+                g[f] += p[f]
+            g['cost'] += p['cost'] or 0.0
+            for k in KINDS:
+                g['tokens'][k] += p['tokens'][k]
+        return finish(g)
+
+    rows = []
+    for bucket in sorted({k[0] for k in cells}):
+        mine = [g for k, g in cells.items() if k[0] == bucket]
+        harnesses = []
+        for h in sorted({g['harness'] for g in mine}):
+            hm = [g for g in mine if g['harness'] == h]
+            row = merge(hm, bucket=bucket, harness=h)
+            row['models'] = sorted((finish(dict(g)) for g in hm), key=lambda g: (-sum(g['tokens'].values()), g['model']))
+            harnesses.append(row)
+        harnesses.sort(key=lambda g: (-g['total_tokens'], g['harness']))
+        total = merge(mine, bucket=bucket)
+        total['harnesses'] = harnesses
+        rows.append(total)
+    return dict(by=by, buckets=rows, synthetic_identity_requests=synthetic)
+
+
+def render_trend(view, mix=24):
+    """Text for `trend`: one block per bucket (all harnesses), then a line per harness with its token-mix bar and list price."""
+    out = ['', f"Token mix and list price per {view['by']} (▏ input  ▒ cache write  ▓ cache read  █ output; cache read share in %)"]
+    if not view['buckets']:
+        return out + ['  no requests in this range']
+
+    def mixbar(g):
+        return ''.join(s * round((g['tokens'][k] / g['total_tokens'] if g['total_tokens'] else 0) * mix) for k, s in zip(KINDS, '▏▒▓█')).ljust(mix)
+
+    for b in view['buckets']:
+        label = b['bucket'] + (' (week of)' if view['by'] == 'week' else '')
+        out.append(f"  {label:<22} {_tok(b):>8} {_money(b['cost'], b['cost_complete']):>12}")
+        for h in b['harnesses']:
+            out.append(f"    {h['harness']:<18} {_tok(h):>8} {_money(h['cost'], h['cost_complete']):>12}  {mixbar(h)} cache read {_pct(h['cache_read_share'])}")
+    return out
+
+
+def plan_value(records, table, plan_prices, tz=None, start=None, end=None, now=None, memo=None):
+    """TOKEN-231: per harness with an owner-entered monthly plan price (`plan price set`) and per local calendar month: the list-price value of what
+    tokenatlas saw versus the plan price. An API-equivalent estimate, not a bill and not what the vendor counts: use on other devices, chat and
+    cloud is not in it, so a month's value is a lower bound by construction (`seen_only`). `partial` marks a month the range or today cuts off (the
+    full monthly price is still compared). `multiple` = value / price; `break_even_reached` when value >= price; `to_break_even` is the list-price value
+    still missing. Unpriced or incomplete requests make the value a lower bound (`value_complete` false). Local only; no provider account data."""
+    tz, now = _tz(tz), now or datetime.now(timezone.utc)
+    cost_of = insights.memo_cost(table, memo if memo is not None else {})
+    months = {}
+    for r in records:
+        if r.get('id_synthetic') or r['harness'] not in (plan_prices or {}):
+            continue
+        d = _t(r['ts']).astimezone(tz)
+        g = months.setdefault((r['harness'], d.year, d.month), dict(value=0.0, priced=0, unpriced=0, incomplete=0, requests=0))
+        g['requests'] += 1
+        c = cost_of(r)
+        if c is None:
+            g['unpriced'] += 1
+        else:
+            g['value'] += c
+            g['priced'] += 1
+        g['incomplete'] += r.get('complete') is False
+    rows = []
+    for (harness, y, m), g in sorted(months.items(), key=lambda kv: (kv[0][0], kv[0][1:])):
+        price = float(plan_prices[harness])
+        first = datetime(y, m, 1, tzinfo=tz)
+        nxt = datetime(y + (m == 12), m % 12 + 1, 1, tzinfo=tz)
+        upper = min(x for x in (end, now) if x is not None)
+        partial = (start is not None and _t(start) > first) or nxt > upper
+        value = g['value'] if g['priced'] else None
+        rows.append(dict(harness=harness, month=f'{y:04d}-{m:02d}', plan_price=price, value=value, requests=g['requests'], partial=partial,
+                         value_complete=g['unpriced'] == 0 and g['incomplete'] == 0,
+                         multiple=None if value is None else value / price,
+                         break_even_reached=None if value is None else value >= price,
+                         to_break_even=None if value is None else max(0.0, price - value)))
+    return dict(rows=rows, seen_only=True)
+
+
+def render_plan_value(view):
+    if not view['rows']:
+        return []
+    out = ['', 'List-price value versus your plan price (an API-equivalent estimate of what tokenatlas saw; not what you paid, not what the vendor counts)']
+    for r in view['rows']:
+        lb = '' if r['value_complete'] else '≥'
+        if r['value'] is None:
+            line = f"value n/a (no priced request) vs ${r['plan_price']:,.0f}/month"
+        else:
+            line = (f"{lb}${r['value']:,.0f} vs ${r['plan_price']:,.0f}/month = {lb}{r['multiple']:.1f}×"
+                    + (' · break-even reached' if r['break_even_reached'] else f" · {'' if r['value_complete'] else 'at least '}${r['to_break_even']:,.0f} of list-price use short of break-even"))
+        out.append(f"  {r['harness']:<8} {r['month']}{' (partial)' if r['partial'] else '':<10} {line}")
+    out.append('  Use on other devices, in chat and in the cloud may be missing, so the value is a floor; a partial month is compared with the full monthly price.')
+    return out
+
+
+def render_credits(credits, now, tz):
+    """Manually entered credits balances, always with the date entered: never a live value, never reduced by usage."""
+    out = []
+    for harness, c in sorted((credits or {}).items()):
+        days = max(0, (now - _t(c['entered_at'])).days)
+        out.append(f"  {harness} credits balance: {c['balance']:,.0f} as you entered it {_day(c['entered_at'], tz)} ({days} day{'s' if days != 1 else ''} ago; "
+                   'a manual note, not a reading: credits are drawn only after the included usage, so tokenatlas cannot update it)')
+    return ['', 'Credits'] + out if out else []
 
 
 def compact(n):
@@ -357,7 +517,8 @@ def _made_text(g, indent):
     bits = ([f"PR refs {', '.join('#' + n for n in m['pr_refs'])}"] if m['pr_refs'] else []) + (
         [f"gh pr create run in {m['pr_create_commands']} turn{'' if m['pr_create_commands'] == 1 else 's'}"] if m['pr_create_commands'] else []) + (
         [f"{m['commit_subjects']} commit subject{'' if m['commit_subjects'] == 1 else 's'}"] if m['commit_subjects'] else []) + (
-        [('≥' if m['edits_partial'] else '') + f"{m['edits']} edits"] if m.get('edits') else [])
+        [('≥' if m['edits_partial'] else '') + f"{m['edits']} edits"] if m.get('edits') else []) + (
+        [f"edit calls wrote +{m['lines_added']:,} / replaced −{m['lines_removed']:,} lines"] if m.get('lines_added') is not None else [])
     if not bits:
         return []
     if ctx['read'] >= ctx['of']:

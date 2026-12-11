@@ -199,7 +199,7 @@ class TitlesTests(unittest.TestCase):
         view, calls = self.thread()
         row = view['rows'][0]
         self.assertEqual(row['title'], 'Fix the bug')
-        self.assertEqual(row['made'], dict(pr_refs=['240'], pr_create_commands=1, commit_subjects=2, edits=6, edits_partial=False, subagents=2))
+        self.assertEqual(row['made'], dict(pr_refs=['240'], pr_create_commands=1, commit_subjects=2, edits=6, edits_partial=False, subagents=2, lines_added=None, lines_removed=None))
         self.assertEqual(sorted(c[0] for c in calls), ['t1', 't2'])
         text = self.render(view)
         self.assertIn('Fix the bug', text)
@@ -281,3 +281,85 @@ class TitlesTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def at(day, hour=10, **kw):
+    r = rec(**kw)
+    r['ts'] = f'{day}T{hour:02d}:00:00+00:00'
+    return r
+
+
+class TrendTests(unittest.TestCase):
+    def test_day_buckets_split_by_local_day_and_show_cache_share(self):
+        records = [at('2026-12-01', fresh_input=100, cache_read=300, i=1), at('2026-12-01', 12, output=100, i=2), at('2026-12-03', cache_read=50, i=3)]
+        view = usage.trend(records, pricing.load_prices(), 'day', timezone.utc)
+        self.assertEqual([b['bucket'] for b in view['buckets']], ['2026-12-01', '2026-12-03'])
+        first = view['buckets'][0]
+        self.assertEqual(first['total_tokens'], 500)
+        self.assertAlmostEqual(first['cache_read_share'], 0.6)
+        self.assertEqual(first['harnesses'][0]['models'][0]['model'], 'claude-sonnet-5-5')
+
+    def test_local_zone_moves_a_late_request_to_the_next_day(self):
+        from zoneinfo import ZoneInfo
+        view = usage.trend([at('2026-12-01', 23, fresh_input=1)], pricing.load_prices(), 'day', ZoneInfo('Europe/Stockholm'))
+        self.assertEqual(view['buckets'][0]['bucket'], '2026-12-02')
+
+    def test_week_bucket_is_monday(self):
+        view = usage.trend([at('2026-12-03', fresh_input=1), at('2026-12-06', fresh_input=1)], pricing.load_prices(), 'week', timezone.utc)
+        self.assertEqual([b['bucket'] for b in view['buckets']], ['2026-11-30'])
+
+    def test_unpriced_is_lower_bound_and_synthetic_is_left_out(self):
+        s = at('2026-12-01', fresh_input=999, i=9)
+        s['id_synthetic'] = True
+        view = usage.trend([at('2026-12-01', model='no-such-model-xyz', fresh_input=10, i=1), s], pricing.load_prices(), 'day', timezone.utc)
+        b = view['buckets'][0]
+        self.assertEqual(b['total_tokens'], 10)
+        self.assertIsNone(b['cost'])
+        self.assertEqual(view['synthetic_identity_requests'], 1)
+        self.assertIn('n/a', '\n'.join(usage.render_trend(view)))
+
+    def test_empty_and_bad_by(self):
+        self.assertIn('no requests', usage.render_trend(usage.trend([], pricing.load_prices(), 'day', timezone.utc))[-1])
+        with self.assertRaises(ValueError):
+            usage.trend([], pricing.load_prices(), 'month', timezone.utc)
+
+
+class PlanValueTests(unittest.TestCase):
+    def test_value_versus_price_break_even_and_partial_month(self):
+        table = pricing.load_prices()
+        records = [at('2026-11-10', output=1_000_000, i=1), at('2026-12-02', output=1_000_000, i=2)]
+        view = usage.plan_value(records, table, {'claude': 1.0}, timezone.utc, None, None, NOW)
+        nov, dec = view['rows']
+        self.assertEqual((nov['month'], dec['month']), ('2026-11', '2026-12'))
+        self.assertFalse(nov['partial'])
+        self.assertTrue(dec['partial'])  # December is still running at NOW
+        self.assertTrue(nov['break_even_reached'])
+        self.assertEqual(nov['to_break_even'], 0.0)
+        self.assertGreater(nov['multiple'], 1)
+        big = usage.plan_value(records, table, {'claude': 1e5}, timezone.utc, None, None, NOW)
+        self.assertFalse(big['rows'][0]['break_even_reached'])
+        self.assertGreater(big['rows'][0]['to_break_even'], 0)
+        self.assertIn('not what you paid', '\n'.join(usage.render_plan_value(view)))
+
+    def test_only_harnesses_with_a_price_and_unpriced_value_is_none(self):
+        table = pricing.load_prices()
+        view = usage.plan_value([at('2026-12-02', harness='codex', model='gpt-6-sol', provider='openai', output=5), at('2026-12-02', model='no-such-model-xyz', output=5, i=2)],
+                                table, {'claude': 20.0}, timezone.utc, None, None, NOW)
+        self.assertEqual([r['harness'] for r in view['rows']], ['claude'])
+        self.assertIsNone(view['rows'][0]['value'])
+        self.assertIsNone(view['rows'][0]['break_even_reached'])
+        self.assertIn('n/a', '\n'.join(usage.render_plan_value(view)))
+
+    def test_no_prices_no_section(self):
+        self.assertEqual(usage.render_plan_value(usage.plan_value([at('2026-12-02', output=5)], pricing.load_prices(), {}, timezone.utc)), [])
+
+
+class PerModelMeterTests(unittest.TestCase):
+    def test_codex_per_model_limit_is_its_own_meter(self):
+        base = dict(harness='codex', plan_type='pro', minutes=300, used_percent=10.0, resets_at='2026-12-08T15:00:00+00:00', observed_at='2026-12-08T11:55:00+00:00')
+        rows = [dict(base, account=None), dict(base, account='codex_bengalfox', used_percent=70.0)]
+        out = usage.build([rec('codex', 'gpt-6-sol', 'openai', fresh_input=1)], pricing.load_prices(), rows, now=NOW)
+        self.assertEqual([m['used_percent'] for m in out['meters']], [10.0, 70.0])
+        text = usage.render_text(out, timezone.utc)
+        self.assertIn('codex_bengalfox 5h', text)
+        self.assertIn(' 70%', text)

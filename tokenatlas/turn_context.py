@@ -109,6 +109,25 @@ def _span(raw: dict, *stamps: object) -> None:
         raw["end"] = max(raw["end"] or found, found)
 
 
+def _nlines(text: object) -> int:
+    return len(text.splitlines()) if isinstance(text, str) else 0
+
+
+def _claude_edit_lines(name: object, tool_input: dict) -> tuple[int, int] | None:
+    """(added, removed) line counts of one Claude Edit/MultiEdit/Write call, numbers only (TOKEN-228): the lines of the text written and of the
+    text replaced, not a diff, so a rewritten line counts once on each side. NotebookEdit and unknown shapes give None (not counted, not zero)."""
+    if name == "Write":
+        return (_nlines(tool_input.get("content")), 0) if isinstance(tool_input.get("content"), str) else None
+    if name == "Edit":
+        old, new = tool_input.get("old_string"), tool_input.get("new_string")
+        return (_nlines(new), _nlines(old)) if isinstance(old, str) and isinstance(new, str) else None
+    if name == "MultiEdit" and isinstance(tool_input.get("edits"), list):
+        pairs = [(e.get("old_string"), e.get("new_string")) for e in tool_input["edits"] if isinstance(e, dict)]
+        if pairs and all(isinstance(o, str) and isinstance(n, str) for o, n in pairs):
+            return sum(_nlines(n) for _, n in pairs), sum(_nlines(o) for o, _ in pairs)
+    return None
+
+
 def _tools(raw: dict, harness: str, names_inputs: list[tuple[object, object]]) -> None:
     """Count tool calls per category; shell/Bash command text only feeds PR detection."""
     counts = {"shell": 0, "edits": 0, "web": 0, "subagents": 0}
@@ -190,7 +209,7 @@ def _claude(sources: object, session: str, turn_id: str) -> dict | None:
         message = _mapping(head.get("message"))
         raw["inputs"] = [_strip_claude_wrappers(_blocks_text(message.get("content", head.get("content"))))]
         raw["count"] = 1
-        calls = {}
+        calls, edited = {}, [0, 0]
         for row in [head, *body]:
             raw["cwd"] = raw["cwd"] or _meta_text(row.get("cwd"), limit=4096)
             raw["branch"] = raw["branch"] or _meta_text(row.get("gitBranch"), limit=256)
@@ -202,7 +221,13 @@ def _claude(sources: object, session: str, turn_id: str) -> dict | None:
                     raw["final"] = block["text"]
                 elif block.get("type") == "tool_use":
                     calls[block.get("id") or id(block)] = (block.get("name"), _mapping(block.get("input")).get("command"))
+                    lines = _claude_edit_lines(block.get("name"), _mapping(block.get("input")))
+                    if lines is not None:
+                        edited[0] += lines[0]
+                        edited[1] += lines[1]
         _tools(raw, "claude", list(calls.values()))
+        if any(edited):
+            raw["act"]["lines_added"], raw["act"]["lines_removed"] = edited
         return raw
     return None
 
