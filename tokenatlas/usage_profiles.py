@@ -53,8 +53,16 @@ def _clean(data: object) -> dict:
     prices = {h: float(v) for h, v in prices.items() if h in ("claude", "codex") and valid_price(v)}
     credits = data.get("credits") if isinstance(data.get("credits"), dict) else {}
     credits = {h: {"balance": float(v["balance"]), "entered_at": v["entered_at"]} for h, v in credits.items()
-               if h == "codex" and isinstance(v, dict) and valid_balance(v.get("balance")) and isinstance(v.get("entered_at"), str) and len(v["entered_at"]) <= 40}
+               if h == "codex" and isinstance(v, dict) and valid_balance(v.get("balance")) and _aware_iso(v.get("entered_at"))}
     return {"plans": plans, "plan_prices": prices, "credits": credits, "local_providers": local}
+
+
+def _aware_iso(value: object) -> bool:
+    from datetime import datetime
+    try:
+        return isinstance(value, str) and len(value) <= 40 and datetime.fromisoformat(value).tzinfo is not None
+    except ValueError:
+        return False
 
 
 def valid_balance(value: object) -> bool:

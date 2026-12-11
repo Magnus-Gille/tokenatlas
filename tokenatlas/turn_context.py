@@ -209,11 +209,13 @@ def _claude(sources: object, session: str, turn_id: str) -> dict | None:
         message = _mapping(head.get("message"))
         raw["inputs"] = [_strip_claude_wrappers(_blocks_text(message.get("content", head.get("content"))))]
         raw["count"] = 1
-        calls, edited = {}, [0, 0]
+        calls, edit_lines, failed = {}, {}, set()
         for row in [head, *body]:
             raw["cwd"] = raw["cwd"] or _meta_text(row.get("cwd"), limit=4096)
             raw["branch"] = raw["branch"] or _meta_text(row.get("gitBranch"), limit=256)
             _span(raw, row.get("timestamp"))
+            if row.get("type") == "user":  # a failed edit (string not found, permission denied) changed nothing
+                failed.update(b.get("tool_use_id") for b in _blocks(_mapping(row.get("message")), row) if b.get("type") == "tool_result" and b.get("is_error"))
             if row.get("type") != "assistant":
                 continue
             for block in _blocks(_mapping(row.get("message")), row):
@@ -223,9 +225,9 @@ def _claude(sources: object, session: str, turn_id: str) -> dict | None:
                     calls[block.get("id") or id(block)] = (block.get("name"), _mapping(block.get("input")).get("command"))
                     lines = _claude_edit_lines(block.get("name"), _mapping(block.get("input")))
                     if lines is not None:
-                        edited[0] += lines[0]
-                        edited[1] += lines[1]
+                        edit_lines[block.get("id") or id(block)] = lines
         _tools(raw, "claude", list(calls.values()))
+        edited = [sum(v[i] for k, v in edit_lines.items() if k not in failed) for i in (0, 1)]
         if any(edited):
             raw["act"]["lines_added"], raw["act"]["lines_removed"] = edited
         return raw

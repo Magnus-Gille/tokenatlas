@@ -199,7 +199,7 @@ class TitlesTests(unittest.TestCase):
         view, calls = self.thread()
         row = view['rows'][0]
         self.assertEqual(row['title'], 'Fix the bug')
-        self.assertEqual(row['made'], dict(pr_refs=['240'], pr_create_commands=1, commit_subjects=2, edits=6, edits_partial=False, subagents=2, lines_added=None, lines_removed=None))
+        self.assertEqual(row['made'], dict(pr_refs=['240'], pr_create_commands=1, commit_subjects=2, edits=6, edits_partial=False, subagents=2, lines_added=None, lines_removed=None, lines_partial=True))
         self.assertEqual(sorted(c[0] for c in calls), ['t1', 't2'])
         text = self.render(view)
         self.assertIn('Fix the bug', text)
@@ -327,8 +327,8 @@ class TrendTests(unittest.TestCase):
 class PlanValueTests(unittest.TestCase):
     def test_value_versus_price_break_even_and_partial_month(self):
         table = pricing.load_prices()
-        records = [at('2026-11-10', output=1_000_000, i=1), at('2026-12-02', output=1_000_000, i=2)]
-        view = usage.plan_value(records, table, {'claude': 1.0}, timezone.utc, None, None, NOW)
+        records = [at('2026-11-01', 0, output=1_000_000, i=1), at('2026-12-02', output=1_000_000, i=2)]
+        view = usage.plan_value(records, table, {'claude': 1.0}, timezone.utc, None, NOW)
         nov, dec = view['rows']
         self.assertEqual((nov['month'], dec['month']), ('2026-11', '2026-12'))
         self.assertFalse(nov['partial'])
@@ -336,7 +336,7 @@ class PlanValueTests(unittest.TestCase):
         self.assertTrue(nov['break_even_reached'])
         self.assertEqual(nov['to_break_even'], 0.0)
         self.assertGreater(nov['multiple'], 1)
-        big = usage.plan_value(records, table, {'claude': 1e5}, timezone.utc, None, None, NOW)
+        big = usage.plan_value(records, table, {'claude': 1e5}, timezone.utc, None, NOW)
         self.assertFalse(big['rows'][0]['break_even_reached'])
         self.assertGreater(big['rows'][0]['to_break_even'], 0)
         self.assertIn('not what you paid', '\n'.join(usage.render_plan_value(view)))
@@ -344,7 +344,7 @@ class PlanValueTests(unittest.TestCase):
     def test_only_harnesses_with_a_price_and_unpriced_value_is_none(self):
         table = pricing.load_prices()
         view = usage.plan_value([at('2026-12-02', harness='codex', model='gpt-6-sol', provider='openai', output=5), at('2026-12-02', model='no-such-model-xyz', output=5, i=2)],
-                                table, {'claude': 20.0}, timezone.utc, None, None, NOW)
+                                table, {'claude': 20.0}, timezone.utc, None, NOW)
         self.assertEqual([r['harness'] for r in view['rows']], ['claude'])
         self.assertIsNone(view['rows'][0]['value'])
         self.assertIsNone(view['rows'][0]['break_even_reached'])
@@ -363,3 +363,55 @@ class PerModelMeterTests(unittest.TestCase):
         text = usage.render_text(out, timezone.utc)
         self.assertIn('codex_bengalfox 5h', text)
         self.assertIn(' 70%', text)
+
+
+class ReviewFixTests(unittest.TestCase):
+    def test_lower_bound_below_price_is_unknown_and_an_upper_bound(self):
+        view = usage.plan_value([at('2026-11-10', model='no-such-model-xyz', output=5, i=1), at('2026-11-11', output=10, i=2)], pricing.load_prices(), {'claude': 100.0}, timezone.utc, None, NOW)
+        r = view['rows'][0]
+        self.assertIsNone(r['break_even_reached'])
+        self.assertTrue(r['to_break_even_upper_bound'])
+        text = '\n'.join(usage.render_plan_value(view))
+        self.assertIn('at most', text)
+        self.assertNotIn('at least', text)
+
+    def test_other_providers_are_not_counted_against_the_plan(self):
+        view = usage.plan_value([at('2026-11-10', output=1_000_000, i=1), at('2026-11-10', provider='amazon-bedrock', output=1_000_000, i=2)], pricing.load_prices(), {'claude': 1.0}, timezone.utc, None, NOW)
+        self.assertEqual(view['excluded_requests'], 1)
+        self.assertEqual(view['rows'][0]['requests'], 1)
+
+    def test_first_month_of_collection_is_partial_and_months_filter(self):
+        records = [at('2026-10-20', output=5, i=1), at('2026-11-02', output=5, i=2)]
+        view = usage.plan_value(records, pricing.load_prices(), {'claude': 5.0}, timezone.utc, None, NOW, months=('2026-11', '2026-11'))
+        self.assertEqual([(r['month'], r['partial']) for r in view['rows']], [('2026-11', False)])
+        view = usage.plan_value(records, pricing.load_prices(), {'claude': 5.0}, timezone.utc, None, NOW)
+        self.assertTrue(view['rows'][0]['partial'])
+
+    def test_no_zone_uses_platform_rules_per_date(self):
+        import os, time
+        old = os.environ.get('TZ')
+        os.environ['TZ'] = 'Europe/Stockholm'
+        time.tzset()
+        try:
+            view = usage.trend([at('2026-07-01', 22, fresh_input=1)], pricing.load_prices(), 'day', None)
+            self.assertEqual(view['buckets'][0]['bucket'], '2026-07-02')  # CEST, not December's +01:00
+        finally:
+            if old is None:
+                del os.environ['TZ']
+            else:
+                os.environ['TZ'] = old
+            time.tzset()
+
+    def test_trend_marks_cut_buckets_and_bar_never_exceeds_width(self):
+        records = [at('2026-12-06', fresh_input=1, cache_write=1, cache_read=13, output=1, i=1), at('2026-12-08', fresh_input=1, i=2)]
+        start = datetime(2026, 12, 6, 12, tzinfo=timezone.utc)
+        view = usage.trend(records, pricing.load_prices(), 'day', timezone.utc, None, start, None, NOW)
+        self.assertEqual([b['partial'] for b in view['buckets']], [True, True])  # cut by the range start, and today
+        for line in usage.render_trend(view):
+            if 'cache read' in line:
+                self.assertLessEqual(len(line.split('  ')[-1].split(' cache read')[0]), 24 + 1)
+
+    def test_credits_note_follows_harness_and_keeps_decimals(self):
+        c = {'codex': {'balance': 250.75, 'entered_at': '2026-12-01T00:00:00+00:00'}}
+        self.assertIn('250.75', '\n'.join(usage.render_credits(c, NOW, timezone.utc)))
+        self.assertEqual(usage.render_credits(c, NOW, timezone.utc, 'claude'), [])

@@ -1,15 +1,20 @@
 import json
-import unittest
 
+from test_fresh_report import Base
 from test_plans_cli import PRICES, PlansCli, row
 
 
-class UsageTrendCli(PlansCli):
+class UsageTrendCli(Base):
+    insert = PlansCli.insert
+
     def usage(self, *args):
         return self.run_cli('usage', '--prices', str(self.prices), '--start', '2026-09-01T00:00:00+00:00', '--end', '2026-10-01T00:00:00+00:00', '--timezone', 'UTC', *args)
 
     def setUp(self):
         super().setUp()
+        self.state.mkdir(parents=True, exist_ok=True)
+        self.prices = self.state / 'prices.json'
+        self.prices.write_text(json.dumps(PRICES))
         self.insert([row('a', '2026-09-03T10:00:00+00:00', 't1'), row('b', '2026-09-04T10:00:00+00:00', 't2', session='s2')])
 
     def test_by_day_adds_trend_to_json_and_text(self):
@@ -46,13 +51,17 @@ class UsageTrendCli(PlansCli):
         self.assertEqual(self.run_cli('plan', 'credits', 'remove', '--harness', 'codex')[0], 0)
         self.assertNotIn('credits', json.loads(self.usage('--json')[1]))
 
+    def test_hand_edited_bad_credits_date_is_dropped(self):
+        self.assertEqual(self.run_cli('plan', 'credits', 'set', '--harness', 'codex', '5')[0], 0)
+        path = self.db.with_name('usage-profile.json')
+        path.write_text(json.dumps({'credits': {'codex': {'balance': 5, 'entered_at': '2026-12-01'}}}))
+        path.chmod(0o600)
+        code, out, err = self.usage()
+        self.assertEqual(code, 0, err)
+        self.assertNotIn('credits balance', out)
+
     def test_bad_price_rejected(self):
         for bad in ('0', '-5', 'nan', '1e9'):
             code, out, err = self.run_cli('plan', 'price', 'set', '--harness', 'claude', bad)
             self.assertNotEqual(code, 0, bad)
 
-
-def load_tests(loader, tests, pattern):
-    suite = unittest.TestSuite()
-    suite.addTests(loader.loadTestsFromNames([f'test_usage_trend_cli.UsageTrendCli.{n}' for n in ('test_by_day_adds_trend_to_json_and_text', 'test_plan_price_roundtrip_and_value_section', 'test_credits_balance_is_a_dated_manual_note', 'test_bad_price_rejected')]))
-    return suite

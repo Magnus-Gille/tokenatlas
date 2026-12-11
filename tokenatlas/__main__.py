@@ -864,19 +864,19 @@ def _main(argv=None):
                     if args.window:
                         scope=_select_records(everything,None,None,args.harness,args.project)
                         result['windows'],result['windows_skipped']=_usage.scoped_windows(scope,rows,table,args.window,now,assign,memo,max(1,args.threads),{r['harness'] for r in scope},(lambda view,rs:_usage.enrich_threads(view,rs,assign(rs),local,universe=(everything,assigned),memo=titles_memo)) if args.titles else None)
-                zone=ZoneInfo(args.timezone) if args.timezone else (_usage.local_zone() or _usage._tz(None))
-                if args.by:result['trend']=_usage.trend(selected,table,args.by,zone,memo)
+                zone=ZoneInfo(args.timezone) if args.timezone else _usage.local_zone()  # None: the platform's rules for each date
+                if args.by:result['trend']=_usage.trend(selected,table,args.by,zone,memo,start,end,now)
                 profile=usage_profiles.load(args.db)
                 if profile.get('credits'):result['credits']=profile['credits']
                 prices=profile.get('plan_prices') or {}
-                if prices:  # whole calendar months the range touches, all projects: a plan is account-wide
-                    month_start=(start.astimezone(zone).replace(day=1,hour=0,minute=0,second=0,microsecond=0) if start else None)
-                    result['plan_value']=_usage.plan_value([r for r in _select_records(everything,month_start,end,args.harness,None)],table,prices,zone,None,end,now,memo)
+                if prices:  # every calendar month the range touches, all projects (a plan is account-wide); the whole history, so the first month of collection is marked partial
+                    lo=start.astimezone(zone) if start else None;hi=((end or now)-timedelta(microseconds=1)).astimezone(zone)
+                    result['plan_value']=_usage.plan_value(_select_records(everything,None,None,args.harness,None),table,prices,zone,end,now,memo,(f'{lo.year:04d}-{lo.month:02d}' if lo else '0000-00',f'{hi.year:04d}-{hi.month:02d}'))
                 done()
                 if args.json:emit('usage',result)
                 else:
                     text=_usage.render_text(result,ZoneInfo(args.timezone) if args.timezone else None)
-                    extra=(_usage.render_trend(result['trend']) if result.get('trend') else [])+(_usage.render_plan_value(result['plan_value']) if result.get('plan_value') else [])+_usage.render_credits(result.get('credits'),now,zone)
+                    extra=(_usage.render_trend(result['trend']) if result.get('trend') else [])+(_usage.render_plan_value(result['plan_value']) if result.get('plan_value') else [])+_usage.render_credits(result.get('credits'),now,zone,args.harness)
                     print(text+('\n'+'\n'.join(extra) if extra else ''))
                 return 0
             if args.command=='cache':
