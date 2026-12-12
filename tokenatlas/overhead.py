@@ -17,7 +17,7 @@ from pathlib import Path
 from tokenatlas import progress
 
 CHARS_PER_TOKEN = 4
-HARNESSES = ('claude', 'codex', 'pi', 'opencode')
+HARNESSES = ('claude', 'codex', 'pi', 'opencode', 'antigravity')
 RESIDUAL_LABEL = 'other: tools, first prompt, unlogged'
 COST_LABEL = 'API-equivalent at list price, estimate'
 NOTE = ("Relative measures are usage-normalized. Token counts come from each provider's own tokenizer (Claude"
@@ -331,10 +331,148 @@ def _scan_opencode(root):
     return [r for r in rows.values() if r['floor_tokens'] is not None or r['skill_uses']]
 
 
+def _unquote_ag_arg(value):
+    if not isinstance(value, str):
+        return None
+    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        try:
+            decoded = json.loads(value)
+            if isinstance(decoded, str):
+                return decoded
+        except ValueError:
+            pass
+    return value
+
+
+def _scan_antigravity_transcript_skills(tf, cid):
+    """Scan an Antigravity transcript.jsonl for read_file/view_file skill reads."""
+    trows = list(_rows(tf))
+    by_step = {r['step_index']: r for r in trows if isinstance(r.get('step_index'), int)}
+    by_call_id = {}
+    for r in trows:
+        if r.get('type') not in ('PLANNER_RESPONSE', 'USER_INPUT'):
+            cid_key = r.get('tool_call_id') or r.get('call_id')
+            if isinstance(cid_key, str) and cid_key:
+                by_call_id[cid_key] = r
+    first_ts, parent_cid, uses = None, None, []
+    for pos, r in enumerate(trows):
+        ts = r.get('created_at') or r.get('timestamp')
+        if ts and first_ts is None:
+            first_ts = ts
+        if parent_cid is None:
+            parent = r.get('parent_conversation_id') or r.get('parent_session_id')
+            if isinstance(parent, str) and parent and parent != cid:
+                parent_cid = parent
+        tool_calls = r.get('tool_calls')
+        if not isinstance(tool_calls, list):
+            continue
+        sidx = r.get('step_index')
+        for j, tc in enumerate(tool_calls):
+            if not isinstance(tc, dict) or tc.get('name') not in ('read_file', 'view_file'):
+                continue
+            args = _dict(tc.get('args') or tc.get('arguments') or tc.get('input'))
+            raw_path = _unquote_ag_arg(
+                args.get('Path') or args.get('AbsolutePath') or args.get('path')
+                or args.get('absolute_path') or args.get('file_path'))
+            if not raw_path:
+                continue
+            m = _SKILL_PATH.search(raw_path)
+            if not m:
+                continue
+            res = None
+            tc_id = tc.get('id') or tc.get('call_id') or tc.get('tool_call_id')
+            if isinstance(tc_id, str) and tc_id in by_call_id:
+                res = by_call_id[tc_id]
+            elif isinstance(sidx, int):
+                cand = by_step.get(sidx + 1 + j)
+                if cand is not None and cand.get('type') not in ('PLANNER_RESPONSE', 'USER_INPUT'):
+                    res = cand
+            elif pos + 1 + j < len(trows):
+                cand = trows[pos + 1 + j]
+                if cand.get('type') not in ('PLANNER_RESPONSE', 'USER_INPUT'):
+                    res = cand
+            chars = _text_len(res.get('content') if res.get('content') is not None else res.get('output')) if res is not None else 0
+            uses.append({'name': m.group('name'), 'chars': chars, 'ts': ts, 'source': 'exact'})
+    return uses, first_ts, bool(parent_cid)
+
+
+def _scan_antigravity(root):
+    from tokenatlas import why
+    root_path = Path(root)
+    sources = why.antigravity_sources(root_path)
+    if not sources:
+        return []
+    epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    far_future = datetime(9999, 1, 1, tzinfo=timezone.utc)
+    records = why.collect_antigravity(root_path, epoch, far_future, paths=sources)
+    rows = {}
+    for rec in records:
+        sid = rec.session_id
+        sub = bool(rec.parent_session_id)
+        row = rows.setdefault(sid, _session('antigravity', sid, sub))
+        if sub:
+            row['is_subagent'] = True
+        ts_dt = rec.session_started_at or rec.timestamp
+        if ts_dt is not None:
+            ts_str = ts_dt.astimezone(timezone.utc).isoformat().replace('+00:00', 'Z')
+            if row['first_ts'] is None or _moment(ts_str) < _moment(row['first_ts']):
+                row['first_ts'] = ts_str
+        inp, write, read = _int(rec.fresh_input), _int(rec.cache_write), _int(rec.cache_read)
+        if inp + write + read > 0:
+            row['calls'] += 1
+            _floor(row, inp, write, read)
+
+    transcripts, app_dirs = {}, set()
+    for path in sources:
+        app_dir = why._antigravity_app_dir(path)
+        app_dirs.add(app_dir)
+        if path.name == 'transcript.jsonl':
+            cid = (path.parent.parent.parent.name
+                   if path.parent.name == 'logs' and path.parent.parent.name == '.system_generated'
+                   else path.parent.name)
+            transcripts.setdefault(cid, path)
+        elif path.suffix == '.db':
+            cid = path.stem
+            if cid not in rows:
+                try:
+                    with why._open_sqlite_readonly(path) as con:
+                        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                        if 'trajectory_meta' in tables:
+                            meta_row = con.execute('SELECT cascade_id FROM trajectory_meta LIMIT 1').fetchone()
+                            if meta_row and isinstance(meta_row[0], str) and meta_row[0]:
+                                cid = meta_row[0]
+                except (sqlite3.Error, OSError):
+                    pass
+            for cand_cid in dict.fromkeys((path.stem, cid)):
+                tf = app_dir / 'brain' / cand_cid / '.system_generated' / 'logs' / 'transcript.jsonl'
+                if tf.is_file():
+                    transcripts.setdefault(cid, tf)
+                    break
+    for sid in rows:
+        if sid not in transcripts:
+            for app_dir in sorted(app_dirs):
+                tf = app_dir / 'brain' / sid / '.system_generated' / 'logs' / 'transcript.jsonl'
+                if tf.is_file():
+                    transcripts[sid] = tf
+                    break
+
+    for cid, tf in sorted(transcripts.items()):
+        uses, first_ts, is_sub = _scan_antigravity_transcript_skills(tf, cid)
+        if uses:
+            row = rows.setdefault(cid, _session('antigravity', cid, is_sub))
+            if row['first_ts'] is None and first_ts:
+                row['first_ts'] = first_ts
+            row['skill_uses'].extend(uses)
+
+    return [r for _, r in sorted(rows.items()) if r['floor_tokens'] is not None or r['skill_uses']]
+
+
 def scan(harness, root):
     """Session dicts for one harness root.  `calls` counts distinct priced requests (Claude requestId, else
-    message id; Codex distinct cumulative totals; Pi responseId/entry id; OpenCode assistant messages with tokens)."""
-    return {'claude': _scan_claude, 'codex': _scan_codex, 'pi': _scan_pi, 'opencode': _scan_opencode}[harness](root)
+    message id; Codex distinct cumulative totals; Pi responseId/entry id; OpenCode assistant messages with tokens;
+    Antigravity model calls with tokens)."""
+    return {'claude': _scan_claude, 'codex': _scan_codex, 'pi': _scan_pi, 'opencode': _scan_opencode,
+            'antigravity': _scan_antigravity}[harness](root)
 
 
 def ensure(db):
@@ -729,6 +867,13 @@ def explain_empty(args, total, newest, skipped_roots, scanned):
             f'{total} overhead {plural} stored but none match{scope}. {after}. {advice}' + skipped)
 
 
+def _root_exists(path):
+    try:
+        return Path(path).exists()
+    except OSError:
+        return False
+
+
 def run(args):
     """`overhead` command: optional rescan of the default roots, then the report; returns the exit status."""
     from tokenatlas import why
@@ -737,16 +882,21 @@ def run(args):
     from tokenatlas.history import History
     if not args.refresh and not args.db.expanduser().is_file():
         raise NotFound('history database does not exist; run refresh or overhead --refresh first')
-    roots = {h: why.harness_root(h)[0] for h in ('claude', 'codex', 'pi', 'opencode')}
+    roots = {h: [why.harness_root(h)[0]] for h in ('claude', 'codex', 'pi', 'opencode')}
+    roots['antigravity'] = list(why.antigravity_roots())
     scanned, skipped = [], []
     with History(args.db, read_only=not args.refresh) as history:
         db = history.connection
         if args.refresh:
             for h in (args.harness,) if args.harness else HARNESSES:
-                if Path(roots[h]).exists():
+                existing = [Path(r) for r in roots[h] if _root_exists(r)]
+                if existing:
                     with progress.step(f'Scan {h}'):
+                        sessions = []
+                        for r in existing:
+                            sessions.extend(scan(h, r))
                         db.execute('BEGIN')
-                        save(db, h, scan(h, roots[h]))
+                        save(db, h, sessions)
                     scanned.append(h)
                 else:
                     skipped.append(h)

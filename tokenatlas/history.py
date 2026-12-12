@@ -35,7 +35,7 @@ DIAGNOSTIC_KEYS = ('malformed_lines', 'partial_lines', 'unparsed_usage_lines', '
 # rewrite inside one filesystem timestamp tick leaves the metadata fingerprint unchanged (TOKEN-173). Like git's
 # "racily clean" index entries. 2 s covers the coarsest common timestamps (FAT; HFS+ has 1 s).
 RACY_FINGERPRINT_NS = 2 * 10**9
-HARNESS_REVISION = {'pi': 3, 'codex': 7, 'claude': 3, 'opencode': 4}  # bump to force a re-read of one harness's files only (appended to its fingerprint)
+HARNESS_REVISION = {'pi': 3, 'codex': 7, 'claude': 3, 'opencode': 4, 'antigravity': 1}  # bump to force a re-read of one harness's files only (appended to its fingerprint)
 FIELDS = ('fresh_input', 'cache_read', 'cache_write', 'output')
 ALL_FIELDS = FIELDS + ('reasoning',)
 
@@ -180,6 +180,10 @@ def normalize(record, machine):
         tokens = dict(fresh_input=raw.get('input'), cache_read=raw.get('cache', {}).get('read'),
                       cache_write=raw.get('cache', {}).get('write'), output=output,
                       reasoning=reasoning)
+    elif record.harness == 'antigravity':
+        tokens = dict(fresh_input=raw.get('input_tokens'), cache_read=raw.get('cache_read_input_tokens'),
+                      cache_write=raw.get('cache_write_input_tokens'), output=raw.get('output_tokens'),
+                      reasoning=raw.get('reasoning_output_tokens'))
     else:
         raise ValueError(f'unsupported harness {record.harness}')
     output_final = getattr(record, 'output_final', None)
@@ -230,7 +234,7 @@ def normalize(record, machine):
         'harness': record.harness, 'provider': text(record.provider, default='unknown'),
         'harness_version': version,
         'collector': f'why-history@{COLLECTOR_VERSION}',
-        'source_type': {'claude':'transcript','codex':'rollout','pi':'session','opencode':'database'}[record.harness],
+        'source_type': {'claude':'transcript','codex':'rollout','pi':'session','opencode':'database','antigravity':'conversation'}[record.harness],
         'session': text(record.session_id, default='unknown'),
         'parent_session': text(getattr(record, 'parent_session_id', None)),
         'session_started_at': (getattr(record, 'session_started_at', None).astimezone(timezone.utc).isoformat()
@@ -808,7 +812,7 @@ class History:
         return newest is not None and newest > cls._now_ns() - RACY_FINGERPRINT_NS
 
     def refresh(self, harness, root):
-        if harness not in ('claude', 'codex', 'pi', 'opencode'):
+        if harness not in ('claude', 'codex', 'pi', 'opencode', 'antigravity'):
             raise ValueError('unsupported harness')
         root = Path(root).expanduser().absolute()
         c = self.connection
@@ -825,18 +829,24 @@ class History:
             expects_file = harness == 'opencode'
             dirty = False
             zstd_state = dict(decoder=None, error=None, skipped=0)
-            if not (root.is_file() if expects_file else root.is_dir()):
+            def walk_error(exc):
+                result['read_errors'] += 1
+                result['errors'].append(f'{type(exc).__name__}: {exc}')
+            if harness == 'antigravity':
+                valid_root = root.is_dir() or (root.is_file() and (root.suffix == '.db' or root.name == 'transcript.jsonl'))
+            else:
+                valid_root = root.is_file() if expects_file else root.is_dir()
+            if not valid_root:
                 result['status'] = 'missing'
                 result['errors'].append('source database is not a readable file' if expects_file else
                                         'source root is not a readable directory')
                 paths = []
             elif expects_file:
                 paths = [root]
+            elif harness == 'antigravity':
+                paths = why.antigravity_sources(root, onerror=walk_error)
             else:
                 pattern = {'claude':'*.jsonl', 'codex':'rollout-*.jsonl', 'pi':'*.jsonl'}[harness]
-                def walk_error(exc):
-                    result['read_errors'] += 1
-                    result['errors'].append(f'{type(exc).__name__}: {exc}')
                 listed = [Path(directory) / name
                           for directory, _, names in os.walk(root, onerror=walk_error) for name in names]
                 paths = sorted(p for p in listed if p.match(pattern) or
@@ -850,11 +860,13 @@ class History:
                         result['errors'].append(f'{len(odd)} Codex rollout file(s) have an unrecognised suffix and were not read (first: {odd[0]})')
             result['files_seen'] += len(paths)
             collect = {'claude':why.collect_claude, 'codex':why.collect_codex,
-                       'pi':why.collect_pi, 'opencode':why.collect_opencode}[harness]
+                       'pi':why.collect_pi, 'opencode':why.collect_opencode,
+                       'antigravity':why.collect_antigravity}[harness]
             for number, path in enumerate(paths, 1):
                 progress.count(number - 1, len(paths))
                 try:
-                    before = self.fingerprint(path, harness == 'opencode', harness)
+                    is_sqlite = harness == 'opencode' or (harness == 'antigravity' and path.suffix == '.db')
+                    before = self.fingerprint(path, is_sqlite, harness)
                     previous = c.execute('SELECT fingerprint,diagnostics FROM files WHERE harness=? AND path=?',
                                          (harness, str(path))).fetchone()
                     if previous and previous['fingerprint'] == before:
@@ -885,7 +897,7 @@ class History:
                         records = collect(root, datetime(1970,1,1,tzinfo=timezone.utc),
                                           datetime(9999,1,1,tzinfo=timezone.utc), paths=[path], strict=True,
                                           decoder=zstd_state['decoder'], diagnostics=diagnostics, **extra)
-                    elif harness != 'opencode':
+                    elif not is_sqlite:
                         with path.open('rb') as handle:
                             for raw in handle:
                                 try:
@@ -893,25 +905,48 @@ class History:
                                     if not isinstance(row, dict):
                                         diagnostics['malformed_lines'] += 1
                                     else:
-                                        message = why._mapping(row.get('message'))
-                                        if harness in ('claude', 'pi'):
-                                            raw_usage = message.get('usage')
-                                            timestamp = why.parse_iso_timestamp(row.get('timestamp') or message.get('timestamp'))
+                                        if harness == 'antigravity':
+                                            has_usage = row.get('type') == 'PLANNER_RESPONSE' and any(
+                                                k in row for k in ('input_tokens', 'cache_read_tokens', 'output_tokens', 'cache_write_tokens'))
+                                            timestamp = why.parse_iso_timestamp(row.get('created_at') or row.get('timestamp'))
+                                            if has_usage and timestamp is None:
+                                                diagnostics['unparsed_usage_lines'] += 1
                                         else:
-                                            payload = why._mapping(row.get('payload'))
-                                            raw_usage = why._mapping(payload.get('info')).get('last_token_usage') if payload.get('type') == 'token_count' else None
-                                            timestamp = why.parse_iso_timestamp(row.get('timestamp'))
-                                        if raw_usage is not None and (not isinstance(raw_usage, dict) or timestamp is None):
-                                            diagnostics['unparsed_usage_lines'] += 1
+                                            message = why._mapping(row.get('message'))
+                                            if harness in ('claude', 'pi'):
+                                                raw_usage = message.get('usage')
+                                                timestamp = why.parse_iso_timestamp(row.get('timestamp') or message.get('timestamp'))
+                                            else:
+                                                payload = why._mapping(row.get('payload'))
+                                                raw_usage = why._mapping(payload.get('info')).get('last_token_usage') if payload.get('type') == 'token_count' else None
+                                                timestamp = why.parse_iso_timestamp(row.get('timestamp'))
+                                            if raw_usage is not None and (not isinstance(raw_usage, dict) or timestamp is None):
+                                                diagnostics['unparsed_usage_lines'] += 1
                                 except (ValueError, UnicodeError):
                                     diagnostics['malformed_lines' if raw.endswith(b'\n') else 'partial_lines'] += 1
-                        records = collect(root, datetime(1970,1,1,tzinfo=timezone.utc),
-                                          datetime(9999,1,1,tzinfo=timezone.utc), paths=[path], strict=True, **extra)
+                        if harness == 'antigravity':
+                            collect_diag = dict.fromkeys(DIAGNOSTIC_KEYS, 0)
+                            records = collect(root, datetime(1970,1,1,tzinfo=timezone.utc),
+                                              datetime(9999,1,1,tzinfo=timezone.utc), paths=[path], strict=True,
+                                              diagnostics=collect_diag)
+                            diagnostics['unparsed_usage_lines'] = max(diagnostics['unparsed_usage_lines'], collect_diag['unparsed_usage_lines'])
+                            for k in ('schema_errors', 'stale_parser', 'orphan_rows', 'checks_skipped'):
+                                diagnostics[k] += collect_diag.get(k, 0)
+                            if collect_diag.get('notes'):
+                                diagnostics.setdefault('notes', []).extend(collect_diag['notes'])
+                        else:
+                            records = collect(root, datetime(1970,1,1,tzinfo=timezone.utc),
+                                              datetime(9999,1,1,tzinfo=timezone.utc), paths=[path], strict=True, **extra)
                     else:
                         try:
-                            records = collect(path, datetime(1970,1,1,tzinfo=timezone.utc),
-                                              datetime(9999,1,1,tzinfo=timezone.utc),
-                                              diagnostics=diagnostics)
+                            if harness == 'opencode':
+                                records = collect(path, datetime(1970,1,1,tzinfo=timezone.utc),
+                                                  datetime(9999,1,1,tzinfo=timezone.utc),
+                                                  diagnostics=diagnostics)
+                            else:
+                                records = collect(root, datetime(1970,1,1,tzinfo=timezone.utc),
+                                                  datetime(9999,1,1,tzinfo=timezone.utc), paths=[path],
+                                                  diagnostics=diagnostics)
                         except sqlite3.Error as exc:
                             result['read_errors'] += 1
                             result['errors'].append(f'{path}: {type(exc).__name__}: {exc}')
@@ -923,10 +958,10 @@ class History:
                     result['files_parsed'] += 1
                     source_newest_ms = diagnostics.pop('source_newest_ms', None)
                     notes = list(diagnostics.pop('notes', ()))
-                    changed = before != self.fingerprint(path, harness == 'opencode', harness)
+                    changed = before != self.fingerprint(path, is_sqlite, harness)
                     if changed:
                         result['changed_during_read'] += 1
-                        if harness != 'opencode':
+                        if not is_sqlite:
                             continue
                     known = c.execute('SELECT 1 FROM files WHERE harness=? AND path=?', (harness, str(path))).fetchone()
                     file_id = self._file_id(c, harness, str(path))
@@ -954,7 +989,7 @@ class History:
                         result[k] += diagnostics.get(k, 0)
                     # Never checkpoint an incomplete tail; try it again next refresh. Schema errors and stale parsers are checkpointed: they cannot self-heal without a source or code change, and either changes the fingerprint.
                     checkpoint = before if not diagnostics['partial_lines'] and not changed else None
-                    if checkpoint and self._racily_clean(path, harness == 'opencode'):
+                    if checkpoint and self._racily_clean(path, is_sqlite):
                         checkpoint = None  # reread next refresh: a same-size rewrite in this tick would keep the fingerprint (TOKEN-173)
                     result['errors'] += [f'{path}: {n}' for n in notes]
                     stored = (str(root),checkpoint,json.dumps({**diagnostics, **({'notes': notes} if notes else {})}))
@@ -1133,7 +1168,7 @@ class History:
         raw_session = session
         if isinstance(session, str):
             prefix, separator, candidate = session.partition(':')
-            if separator and prefix in ('claude','codex','pi','opencode'):
+            if separator and prefix in ('claude','codex','pi','opencode','antigravity'):
                 session_harness, raw_session = prefix, candidate
         if harness is not None and session_harness is not None and harness != session_harness:
             return []

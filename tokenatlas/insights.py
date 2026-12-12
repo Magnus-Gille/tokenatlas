@@ -18,7 +18,7 @@ from tokenatlas import credits as credit_rates, energy, limits, pricing, prompts
 I18N = Path(__file__).with_name('report_i18n.json')
 BIG_TURN = 50.0
 TOP_MODELS, ALTERNATIVES, MIN_SHARE = 5, 3, 0.10
-PUBLIC_HARNESS = frozenset(('claude', 'codex', 'pi', 'opencode'))  # the only harness names an aggregate fact may carry; an imported snapshot can name any
+PUBLIC_HARNESS = frozenset(('claude', 'codex', 'pi', 'opencode', 'antigravity'))  # the only harness names an aggregate fact may carry; an imported snapshot can name any
 PARTS = ('input', 'cache_write', 'cache_read', 'output')
 PREMIUM = ('speed=fast', 'service_tier=fast', 'service_tier=priority')  # flex is a discount, not a premium
 COMMON = ('ins_a_list', 'ins_a_scope')
@@ -515,7 +515,7 @@ def _quota_pct(x):
     return '< 1%' if whole < 1 else f"{'≈' if x['label'] == 'estimate' else '~'}{whole}%"
 
 
-_AGENT_NAMES = {'claude': 'Claude', 'codex': 'Codex', 'pi': 'Pi', 'opencode': 'OpenCode'}  # how a limit names its agent (not the Claude Code product name)
+_AGENT_NAMES = {'claude': 'Claude', 'codex': 'Codex', 'pi': 'Pi', 'opencode': 'OpenCode', 'antigravity': 'Antigravity'}  # how a limit names its agent (not the Claude Code product name)
 _LIMIT_NAMES = {'five_hour': '5-hour limit', 'weekly': 'weekly limit'}
 
 

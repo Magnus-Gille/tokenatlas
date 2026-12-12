@@ -620,6 +620,7 @@ class CliTests(unittest.TestCase):
     def run_cli(self, tmp, db, argv, roots=None):
         none = Path(tmp) / 'none'
         roots = {'CLAUDE_PROJECTS': none, 'CODEX_SESSIONS': none, 'PI_SESSIONS': none, 'OPENCODE_DB': Path(tmp) / 'none.db',
+                 'ANTIGRAVITY_DIR': none, 'ANTIGRAVITY_CLI_DIR': none, 'ANTIGRAVITY_IDE_DIR': none,
                  **(roots or {})}
         out, err = io.StringIO(), io.StringIO()
         with patch.multiple('tokenatlas.why', **roots), redirect_stdout(out), redirect_stderr(err):
@@ -687,7 +688,7 @@ class CliTests(unittest.TestCase):
             out, err = self.run_cli(tmp, db, ['--refresh', '--json'])
             data = json.loads(out)
             self.assertEqual(data['reason_code'], 'root_missing')
-            self.assertIn('claude, codex, pi, opencode', data['reason'])
+            self.assertIn('claude, codex, pi, opencode, antigravity', data['reason'])
             self.assertNotIn('Run `tokenatlas overhead --refresh`', data['reason'])
             self.assertIn(data['reason'], err)
 
@@ -708,7 +709,7 @@ class CliTests(unittest.TestCase):
             data = json.loads(out)
             self.assertEqual(data['reason_code'], 'rescan_found_nothing')
             self.assertIn('Rescanned claude', data['reason'])
-            self.assertIn('codex, pi, opencode', data['reason'])
+            self.assertIn('codex, pi, opencode, antigravity', data['reason'])
 
     def test_stale_rows_advise_refresh_and_grammar(self):
         with tempfile.TemporaryDirectory() as tmp:

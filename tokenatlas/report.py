@@ -24,9 +24,11 @@ from tokenatlas import subscriptions as subscription_plans
 PUBLIC_NAMES = dict(
     provider=frozenset('anthropic openai openai-codex openrouter opencode berget google mistral'.split()),
     origin=frozenset(('cli', 'claude-desktop', 'sdk-cli', 'sdk-py', 'sdk-ts', 'codex-tui', 'codex_cli_rs',
-                      'codex_exec', 'Codex Desktop', 'codex_work_desktop', 'vscode')),
+                      'codex_exec', 'Codex Desktop', 'codex_work_desktop', 'vscode',
+                      'antigravity-app', 'antigravity-cli', 'antigravity-ide', 'antigravity-web',
+                      'antigravity-sdk', 'antigravity')),
     effort=frozenset('none minimal low medium high xhigh max ultra auto'.split()),
-    harness=frozenset('claude codex pi opencode'.split()),
+    harness=frozenset('claude codex pi opencode antigravity'.split()),
     thread_kind=frozenset('main subagent automation'.split()),
     turn_confidence=frozenset('observed derived absent'.split()),
     speed=frozenset('standard fast'.split()),
@@ -53,7 +55,8 @@ def public_model_checker(*tables):
 # 5: canonical subscription plans are included in request rows and filters.
 # 6: provider-reported Berget environmental estimates are included per request;
 #    shared reports omit region and methodology strings.
-REDACTION_REVISION = 6
+# 7: Antigravity harness and public client origins (app, cli, ide, web, sdk) are allowed.
+REDACTION_REVISION = 7
 INSIGHT_DAYS = 30
 MAX_QUOTA_WINDOWS = 12
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -187,13 +190,14 @@ def _usage_payload(records, rows, assigned, shown, prompt_texts, prompt_context,
             plans.append(dict(harness='codex', plan=plan, source='snapshot', rows=[]))
             seen.add(key)
         next(x for x in plans if (x['harness'], x['plan'], x['source']) == key)['rows'].append(i)
-    manual = (profile.get('plans') or {}).get('claude')
-    if manual:
-        plans.append(dict(harness='claude', plan=safe_plan(manual, 'Claude'), source='manual',
-                          rows=[i for i, r in enumerate(records) if r.get('harness') == 'claude']))
+    for harness, kind in (('claude', 'Claude'), ('antigravity', 'Antigravity')):
+        manual = (profile.get('plans') or {}).get(harness)
+        if manual:
+            plans.append(dict(harness=harness, plan=safe_plan(manual, kind), source='manual',
+                              rows=[i for i, r in enumerate(records) if r.get('harness') == harness]))
 
-    covered = {h: {i for p in plans if p['harness'] == h for i in p['rows']} for h in ('claude', 'codex')}
-    for harness in ('claude', 'codex'):
+    covered = {h: {i for p in plans if p['harness'] == h for i in p['rows']} for h in ('claude', 'codex', 'antigravity')}
+    for harness in ('claude', 'codex', 'antigravity'):
         missing = [i for i, r in enumerate(records) if r.get('harness') == harness and i not in covered[harness]]
         if missing:
             plans.append(dict(harness=harness, plan='unknown', source='unknown', rows=missing))

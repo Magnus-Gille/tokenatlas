@@ -20,7 +20,7 @@ class DemoTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             out = Path(tmp)
             summary = json.loads((out / 'demo-summary.json').read_text())
-            self.assertEqual(set(summary['harnesses']), {'claude', 'codex', 'pi', 'opencode'})
+            self.assertEqual(set(summary['harnesses']), {'claude', 'codex', 'pi', 'opencode', 'antigravity'})
             self.assertTrue(all(h['observations'] > 0 for h in summary['harnesses'].values()))
             self.assertGreaterEqual(summary['session']['subagent_nodes'], 3)
             self.assertGreaterEqual(summary['session']['inferred_children'], 1)
@@ -38,7 +38,7 @@ class DemoTests(unittest.TestCase):
             self.assertEqual({(w['harness'], w['minutes']) for w in summary['quota_windows']}, {('codex', 10080), ('claude', 300), ('claude', 10080)})
             self.assertGreater(summary['claude_quota_snapshots'], 10)
             self.assertGreater(summary['quota_share_labels']['observed'], 0)
-            self.assertEqual({t['harness'] for t in top}, {'claude', 'codex', 'pi', 'opencode'})
+            self.assertEqual({t['harness'] for t in top}, {'claude', 'codex', 'pi', 'opencode', 'antigravity'})
             self.assertEqual(summary['report_features'], {
                 'local_provider': 'ollama', 'manual_claude_plan': 'max-5x',
                 'retained_top_k_only': True, 'unknown_project_or_branch': True,

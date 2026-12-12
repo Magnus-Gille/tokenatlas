@@ -1,6 +1,7 @@
 # TokenAtlas for coding agents
 
 Start with `tokenatlas --help`, then `<command> --help` for examples and defaults.
+Supported `--harness` values are `claude`, `codex`, `pi`, `opencode`, and `antigravity`.
 Analytics are offline. Put `--db /absolute/path/history.sqlite3` **before** the
 command to select a database; otherwise the default is
 `$XDG_STATE_HOME/tokenatlas/history.sqlite3` (`~/.local/state` when unset).
@@ -20,7 +21,7 @@ protocol (and can wrap another command); it is not a JSON analytics endpoint.
 | Costliest turn on a day | `top -n 1 --start 2026-10-03 --end 2026-10-04` | Read `prompts[0].cost`, `cost_complete`, `total_tokens`, `first_ts`, `last_ts`, `session`, `turn_id`, and `project_id`; `total_prompts` confirms the ranked population |
 | Cost by project in a week | `top -n 10000 --start 2026-09-21 --end 2026-09-28` | Sum non-null `prompts[].cost` by `project_id`; qualify each sum with `cost_complete`, and check `total_prompts`, `unattributed_observations`, and `by` for truncation/unattributed usage |
 | Compare two days' priced costs | `insights --start 2026-10-03 --end 2026-10-04` (repeat for next day) | Read `window`, request counts, and `facts[]` where `id == "cost_parts"`: `values.priced_cost`, `values.parts[]`, `price_assumptions`, `values.unpriced_requests`, and `values.unpriced_share` |
-| Why is Codex missing? | `doctor` | `roots.codex` (`path`, `source`), `imports[]` (`harness`, `status`, `errors`), `files_by_harness`, `notes` |
+| Why is a harness missing? | `doctor` | `roots.<harness>` (`claude`, `codex`, `pi`, `opencode`, `antigravity`; `path`, `source`), `imports[]` (`harness`, `status`, `errors`), `files_by_harness`, `notes` |
 | Count observations / group usage | `report --start 2026-10-03 --end 2026-10-04 --timezone UTC` | `totals.observations`, `groups.project_id`, `buckets`, `coverage_complete` |
 | Session and linked children | `session claude:SESSION_ID` | `root`, `root_key`, `total`, `models`, `coordination`, `efficiency`, `unassigned` |
 | Find rateable threads | `rate claude:SESSION_ID` | `root_session`, `threads[]` (`key`, `models`, `tokens`, `cost`) |

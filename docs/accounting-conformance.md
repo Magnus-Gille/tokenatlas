@@ -3,7 +3,7 @@
 `test_conformance.py` turns the accounting hazards from the AgentMeasure audit
 ([audit report](https://github.com/roy-tong/AgentMeasure/blob/main/campaigns/audit-report-2026-09.md),
 [casebook](https://github.com/roy-tong/AgentMeasure/blob/main/campaigns/measurement-casebook.md), MIT) into regression
-tests against the four importers (Claude Code including subagents, Codex, OpenCode, Pi; there is no Cowork-specific case). The data is
+tests against the five importers (Claude Code including subagents, Codex, OpenCode, Pi, Antigravity; there is no Cowork-specific case). The data is
 synthetic. A passing test means TokenAtlas does not have that specific bug; it does not certify the numbers in general.
 
 Convention used by every case: a call's total is fresh input + cache read + cache write + output. Reasoning is a subset
@@ -23,12 +23,13 @@ of output and is never added again.
 | Subagent transcript versus its parent | Claude | covered | `test_claude_subagent_transcript_is_separate_from_its_parent`, `test_claude_subagent_rows_copied_into_the_parent_count_once` |
 | `token_count` re-emitted with identical totals (class 2) | Codex | covered | `test_codex_reemitted_token_count_with_identical_totals_counts_once` |
 | Per-call deltas reconcile with the final cumulative total (class 2) | Codex | covered | `test_codex_per_call_usage_reconciles_with_the_final_cumulative_total` |
-| Input excludes cache, cache classes separate (class 3) | Claude, Pi | covered | `test_claude_input_excludes_cache_and_cache_classes_are_separate`, `test_pi_cache_classes_are_separate_from_input` |
+| Input excludes cache, cache classes separate (class 3) | Claude, Pi, Antigravity | covered | `test_claude_input_excludes_cache_and_cache_classes_are_separate`, `test_pi_cache_classes_are_separate_from_input`, `test_antigravity.py` (uncached `input_tokens` and `cache_read` stay separate, `cache_write=0`) |
 | Cached input is a subset of input (class 3) | Codex | covered | `test_codex_cached_input_is_a_subset_of_input` |
 | 5-minute and 1-hour cache writes sum, not add (class 3) | Claude | covered | `test_claude_cache_write_ttl_split_sums_without_double_counting` |
 | 1-hour cache write priced at 2x input, not 1.25x (class 3) | all | covered elsewhere | `test_pricing.py` (separate `cache_write_5m` and `cache_write_1h` prices; no split means `partial`, not a guess) |
-| Reasoning tokens are a subset of output | Claude, Codex, OpenCode | covered | `test_claude_thinking_tokens_are_a_subset_of_output`, `test_codex_reasoning_is_a_subset_of_output`, `test_opencode_reasoning_is_reported_as_a_subset_of_output` |
-| Retries and errors: a failed attempt with no usage is not a call | Claude, OpenCode, Pi | covered | `test_claude_failed_retry_without_usage_adds_nothing`, `test_opencode_failed_request_without_tokens_adds_nothing`, `test_pi_response_without_usage_adds_nothing` |
+| Reasoning tokens are a subset of output | Claude, Codex, OpenCode, Antigravity | covered | `test_claude_thinking_tokens_are_a_subset_of_output`, `test_codex_reasoning_is_a_subset_of_output`, `test_opencode_reasoning_is_reported_as_a_subset_of_output`, `test_antigravity.py` |
+| Retries and errors: a failed attempt with no usage is not a call | Claude, OpenCode, Pi, Antigravity | covered | `test_claude_failed_retry_without_usage_adds_nothing`, `test_opencode_failed_request_without_tokens_adds_nothing`, `test_pi_response_without_usage_adds_nothing`, `test_antigravity.py` (failed generations without usage are ignored; 429 `RESOURCE_EXHAUSTED` emits a zero-token limit event) |
+| Conversation `.db` preferred over sibling `transcript.jsonl` without double-counting | Antigravity | covered | `test_antigravity.py` (`conversations/<cid>.db` wins over `brain/<cid>/.system_generated/logs/transcript.jsonl`; standalone `transcript.jsonl` is used only when no `.db` exists) |
 | A retried request repeating its id counts once | Claude | covered | `test_claude_retry_that_repeats_a_request_id_counts_once` |
 | A zero-token event adds nothing | Codex | covered | `test_codex_event_with_zero_counters_adds_no_tokens` |
 | Fork rollout repeats the parent's `session_meta` and replays nothing (class 5, TOKEN-221) | Codex | covered | `test_codex_fork_that_repeats_the_parent_session_meta_is_booked_on_the_child` |
@@ -55,7 +56,7 @@ on migration, `output_not_final`) are hazards we added ourselves; they are not i
 
 ## Limits worth knowing
 
-- A row whose counters are all explicit zeros is dropped (Claude, Codex). A row with a missing or null counter is kept as a
+- A row whose counters are all explicit zeros is dropped (Claude, Codex, Antigravity). A row with a missing or null counter is kept as a
   zero-token request, because the zero is not proven.
 - OpenCode's reasoning is added to its `output` on the premise (from the importer's reading of OpenCode) that
   `tokens.output` excludes reasoning. This has not been re-checked against a real database for every provider.

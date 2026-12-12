@@ -18,10 +18,11 @@ spec = importlib.util.spec_from_file_location('demo_script', ROOT / 'scripts/dem
 demo = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(demo)
 
-VARS = ('CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'PI_CODING_AGENT_DIR', 'XDG_DATA_HOME')
+VARS = ('CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'PI_CODING_AGENT_DIR', 'XDG_DATA_HOME', 'ANTIGRAVITY_HOME')
 # harness -> (variable, location under the demo home, location under the variable's directory)
 LAYOUT = {'claude': ('CLAUDE_CONFIG_DIR', '.claude', ''), 'codex': ('CODEX_HOME', '.codex', ''),
-          'pi': ('PI_CODING_AGENT_DIR', '.pi/agent', ''), 'opencode': ('XDG_DATA_HOME', '.local/share/opencode', 'opencode')}
+          'pi': ('PI_CODING_AGENT_DIR', '.pi/agent', ''), 'opencode': ('XDG_DATA_HOME', '.local/share/opencode', 'opencode'),
+          'antigravity': ('ANTIGRAVITY_HOME', '.gemini/antigravity', '')}
 
 
 class Base(unittest.TestCase):
@@ -67,7 +68,7 @@ class RefreshThroughVariable(Base):
                     self.assertEqual(by[other]['status'], 'absent')
 
     def test_empty_or_relative_variable_means_default(self):
-        for src in ('.claude', '.codex', '.pi', '.local'):
+        for src in ('.claude', '.codex', '.pi', '.local', '.gemini'):
             shutil.copytree(self.demo / src, self.home / src)
         for value in ('', 'rel'):
             with self.subTest(value=value):
@@ -103,10 +104,12 @@ class Resolver(unittest.TestCase):
         self.assertEqual(self.resolve('codex', CODEX_HOME=str(x)), (x / 'sessions', 'CODEX_HOME'))
         self.assertEqual(self.resolve('pi', PI_CODING_AGENT_DIR=str(x)), (x / 'sessions', 'PI_CODING_AGENT_DIR'))
         self.assertEqual(self.resolve('opencode', XDG_DATA_HOME=str(x)), (x / 'opencode' / 'opencode.db', 'XDG_DATA_HOME'))
+        self.assertEqual(self.resolve('antigravity', ANTIGRAVITY_HOME=str(x)), (x, 'ANTIGRAVITY_HOME'))
         self.assertEqual(self.resolve('pi'), (why.PI_SESSIONS, 'default'))
 
     def test_empty_and_relative_are_default(self):
-        defaults = {'claude': why.CLAUDE_PROJECTS, 'codex': why.CODEX_SESSIONS, 'pi': why.PI_SESSIONS, 'opencode': why.OPENCODE_DB}
+        defaults = {'claude': why.CLAUDE_PROJECTS, 'codex': why.CODEX_SESSIONS, 'pi': why.PI_SESSIONS, 'opencode': why.OPENCODE_DB,
+                    'antigravity': why.ANTIGRAVITY_DIR}
         for name, (var, _, _) in LAYOUT.items():
             for value in ('', 'rel/dir'):
                 with self.subTest(harness=name, value=value):
