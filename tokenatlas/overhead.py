@@ -30,10 +30,15 @@ _DDL = (
     ' name TEXT NOT NULL, chars INTEGER NOT NULL, source TEXT NOT NULL)',
     'CREATE TABLE IF NOT EXISTS overhead_skill_uses (harness TEXT NOT NULL, session TEXT NOT NULL, name TEXT NOT NULL,'
     ' chars INTEGER NOT NULL, ts TEXT, source TEXT NOT NULL)',
+    'CREATE TABLE IF NOT EXISTS overhead_tool_context (harness TEXT NOT NULL, session TEXT NOT NULL, tool TEXT NOT NULL,'
+    ' calls INTEGER NOT NULL, chars INTEGER NOT NULL)',
 )
 _SKILLS = re.compile(r'<skills_instructions>.*?</skills_instructions>', re.S)
 _AGENTS = re.compile(r'<INSTRUCTIONS>.*?</INSTRUCTIONS>', re.S)
 _ENV = re.compile(r'<environment_context>.*?</environment_context>', re.S)
+_AG_USER_RULES = re.compile(r'<user_rules>.*?</user_rules>', re.S)
+_AG_SKILLS_BLOCK = re.compile(r'<skills>.*?</skills>', re.S)
+_SAFE_TOOL = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}$')
 _SKILL_PATH = re.compile(r'''(?:~|/)[^\s'"`]*?/skills/(?P<name>[A-Za-z0-9][A-Za-z0-9._:-]{0,80})/SKILL\.md''')
 _GUTTER = re.compile(r'(?m)^[ \t]*\d+[\t\u2192]')
 _FRONT_NAME = re.compile(r'(?m)^name:[ \t]*[\'"]?([A-Za-z0-9][A-Za-z0-9._:-]{0,80})[\'"]?[ \t]*$')
@@ -127,7 +132,8 @@ def _rows(path):
 
 def _session(harness, session, sub=False):
     return {'harness': harness, 'session': session, 'is_subagent': sub, 'first_ts': None, 'floor_tokens': None,
-            'floor_breakdown': None, 'calls': 0, 'components': [], 'skill_uses': [], 'unidentified_skill_reads': 0}
+            'floor_breakdown': None, 'calls': 0, 'components': [], 'skill_uses': [], 'tool_context': [],
+            'unidentified_skill_reads': 0}
 
 
 def _floor(row, inp, write, read):
@@ -344,8 +350,61 @@ def _unquote_ag_arg(value):
     return value
 
 
-def _scan_antigravity_transcript_skills(tf, cid):
-    """Scan an Antigravity transcript.jsonl for read_file/view_file skill reads."""
+def _antigravity_preferred_transcript(path_or_logs, cid=None):
+    """Prefer sibling `transcript_full.jsonl` over truncated `transcript.jsonl`."""
+    p = Path(path_or_logs)
+    if cid is not None:
+        logs_dir = p / 'brain' / cid / '.system_generated' / 'logs'
+        for name in ('transcript_full.jsonl', 'transcript.jsonl'):
+            cand = logs_dir / name
+            if cand.is_file():
+                return cand
+        return None
+    if p.name == 'transcript.jsonl':
+        full = p.with_name('transcript_full.jsonl')
+        if full.is_file():
+            return full
+    return p if p.is_file() else None
+
+
+def _antigravity_static_items(cwd, app_dir, cache):
+    """Privacy-safe static instruction-file sizes for an Antigravity workspace/global root (names hashed, never content)."""
+    key = (cwd or '', str(app_dir))
+    if key in cache:
+        return cache[key]
+    candidates = []
+    if isinstance(cwd, str) and cwd:
+        try:
+            cwd_path = Path(cwd)
+            if cwd_path.is_dir():
+                for rel in ('GEMINI.md', 'AGENTS.md', 'CLAUDE.md', Path('.gemini') / 'GEMINI.md'):
+                    candidates.append(cwd_path / rel)
+        except OSError:
+            pass
+    try:
+        candidates.append(Path(app_dir).parent / 'GEMINI.md')
+    except OSError:
+        pass
+    items, seen = [], set()
+    for cand in candidates:
+        try:
+            if not cand.is_file():
+                continue
+            resolved = str(cand.resolve())
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            chars = cand.stat().st_size
+        except OSError:
+            continue
+        if chars > 0:
+            items.append({'kind': 'instructions', 'name': _named(resolved), 'chars': chars, 'source': 'estimated'})
+    cache[key] = items
+    return items
+
+
+def _scan_antigravity_transcript(tf, cid):
+    """Scan an Antigravity transcript (`transcript_full.jsonl` preferred) for skill reads, per-tool context size, and embedded rules/skills."""
     trows = list(_rows(tf))
     by_step = {r['step_index']: r for r in trows if isinstance(r.get('step_index'), int)}
     by_call_id = {}
@@ -354,7 +413,9 @@ def _scan_antigravity_transcript_skills(tf, cid):
             cid_key = r.get('tool_call_id') or r.get('call_id')
             if isinstance(cid_key, str) and cid_key:
                 by_call_id[cid_key] = r
-    first_ts, parent_cid, uses = None, None, []
+    first_ts, parent_cid, uses, embedded = None, None, [], []
+    tool_totals = {}
+    seen_embedded = set()
     for pos, r in enumerate(trows):
         ts = r.get('created_at') or r.get('timestamp')
         if ts and first_ts is None:
@@ -363,22 +424,22 @@ def _scan_antigravity_transcript_skills(tf, cid):
             parent = r.get('parent_conversation_id') or r.get('parent_session_id')
             if isinstance(parent, str) and parent and parent != cid:
                 parent_cid = parent
+        content = r.get('content')
+        if isinstance(content, str) and r.get('type') in ('SYSTEM_MESSAGE', 'USER_INPUT'):
+            for kind, pat in (('user_rules', _AG_USER_RULES), ('skills_listing', _AG_SKILLS_BLOCK)):
+                if kind not in seen_embedded:
+                    m = pat.search(content)
+                    if m:
+                        seen_embedded.add(kind)
+                        embedded.append({'kind': kind, 'name': kind, 'chars': len(m.group(0)), 'source': 'exact'})
         tool_calls = r.get('tool_calls')
         if not isinstance(tool_calls, list):
             continue
         sidx = r.get('step_index')
         for j, tc in enumerate(tool_calls):
-            if not isinstance(tc, dict) or tc.get('name') not in ('read_file', 'view_file'):
+            if not isinstance(tc, dict):
                 continue
-            args = _dict(tc.get('args') or tc.get('arguments') or tc.get('input'))
-            raw_path = _unquote_ag_arg(
-                args.get('Path') or args.get('AbsolutePath') or args.get('path')
-                or args.get('absolute_path') or args.get('file_path'))
-            if not raw_path:
-                continue
-            m = _SKILL_PATH.search(raw_path)
-            if not m:
-                continue
+            tool_name = tc.get('name')
             res = None
             tc_id = tc.get('id') or tc.get('call_id') or tc.get('tool_call_id')
             if isinstance(tc_id, str) and tc_id in by_call_id:
@@ -392,8 +453,25 @@ def _scan_antigravity_transcript_skills(tf, cid):
                 if cand.get('type') not in ('PLANNER_RESPONSE', 'USER_INPUT'):
                     res = cand
             chars = _text_len(res.get('content') if res.get('content') is not None else res.get('output')) if res is not None else 0
+            if isinstance(tool_name, str) and _SAFE_TOOL.match(tool_name):
+                entry = tool_totals.setdefault(tool_name, {'calls': 0, 'chars': 0})
+                entry['calls'] += 1
+                entry['chars'] += chars
+            if tool_name not in ('read_file', 'view_file'):
+                continue
+            args = _dict(tc.get('args') or tc.get('arguments') or tc.get('input'))
+            raw_path = _unquote_ag_arg(
+                args.get('Path') or args.get('AbsolutePath') or args.get('path')
+                or args.get('absolute_path') or args.get('file_path'))
+            if not raw_path:
+                continue
+            m = _SKILL_PATH.search(raw_path)
+            if not m:
+                continue
             uses.append({'name': m.group('name'), 'chars': chars, 'ts': ts, 'source': 'exact'})
-    return uses, first_ts, bool(parent_cid)
+    tool_context = [{'tool': name, 'calls': v['calls'], 'chars': v['chars']}
+                    for name, v in sorted(tool_totals.items(), key=lambda kv: (-kv[1]['chars'], kv[0]))]
+    return uses, tool_context, embedded, first_ts, bool(parent_cid)
 
 
 def _scan_antigravity(root):
@@ -405,20 +483,29 @@ def _scan_antigravity(root):
     epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
     far_future = datetime(9999, 1, 1, tzinfo=timezone.utc)
     records = why.collect_antigravity(root_path, epoch, far_future, paths=sources)
-    rows = {}
+    by_sid = {}
     for rec in records:
-        sid = rec.session_id
-        sub = bool(rec.parent_session_id)
+        by_sid.setdefault(rec.session_id, []).append(rec)
+
+    rows, session_cwd, session_app_dir = {}, {}, {}
+    for sid, s_recs in by_sid.items():
+        sub = any(bool(rec.parent_session_id) for rec in s_recs)
         row = rows.setdefault(sid, _session('antigravity', sid, sub))
-        if sub:
-            row['is_subagent'] = True
-        ts_dt = rec.session_started_at or rec.timestamp
-        if ts_dt is not None:
-            ts_str = ts_dt.astimezone(timezone.utc).isoformat().replace('+00:00', 'Z')
-            if row['first_ts'] is None or _moment(ts_str) < _moment(row['first_ts']):
-                row['first_ts'] = ts_str
-        inp, write, read = _int(rec.fresh_input), _int(rec.cache_write), _int(rec.cache_read)
-        if inp + write + read > 0:
+        # Prefer primary model calls over auxiliary checkpoint steps for floor & call counts.
+        primary = [rec for rec in s_recs if rec.model != 'antigravity-checkpoint'
+                   and _int(rec.fresh_input) + _int(rec.cache_write) + _int(rec.cache_read) > 0]
+        floor_recs = primary or [rec for rec in s_recs
+                                 if _int(rec.fresh_input) + _int(rec.cache_write) + _int(rec.cache_read) > 0]
+        for rec in s_recs:
+            if rec.cwd and sid not in session_cwd:
+                session_cwd[sid] = rec.cwd
+            ts_dt = rec.session_started_at or rec.timestamp
+            if ts_dt is not None:
+                ts_str = ts_dt.astimezone(timezone.utc).isoformat().replace('+00:00', 'Z')
+                if row['first_ts'] is None or _moment(ts_str) < _moment(row['first_ts']):
+                    row['first_ts'] = ts_str
+        for rec in floor_recs:
+            inp, write, read = _int(rec.fresh_input), _int(rec.cache_write), _int(rec.cache_read)
             row['calls'] += 1
             _floor(row, inp, write, read)
 
@@ -426,11 +513,14 @@ def _scan_antigravity(root):
     for path in sources:
         app_dir = why._antigravity_app_dir(path)
         app_dirs.add(app_dir)
-        if path.name == 'transcript.jsonl':
+        if path.name in ('transcript.jsonl', 'transcript_full.jsonl'):
             cid = (path.parent.parent.parent.name
                    if path.parent.name == 'logs' and path.parent.parent.name == '.system_generated'
                    else path.parent.name)
-            transcripts.setdefault(cid, path)
+            session_app_dir.setdefault(cid, app_dir)
+            tf = _antigravity_preferred_transcript(path)
+            if tf is not None:
+                transcripts.setdefault(cid, tf)
         elif path.suffix == '.db':
             cid = path.stem
             if cid not in rows:
@@ -443,26 +533,38 @@ def _scan_antigravity(root):
                                 cid = meta_row[0]
                 except (sqlite3.Error, OSError):
                     pass
+            session_app_dir.setdefault(cid, app_dir)
             for cand_cid in dict.fromkeys((path.stem, cid)):
-                tf = app_dir / 'brain' / cand_cid / '.system_generated' / 'logs' / 'transcript.jsonl'
-                if tf.is_file():
+                tf = _antigravity_preferred_transcript(app_dir, cand_cid)
+                if tf is not None:
                     transcripts.setdefault(cid, tf)
                     break
     for sid in rows:
         if sid not in transcripts:
             for app_dir in sorted(app_dirs):
-                tf = app_dir / 'brain' / sid / '.system_generated' / 'logs' / 'transcript.jsonl'
-                if tf.is_file():
+                tf = _antigravity_preferred_transcript(app_dir, sid)
+                if tf is not None:
                     transcripts[sid] = tf
+                    session_app_dir.setdefault(sid, app_dir)
                     break
 
     for cid, tf in sorted(transcripts.items()):
-        uses, first_ts, is_sub = _scan_antigravity_transcript_skills(tf, cid)
-        if uses:
+        uses, tool_ctx, embedded, first_ts, is_sub = _scan_antigravity_transcript(tf, cid)
+        if uses or tool_ctx or embedded:
             row = rows.setdefault(cid, _session('antigravity', cid, is_sub))
             if row['first_ts'] is None and first_ts:
                 row['first_ts'] = first_ts
             row['skill_uses'].extend(uses)
+            row['tool_context'].extend(tool_ctx)
+            row['components'].extend(embedded)
+
+    static_cache = {}
+    default_app_dir = sorted(app_dirs)[0] if app_dirs else root_path
+    for sid, row in rows.items():
+        if row['floor_tokens'] is not None or row['skill_uses']:
+            static_items = _antigravity_static_items(session_cwd.get(sid), session_app_dir.get(sid, default_app_dir), static_cache)
+            if static_items:
+                row['components'].extend(dict(item) for item in static_items)
 
     return [r for _, r in sorted(rows.items()) if r['floor_tokens'] is not None or r['skill_uses']]
 
@@ -490,7 +592,7 @@ def save(db, harness, sessions):
     for s in sessions:
         key = (harness, s['session'])
         b = s['floor_breakdown'] or {}
-        for table in ('overhead_items', 'overhead_skill_uses'):
+        for table in ('overhead_items', 'overhead_skill_uses', 'overhead_tool_context'):
             db.execute(f'DELETE FROM {table} WHERE harness=? AND session=?', key)
         db.execute('INSERT OR REPLACE INTO overhead_sessions VALUES (?,?,?,?,?,?,?,?,?,?)',
                    (*key, int(s['is_subagent']), s['first_ts'], s['floor_tokens'], b.get('input'), b.get('cache_write'),
@@ -499,6 +601,8 @@ def save(db, harness, sessions):
                        [(*key, c['kind'], c['name'], c['chars'], c['source']) for c in s['components']])
         db.executemany('INSERT INTO overhead_skill_uses VALUES (?,?,?,?,?,?)',
                        [(*key, u['name'], u['chars'], u['ts'], u['source']) for u in s['skill_uses']])
+        db.executemany('INSERT INTO overhead_tool_context VALUES (?,?,?,?,?)',
+                       [(*key, t['tool'], t['calls'], t['chars']) for t in s.get('tool_context') or ()])
     db.commit()
 
 
@@ -542,17 +646,31 @@ def _add_cost(total, cost, currency):
     return total
 
 
-def _dominant(records):
-    counts = {}
+def _is_aux_unpriced(record, priced=None):
+    """True only for Antigravity CLI step_type=23 auxiliary checkpoints (never other explicit-unpriced models)."""
+    return record.get('model') == 'antigravity-checkpoint'
+
+
+def _dominant(records, table=None):
+    """Per (harness, session key): dominant (provider, model), skipping `antigravity-checkpoint` when real models exist."""
+    all_counts, primary_counts = {}, {}
     for r in records:
         key = (r.get('harness'), str(r.get('session')).split('/')[0])
-        model = counts.setdefault(key, {})
-        model[(r.get('provider'), r.get('model'))] = model.get((r.get('provider'), r.get('model')), 0) + 1
-    return {k: max(sorted(v, key=str), key=v.get) for k, v in counts.items()}
+        pm = (r.get('provider'), r.get('model'))
+        am = all_counts.setdefault(key, {})
+        am[pm] = am.get(pm, 0) + 1
+        if pm[1] != 'antigravity-checkpoint':
+            pm_map = primary_counts.setdefault(key, {})
+            pm_map[pm] = pm_map.get(pm, 0) + 1
+    out = {}
+    for k, v in all_counts.items():
+        pool = primary_counts.get(k) or v
+        out[k] = max(sorted(pool, key=str), key=pool.get)
+    return out
 
 
 def _joined(records, table):
-    """Per (harness, session key) history totals: input, output, cost (None when any observation lacks it),
+    """Per (harness, session key) history totals: input, output, cost (None when any non-auxiliary observation lacks it),
     whether output is a lower bound.  Claude subagent rows are keyed by session and agent file id (else agent field) apart from the main rows."""
     from tokenatlas import pricing
     out = {}
@@ -566,12 +684,19 @@ def _joined(records, table):
             key = (r.get('harness'), str(r.get('session')))
         t = r.get('tokens') or {}
         cls = [t.get(k) for k in ('fresh_input', 'cache_write', 'cache_read')]
-        e = out.setdefault(key, {'input': 0, 'output': 0, 'cost': {}, 'lower': False})
+        e = out.setdefault(key, {'input': 0, 'output': 0, 'cost': {}, 'lower': False, '_priced': 0})
         e['input'] = None if e['input'] is None or None in cls else e['input'] + sum(cls)
         e['output'] = None if e['output'] is None or t.get('output') is None else e['output'] + t['output']
         priced = pricing.price_observation(r, table) if table is not None else {'cost': None}
-        e['cost'] = _add_cost(e['cost'], priced['cost'], priced.get('currency'))
+        if priced['cost'] is not None:
+            e['_priced'] += 1
+            e['cost'] = _add_cost(e['cost'], priced['cost'], priced.get('currency'))
+        elif not _is_aux_unpriced(r, priced):
+            e['cost'] = None
         e['lower'] = e['lower'] or 'output_not_final' in (r.get('warnings') or ())
+    for e in out.values():
+        if e.pop('_priced', 0) == 0:
+            e['cost'] = None
     return out
 
 
@@ -674,7 +799,7 @@ def summarize(db, since=None, until=None, harness=None, records=None, prices=Non
         when = _moment(ts)
         if harness not in (None, h) or (lo and (when is None or when < lo)) or (hi and (when is None or when >= hi)):
             continue
-        sessions[(h, s)] = {'floor': floor, 'calls': calls, 'kinds': {}, 'skills': [], 'sub': bool(sub),
+        sessions[(h, s)] = {'floor': floor, 'calls': calls, 'kinds': {}, 'skills': [], 'tools': {}, 'sub': bool(sub),
                           'unidentified': unidentified}
     for h, s, kind, chars in db.execute('SELECT harness, session, kind, chars FROM overhead_items'):
         if (h, s) in sessions:
@@ -682,6 +807,12 @@ def summarize(db, since=None, until=None, harness=None, records=None, prices=Non
     for h, s, name, chars, source in db.execute('SELECT harness, session, name, chars, source FROM overhead_skill_uses'):
         if (h, s) in sessions:
             sessions[(h, s)]['skills'].append((name, chars, source))
+    if 'overhead_tool_context' in tables:
+        for h, s, tool, calls_n, chars in db.execute('SELECT harness, session, tool, calls, chars FROM overhead_tool_context'):
+            if (h, s) in sessions:
+                cur = sessions[(h, s)]['tools'].setdefault(tool, [0, 0])
+                cur[0] += calls_n
+                cur[1] += chars
     table, tariffs = None, {}
     if callable(records):
         # History keys a Claude subagent by its parent session; the full overhead key is kept too, for any other harness.
@@ -690,19 +821,24 @@ def summarize(db, since=None, until=None, harness=None, records=None, prices=Non
     if records is not None:
         from tokenatlas import pricing
         table = prices if prices is not None else pricing.load_prices()
-        models, joined = _dominant(records), _joined(records, table)
+        models, joined = _dominant(records, table), _joined(records, table)
         tariffs = _dominant_tariff(records, models)
     joined = joined if records is not None else {}
     result = {'chars_per_token': CHARS_PER_TOKEN, 'token_basis': 'estimate', 'harnesses': {}}
     for h in sorted({k[0] for k in sessions}):
         mine = {k[1]: v for k, v in sessions.items() if k[0] == h}
         floors = [v['floor'] for v in mine.values() if v['floor'] is not None]
-        kinds, skills, residual = {}, {}, []
+        kinds, skills, tools, residual = {}, {}, {}, []
         for v in mine.values():
             for kind, chars in v['kinds'].items():
                 kinds.setdefault(kind, []).append(chars)
             for name, chars, source in v['skills']:
                 skills.setdefault((name, source), []).append(chars)
+            for tool, (t_calls, t_chars) in v['tools'].items():
+                agg = tools.setdefault(tool, [0, 0, 0])
+                agg[0] += t_calls
+                agg[1] += t_chars
+                agg[2] += 1
             if v['kinds'] and v['floor'] is not None:
                 residual.append(v['floor'] - sum(v['kinds'].values()) / CHARS_PER_TOKEN)
         cost, priced, unpriced, rec_costs, assumptions = {}, 0, 0, {}, set()
@@ -744,6 +880,9 @@ def summarize(db, since=None, until=None, harness=None, records=None, prices=Non
             'skill_uses': [{'name': n, 'source': src, 'count': len(c), 'median_chars': statistics.median(c),
                             'estimated_tokens': statistics.median(c) / CHARS_PER_TOKEN, 'label': 'estimate'}
                            for (n, src), c in sorted(skills.items(), key=lambda i: (-len(i[1]), i[0]))],
+            'tool_context': [{'tool': tool, 'calls': agg[0], 'total_chars': agg[1],
+                              'estimated_tokens': agg[1] / CHARS_PER_TOKEN, 'sessions': agg[2], 'label': 'estimate'}
+                             for tool, agg in sorted(tools.items(), key=lambda i: (-i[1][1], i[0]))],
             'relative': _relative(h, mine, joined, rec_costs),
             'recurring_cost': {'cost': cost if priced else None, 'assumptions': sorted(assumptions), 'sessions_priced': priced,
                                'sessions_unpriced': unpriced, 'label': COST_LABEL}}
@@ -811,6 +950,8 @@ def render(result):
                      f" over {rc['sessions_priced']} priced sessions ({rc['sessions_unpriced']} unpriced); {rc['label']}")
         for u in r['skill_uses']:
             lines.append(f"  skill {u['name']:<24} uses={u['count']:<4} median {_n(u['median_chars']):>8} chars  ~{_n(u['estimated_tokens']):>7} tokens ({u['source']}, estimate)")
+        for t in (r.get('tool_context') or ())[:8]:
+            lines.append(f"  tool  {t['tool']:<24} calls={t['calls']:<4} total  {_n(t['total_chars']):>8} chars  ~{_n(t['estimated_tokens']):>7} tokens (estimate)")
         if r['unidentified_skill_reads']:
             lines.append(f"  unidentified skill reads: {r['unidentified_skill_reads']} (heuristic; not a concrete skill path or body)")
     return '\n'.join(lines)

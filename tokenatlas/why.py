@@ -1811,6 +1811,28 @@ _AG_TRAJ_SOURCE_INT = {
     17: "antigravity-cli",  # CORTEX_TRAJECTORY_SOURCE_CLI
 }
 _AG_GENERIC_MODELS = frozenset({"", "unknown", "gemini-default", "gemini-3-flash-a"})
+_AG_GENERIC_AGENTS = frozenset({"", "worker", "subagent", "agent", "default", "unknown"})
+_AG_ROLE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_AG_ROLE_STOPWORDS = frozenset({
+    "a", "an", "the", "this", "that", "one", "my", "our", "your", "all", "here", "everyone",
+    "working", "helping", "acting", "running", "using", "now", "in", "on", "to", "for", "with",
+    "not", "no", "yes", "just", "also", "still", "already", "being", "asked", "given", "told",
+    "assigned", "responsible", "expected", "required", "supposed", "about", "going", "ready",
+    "free", "able", "part", "member", "agent", "worker", "subagent", "assistant", "ai", "model",
+    "antigravity", "claude", "codex", "gemini", "coordinator",
+})
+_AG_ROLE_PATTERNS = (
+    re.compile(r"recorded on the board as #\d+ for @([A-Za-z0-9][A-Za-z0-9_-]{0,31})(?=[\s:,)\].]|$)"),
+    re.compile(r"\bYou are ([A-Za-z0-9][A-Za-z0-9_-]{0,31}),\s+one agent in a swarm\b"),
+)
+_AG_LEADING_MENTION_RE = re.compile(
+    r"^(?:\[Message\][^\n]*?content=\s*|<USER_REQUEST>\s*)*@([A-Za-z0-9][A-Za-z0-9_-]{0,31})(?=[\s:,)\]]|$)"
+)
+_AG_SECONDARY_ROLE_PATTERNS = (
+    re.compile(r'\bname\s*=\s*["\']([A-Za-z0-9][A-Za-z0-9_-]{0,31})["\']'),
+    re.compile(r"\bYou are this swarm's (?:stall\s+)?([A-Za-z0-9][A-Za-z0-9_-]{0,31})\b", re.I),
+    re.compile(r"(?:^|\n)\s*You are ([A-Za-z0-9][A-Za-z0-9_-]{0,31})(?=[\s,.:]|$)"),
+)
 
 
 @contextlib.contextmanager
@@ -1824,11 +1846,28 @@ def _open_sqlite_readonly(path: Path):
     temporary directory so WAL transactions are still read without touching the source.
     """
     resolved = Path(path).expanduser().resolve()
+    con = None
     try:
         con = sqlite3.connect(resolved.as_uri() + "?mode=ro", uri=True, isolation_level=None)
         con.execute("PRAGMA query_only=ON")
         con.execute("SELECT 1 FROM sqlite_master LIMIT 1")
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if con is not None:
+            con.close()
+            con = None
+        msg = str(exc).lower()
+        code = getattr(exc, "sqlite_errorcode", None)
+        is_lock = (
+            (code is not None and (code & 0xFF) in (5, 6))
+            or "locked" in msg
+            or "busy" in msg
+        )
+        is_readonly_open = (
+            (code is not None and (code & 0xFF) in (8, 10, 14))
+            or any(k in msg for k in ("unable to open", "readonly", "read-only", "disk i/o error", "permission"))
+        )
+        if is_lock or not is_readonly_open:
+            raise
         wal = Path(str(resolved) + "-wal")
         has_wal = False
         try:
@@ -2003,6 +2042,7 @@ def _antigravity_origin(
     dir_name = None
     if isinstance(app_data_dir, str) and app_data_dir.strip():
         dir_name = re.split(r"[/\\]", app_data_dir.strip().rstrip("/\\"))[-1] or None
+    bare_app = False
     for candidate in (trajectory_source, dir_name, root.name if root else None):
         if not isinstance(candidate, str) or not candidate.strip():
             continue
@@ -2019,9 +2059,11 @@ def _antigravity_origin(
         if tokens & {"cli", "agy"}:
             return "antigravity-cli"
         if low == "antigravity":
-            return "antigravity-app"
+            bare_app = True
     if isinstance(source_int, int) and source_int in _AG_TRAJ_SOURCE_INT:
         return _AG_TRAJ_SOURCE_INT[source_int]
+    if bare_app:
+        return "antigravity-app"
     return "antigravity"
 
 
@@ -2046,17 +2088,20 @@ def _antigravity_model_and_effort(raw_model: object, display_model: object = Non
     if model.lower() in _AG_GENERIC_MODELS and display_base:
         model = _antigravity_slug(display_base)
     elif model:
-        m = _AG_SUFFIX_EFFORT_RE.match(model)
-        if m:
-            model = m.group("name")
-            if effort == "unknown":
-                effort = m.group("effort").lower()
+        if model.lower().startswith(("gemini-", "claude-")):
+            m = _AG_SUFFIX_EFFORT_RE.match(model)
+            if m:
+                model = m.group("name")
+                if effort == "unknown":
+                    effort = m.group("effort").lower()
     return (_meta_text(model, default="unknown"), effort)
 
 
 def _antigravity_provider(model: str, used_claude: bool = False, used_non_gemini: bool = False) -> str:
     """Infer the model provider from the model id and Antigravity flags."""
     low = (model or "").strip().lower()
+    if low == "antigravity-checkpoint":
+        return "google"
     if used_claude or low.startswith("claude"):
         return "anthropic"
     if low.startswith(("gpt-", "o1", "o3", "o4", "codex")):
@@ -2066,6 +2111,120 @@ def _antigravity_provider(model: str, used_claude: bool = False, used_non_gemini
     if low and low != "unknown" and not used_non_gemini:
         return "google"
     return "google" if not used_non_gemini and low != "unknown" else "unknown"
+
+
+def _antigravity_valid_role(candidate: object) -> str | None:
+    if not isinstance(candidate, str):
+        return None
+    role = candidate.strip().lower()
+    if role.startswith("worker:"):
+        role = role[7:]
+    if not _AG_ROLE_RE.fullmatch(role) or role in _AG_ROLE_STOPWORDS:
+        return None
+    return role
+
+
+def _antigravity_row_text(value: object) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        return "\n".join(x for k in ("text", "content", "message") if isinstance(x := value.get(k), str) and x)
+    if isinstance(value, list):
+        return "\n".join(t for item in value if (t := _antigravity_row_text(item)))
+    return ""
+
+
+def _antigravity_extract_role_from_text(text: str) -> str | None:
+    """Extract a concrete swarm worker role slug from a SYSTEM_MESSAGE / USER_INPUT body."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    sample = text[:4096]
+    for pattern in _AG_ROLE_PATTERNS:
+        m = pattern.search(sample)
+        if m and (role := _antigravity_valid_role(m.group(1))):
+            return role
+    stripped = sample.lstrip()
+    m = _AG_LEADING_MENTION_RE.match(stripped)
+    if m and (role := _antigravity_valid_role(m.group(1))):
+        return role
+    for pattern in _AG_SECONDARY_ROLE_PATTERNS:
+        m = pattern.search(stripped)
+        if m and (role := _antigravity_valid_role(m.group(1))):
+            return role
+    return None
+
+
+def _antigravity_role_from_transcript(app_dir: Path, cids: Iterable[str]) -> str | None:
+    """Inspect the first SYSTEM_MESSAGE / USER_INPUT rows of sibling transcript.jsonl for a swarm role."""
+    seen: set[str] = set()
+    for cid in cids:
+        if not cid or cid in seen:
+            continue
+        seen.add(cid)
+        logs_dir = app_dir / "brain" / cid / ".system_generated" / "logs"
+        tf = logs_dir / "transcript.jsonl"
+        if not tf.is_file():
+            tf = logs_dir / "transcript_full.jsonl"
+        if not tf.is_file():
+            continue
+        checked = 0
+        bytes_read = 0
+        try:
+            with tf.open("r", encoding="utf-8", errors="replace") as handle:
+                for line_no, raw in enumerate(handle):
+                    if line_no >= 25 or checked >= 6 or bytes_read >= 131072:
+                        break
+                    bytes_read += len(raw)
+                    try:
+                        row = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if not isinstance(row, dict):
+                        continue
+                    if row.get("type") not in ("SYSTEM_MESSAGE", "USER_INPUT") and row.get("source") != "SYSTEM":
+                        continue
+                    checked += 1
+                    body = (
+                        _antigravity_row_text(row.get("content"))
+                        or _antigravity_row_text(row.get("message"))
+                        or _antigravity_row_text(row.get("text"))
+                    )
+                    if role := _antigravity_extract_role_from_text(body):
+                        return f"worker:{role}"
+        except OSError:
+            continue
+    return None
+
+
+def _antigravity_resolve_agent(
+    session_agent: str | None,
+    summary_agent: str | None,
+    parent_session: str | None,
+    app_dir: Path,
+    cids: Iterable[str],
+    transcript_role: str | None = None,
+) -> str:
+    """Resolve an Antigravity session's agent label, deriving concrete swarm worker roles (`worker:<role>`)."""
+    sa_low = (session_agent or "").strip().lower()
+    is_subagent = bool(parent_session) or sa_low in ("worker", "subagent")
+    if not is_subagent:
+        return session_agent or summary_agent or "main"
+    if session_agent and sa_low not in _AG_GENERIC_AGENTS:
+        return session_agent
+    if isinstance(summary_agent, str) and summary_agent.strip():
+        sum_low = summary_agent.strip().lower()
+        if sum_low not in _AG_GENERIC_AGENTS and sum_low != "main":
+            if sum_low.startswith("worker:"):
+                if role := _antigravity_valid_role(sum_low):
+                    return f"worker:{role}"
+            elif role := _antigravity_valid_role(sum_low):
+                return f"worker:{role}"
+            return summary_agent.strip()
+    if transcript_role:
+        return f"worker:{transcript_role}"
+    if from_file := _antigravity_role_from_transcript(app_dir, cids):
+        return from_file
+    return "worker"
 
 
 def _antigravity_limit_quota(text: str) -> dict | None:
@@ -2138,12 +2297,12 @@ def _antigravity_parse_usage_msg(blob: bytes) -> dict | None:
 
 
 def _antigravity_app_dir(path: Path) -> Path:
-    """Resolve the enclosing Antigravity app-data dir for a ``.db`` or ``transcript.jsonl`` path."""
+    """Resolve the enclosing Antigravity app-data dir for a ``.db`` or ``transcript[_full].jsonl`` path."""
     p = Path(path).expanduser().resolve()
     if p.suffix == ".db" and p.parent.name == "conversations":
         return p.parent.parent
-    if p.name == "transcript.jsonl" and p.parent.name == "logs" and p.parent.parent.name == ".system_generated":
-        # <app_dir>/brain/<cid>/.system_generated/logs/transcript.jsonl
+    if p.name in ("transcript.jsonl", "transcript_full.jsonl") and p.parent.name == "logs" and p.parent.parent.name == ".system_generated":
+        # <app_dir>/brain/<cid>/.system_generated/logs/transcript[_full].jsonl
         if p.parent.parent.parent.parent.name == "brain":
             return p.parent.parent.parent.parent.parent
     return p.parent
@@ -2344,7 +2503,7 @@ def _antigravity_from_db(
                         exec_id = _meta_text(_pb_str(v))
                     elif f == 1 and w == 2 and isinstance(v, bytes):
                         gen_msgs.append(v)
-                for msg in gen_msgs:
+                for msg_pos, msg in enumerate(gen_msgs):
                     model_enum: int | None = None
                     raw_model: str | None = None
                     display_model: str | None = None
@@ -2386,6 +2545,8 @@ def _antigravity_from_db(
                         session_agent = _meta_text(kv["subagent_type"])
                     info = {
                         "gm_idx": gm_idx,
+                        "msg_pos": msg_pos,
+                        "gm_key": (gm_idx, msg_pos),
                         "step_indices": step_indices,
                         "exec_id": exec_id,
                         "model_enum": model_enum,
@@ -2450,7 +2611,13 @@ def _antigravity_from_db(
         parent_session = summary["parent_session"]
     if parent_session == cascade_id:
         parent_session = None
-    agent = session_agent or summary.get("agent") or ("subagent" if parent_session else "main")
+    agent = _antigravity_resolve_agent(
+        session_agent=session_agent,
+        summary_agent=summary.get("agent"),
+        parent_session=parent_session,
+        app_dir=app_dir,
+        cids=(cascade_id, default_cid),
+    )
     origin = _antigravity_origin(
         trajectory_source=session_traj_source or summary.get("source"),
         source_int=source_int,
@@ -2463,7 +2630,7 @@ def _antigravity_from_db(
 
     records: list[AttributionRecord] = []
     seen_call_ids: set[str] = set()
-    seen_gm_indices: set[int] = set()
+    seen_gm_keys: set[tuple[int, int]] = set()
 
     def _emit_usage(usage: dict, ts: datetime, call_id: str, synthetic: bool,
                     model: str, effort: str, turn_id: str | None, kv: dict) -> None:
@@ -2522,26 +2689,36 @@ def _antigravity_from_db(
         if not usage:
             continue
         rid = usage.get("response_id")
-        gm = (gm_by_response.get(rid) if rid else None) or gm_by_step.get(srow["idx"])
+        gm = gm_by_response.get(rid) if rid else None
+        if gm is None:
+            cand = gm_by_step.get(srow["idx"])
+            if cand is not None:
+                cand_rid = (cand.get("usage") or {}).get("response_id")
+                if not rid or not cand_rid or cand_rid == rid:
+                    gm = cand
         if gm is not None:
-            seen_gm_indices.add(gm["gm_idx"])
+            first_claim = gm["gm_key"] not in seen_gm_keys
+            seen_gm_keys.add(gm["gm_key"])
             model, effort = gm["model"], gm["effort"]
             kv = gm["kv"]
-            if gm.get("usage"):
-                # Merge any missing fields from gen_metadata usage
+            if gm.get("usage") and (first_claim or (rid and gm["usage"].get("response_id") == rid)):
+                # Merge any missing fields from gen_metadata usage only for the first step claiming this entry
                 for k in ("fresh_input", "cache_read", "output", "reasoning", "response_id"):
                     if usage.get(k) is None and gm["usage"].get(k) is not None:
                         usage[k] = gm["usage"][k]
+                rid = usage.get("response_id")
         else:
             en = usage.get("model_enum") or srow.get("model_enum")
             model, effort = enum_models.get(en, ("unknown", "unknown"))
             kv = {}
+        if model == "unknown" and srow["step_type"] == 23:
+            model = "antigravity-checkpoint"
         ts = srow["ts"]
         if ts is None:
             diagnostics["unparsed_usage_lines"] += 1
             continue
         call_id = rid or f"{cascade_id}:step:{srow['idx']}"
-        _emit_usage(usage, ts, call_id, not bool(rid), model, effort, srow["turn_id"], kv)
+        _emit_usage(usage, ts, call_id, False, model, effort, srow["turn_id"], kv)
 
     # 2. Emit any gen_metadata entries not linked to a step (e.g. usage recorded only in gen_metadata, or 429 limit errors).
     for gm in gm_list:
@@ -2552,11 +2729,12 @@ def _antigravity_from_db(
                 break
         if ts is None:
             ts = session_started_at
-        if gm["gm_idx"] not in seen_gm_indices and gm["usage"] and ts is not None:
+        if gm["gm_key"] not in seen_gm_keys and gm["usage"] and ts is not None:
             usage = gm["usage"]
             rid = usage.get("response_id")
-            call_id = rid or f"{cascade_id}:gm:{gm['gm_idx']}"
-            _emit_usage(usage, ts, call_id, not bool(rid), gm["model"], gm["effort"], gm["exec_id"], gm["kv"])
+            suffix = str(gm["gm_idx"]) if gm["msg_pos"] == 0 else f"{gm['gm_idx']}:{gm['msg_pos']}"
+            call_id = rid or f"{cascade_id}:gm:{suffix}"
+            _emit_usage(usage, ts, call_id, False, gm["model"], gm["effort"], gm["exec_id"], gm["kv"])
         # Check for quota-exhausted (429) rejections without usage.
         if gm["errors"] and ts is not None and start <= ts < end:
             quota = None
@@ -2565,7 +2743,8 @@ def _antigravity_from_db(
                 if quota is not None:
                     break
             if quota is not None:
-                lim_id = f"{cascade_id}:limit:gm:{gm['gm_idx']}"
+                suffix = str(gm["gm_idx"]) if gm["msg_pos"] == 0 else f"{gm['gm_idx']}:{gm['msg_pos']}"
+                lim_id = f"{cascade_id}:limit:gm:{suffix}"
                 if lim_id not in seen_call_ids:
                     seen_call_ids.add(lim_id)
                     kv = gm["kv"]
@@ -2621,7 +2800,16 @@ def _antigravity_from_transcript(
     parent_session = summary.get("parent_session")
     if parent_session == cid:
         parent_session = None
-    agent = summary.get("agent") or ("subagent" if parent_session else "main")
+    summary_agent = summary.get("agent")
+    detected_role: str | None = None
+    role_rows_checked = 0
+    agent = _antigravity_resolve_agent(
+        session_agent=None,
+        summary_agent=summary_agent,
+        parent_session=parent_session,
+        app_dir=app_dir,
+        cids=(),
+    )
     origin = _antigravity_origin(
         trajectory_source=summary.get("source"),
         app_data_dir=summary.get("app_data_dir"),
@@ -2650,9 +2838,33 @@ def _antigravity_from_transcript(
         if row_parent and row_parent != cid and not parent_session:
             parent_session = row_parent
             thread_kind = "subagent"
-            if agent == "main":
-                agent = "subagent"
+            agent = _antigravity_resolve_agent(
+                session_agent=None,
+                summary_agent=summary_agent,
+                parent_session=parent_session,
+                app_dir=app_dir,
+                cids=(),
+                transcript_role=detected_role,
+            )
         row_type = row.get("type")
+        if (row_type in ("SYSTEM_MESSAGE", "USER_INPUT") or row.get("source") == "SYSTEM") and detected_role is None and role_rows_checked < 6:
+            role_rows_checked += 1
+            body = (
+                _antigravity_row_text(row.get("content"))
+                or _antigravity_row_text(row.get("message"))
+                or _antigravity_row_text(row.get("text"))
+            )
+            if found_role := _antigravity_extract_role_from_text(body):
+                detected_role = found_role
+                if parent_session:
+                    agent = _antigravity_resolve_agent(
+                        session_agent=None,
+                        summary_agent=summary_agent,
+                        parent_session=parent_session,
+                        app_dir=app_dir,
+                        cids=(),
+                        transcript_role=detected_role,
+                    )
         step_index = row.get("step_index")
         if row_type == "USER_INPUT" and row.get("source") in ("USER_EXPLICIT", "USER", None):
             current_turn = _meta_text(row.get("turn_id")) or (f"step:{step_index}" if step_index is not None else None)

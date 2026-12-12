@@ -17,6 +17,13 @@
    "reason": "no public per-token rate for the model behind Codex Auto-review; not aliased to another model",
    "source_url": "https://developers.openai.com/api/docs/pricing",
    "retrieved_on": "2026-11-14"
+  },
+  {
+   "provider": "google",
+   "model": "antigravity-checkpoint",
+   "reason": "Antigravity CLI internal checkpoint/title step (step_type=23, model_enum=1050) does not log a billable public model identifier",
+   "source_url": "https://ai.google.dev/gemini-api/docs/pricing",
+   "retrieved_on": "2026-12-12"
   }
  ],
  "models": [

@@ -33,10 +33,20 @@ def _norm_context(c):
     if not isinstance(c,dict):return None
     g=lambda k:c.get(k) if isinstance(c.get(k),dict) else {}
     i,a,o=g('inputs'),g('activity'),g('outcomes')
-    return {**{k:_str(c.get(k)) for k in ('title','title_source','cwd','branch','repository','final')},
-            'inputs':{'count':_count(i.get('count')),'first':_str(i.get('first')),'followups':_strs(i.get('followups'),5)},
-            'activity':{k:_count(a.get(k)) for k in ('shell','edits','web','subagents')},
-            'outcomes':{'prs':_strs(o.get('prs'),5),'commits':_strs(o.get('commits'),5)}}
+    out={**{k:_str(c.get(k)) for k in ('title','title_source','cwd','branch','repository','final')},
+         'inputs':{'count':_count(i.get('count')),'first':_str(i.get('first')),'followups':_strs(i.get('followups'),5)},
+         'activity':{k:_count(a.get(k)) for k in ('shell','edits','web','subagents')},
+         'outcomes':{'prs':_strs(o.get('prs'),5),'commits':_strs(o.get('commits'),5)}}
+    if isinstance(c.get('subagent_activity'),dict):
+        sa={k:_count(c['subagent_activity'].get(k)) for k in ('shell','edits','web','subagents')}
+        if any(v is not None for v in sa.values()):out['subagent_activity']=sa
+    if isinstance(c.get('tool_counts'),dict):
+        items=[(k,v) for k,v in c['tool_counts'].items()
+               if isinstance(k,str) and turn_context._SAFE_TOOL.match(k) and _count(v) is not None]
+        if items:
+            items.sort(key=lambda kv:(-kv[1],kv[0]))
+            out['tool_counts']=dict(items[:40])
+    return out
 
 
 def _entries(raw):
@@ -235,9 +245,12 @@ def update(path,records,table,machine,k=5,by='cost',extract=prompt_text.extract_
     try:old={(e['harness'],e['session'],e['turn_id']):e for e in _entries(old_raw)} if old_raw else {}
     except ValueError:old={}  # corrupt: start over
     own={}  # prompt key -> sources of its own (non-subagent) observations
+    ag_subs={}  # Antigravity prompt key -> sources of its rolled-up subagent observations (for subagent_activity)
     assigned = prompts.assign_prompts(records) if assigned is None else assigned
     for r,found in zip(records,assigned):
         if found and r['thread_kind']!='subagent':own.setdefault(found[:3],[]).extend(r.get('sources') or [])
+        elif found and r.get('harness')=='antigravity' and r['thread_kind']=='subagent':
+            ag_subs.setdefault(found[:3],[]).extend(r.get('sources') or [])
     entries,added,kept=[],0,0
     for p in top:
         key=(p['harness'],p['session'],p['turn_id'])
@@ -253,7 +266,9 @@ def update(path,records,table,machine,k=5,by='cost',extract=prompt_text.extract_
             if text:break
         ctx=None
         if need_ctx and sources:
-            found=context(p['harness'],sources,p['session'],p['turn_id'],p['first_ts'],p['last_ts'])
+            ctx_sources=(sorted(s for s in set(provenance.local_sources((*own.get(key,()),*ag_subs.get(key,())))) if s in local)
+                         if p['harness']=='antigravity' and key in ag_subs else sources)
+            found=context(p['harness'],ctx_sources,p['session'],p['turn_id'],p['first_ts'],p['last_ts'])
             ctx=None if _blank(found) else found
         if known and not text and not ctx:entries.append(known);kept+=1;continue  # still unreadable: keep the entry as is
         entries.append({'harness':p['harness'],'session':p['session'],'turn_id':p['turn_id'],

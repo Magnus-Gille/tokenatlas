@@ -30,6 +30,7 @@ except ImportError:  # Windows: no flock
 
 DEFAULT_ORIGIN = "antigravity-web"
 MAX_COUNTER = 2**53 - 1
+MAX_SCAN_BYTES = 8 * 1024 * 1024  # cap memory per hook run; remainder is picked up on subsequent runs
 LOCK_WAIT = 1.0
 CONVERSATION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", re.ASCII)
 ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", re.ASCII)
@@ -239,8 +240,13 @@ def _scan(
     *,
     origin: str | None = None,
     cwd: str | None = None,
+    max_bytes: int | None = None,
 ) -> tuple[list[dict], int, str, int]:
-    """Read complete lines added since ``saved`` checkpoint; returns (rows, new_offset, head_hash, hashed_len)."""
+    """Read up to ``max_bytes`` (default ``MAX_SCAN_BYTES``) of complete lines added since ``saved``.
+
+    Returns (rows, new_offset, head_hash, hashed_len). Any unread tail beyond the cap
+    remains unconsumed and is picked up on the next hook invocation.
+    """
     with transcript.open("rb") as fh:
         size = os.fstat(fh.fileno()).st_size
         offset = 0
@@ -258,9 +264,29 @@ def _scan(
         except (TypeError, KeyError, ValueError):
             pass
         fh.seek(offset)
-        data = fh.read()
-        complete = data[: data.rfind(b"\n") + 1]
-        new_offset = offset + len(complete)
+        limit = max(1, int(MAX_SCAN_BYTES if max_bytes is None else max_bytes))
+        data = fh.read(limit)
+        last_nl = data.rfind(b"\n")
+        if last_nl >= 0:
+            complete = data[: last_nl + 1]
+            new_offset = offset + len(complete)
+        elif len(data) == limit:
+            # A single line exceeded max_bytes: advance past it once its newline lands so we never stall.
+            complete = b""
+            skipped = len(data)
+            new_offset = offset
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                nl = chunk.find(b"\n")
+                if nl >= 0:
+                    new_offset = offset + skipped + nl + 1
+                    break
+                skipped += len(chunk)
+        else:
+            complete = b""
+            new_offset = offset
         hashed = min(512, new_offset)
         fh.seek(0)
         head = hashlib.sha256(fh.read(hashed)).hexdigest()[:16]

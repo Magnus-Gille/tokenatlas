@@ -53,6 +53,7 @@ on migration, `output_not_final`) are hazards we added ourselves; they are not i
   then a copy of the parent's) replayed no parent events, and that layout is covered. A fork format that replays them is
   unverified; there is no guard against it and the test stays an expected failure.
 - Two different Codex calls that share a session id (the file's own) and a row `ordinal` across two files merge into one call.
+- **Antigravity `transcript.jsonl` followed by `.db` for calls without a response id.** A conversation first imported from `brain/<cid>/.system_generated/logs/transcript.jsonl` and later imported from `conversations/<cid>.db` can count calls that have no `response_id` twice because transcript step indices and `.db` step indices do not match. Antigravity normally records a `response_id` per call, so this is not seen in practice (0 of 2,719 calls on the reference machine lacked one).
 
 ## Limits worth knowing
 

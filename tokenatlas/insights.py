@@ -19,16 +19,22 @@ I18N = Path(__file__).with_name('report_i18n.json')
 BIG_TURN = 50.0
 TOP_MODELS, ALTERNATIVES, MIN_SHARE = 5, 3, 0.10
 PUBLIC_HARNESS = frozenset(('claude', 'codex', 'pi', 'opencode', 'antigravity'))  # the only harness names an aggregate fact may carry; an imported snapshot can name any
+PUBLIC_EFFORT = frozenset(('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'auto'))
 PARTS = ('input', 'cache_write', 'cache_read', 'output')
 PREMIUM = ('speed=fast', 'service_tier=fast', 'service_tier=priority')  # flex is a discount, not a premium
 COMMON = ('ins_a_list', 'ins_a_scope')
 # pricing.py's own assumption texts, mapped to the page's i18n keys (an unknown text is shown as it is)
 PRICE_ASSUMPTIONS = {pricing._STANDARD_CLAUDE: 'ins_pa_speed', pricing._STANDARD_OTHER: 'ins_pa_tier', credit_rates.ASSUMED_STANDARD: 'ins_pa_credit_speed', credit_rates.FAST: 'ins_pa_credit_fast'}
+_FALLBACK_TEXTS = {
+    'ins_reasoning_share': 'Reasoning share of output',
+    'ins_reasoning_share_c': "Requests with observed reasoning and positive output tokens: reasoning tokens divided by output tokens across those requests. API-equivalent reasoning cost applies each priced request's output unit rate to its reasoning tokens; reasoning is a subset of output and is already included in output cost.",
+    'ins_a_reasoning_observed': 'Only requests where reasoning tokens are recorded and output tokens are positive are included; requests without recorded reasoning ({unobserved}) are counted separately.',
+}
 
 
 @functools.lru_cache(maxsize=None)
 def _texts():
-    return json.loads(I18N.read_text(encoding='utf-8'))['en']
+    return {**_FALLBACK_TEXTS, **json.loads(I18N.read_text(encoding='utf-8'))['en']}
 
 
 def _num(x):
@@ -212,6 +218,7 @@ def cost_facts(records, table, start=None, end=None, big_turn=BIG_TURN, name=Non
         facts.append(_fact('unpriced_coverage', dict(unpriced_models=unpriced_models, **scope),
                            'ins_unpriced_coverage_c', (*COMMON,), used=(),
                            unpriced=n - k, requests=n))
+    facts += _reasoning_share(rows, table, name)
     facts += _context(rows)
     if k and total > 0:
         facts += _long(priced, table, k, scope) + _turns(clean, inside, big_turn, scope, memo) + _subagents(priced, total, k, scope) + _tiers(priced, table, k, scope)
@@ -220,7 +227,7 @@ def cost_facts(records, table, start=None, end=None, big_turn=BIG_TURN, name=Non
     facts += _energy(inside)
     facts += _limit_hits(hits, start, end)
     facts += _quota_share(clean, inside, memo, quota)
-    order = ('model_share', 'price_comparison', 'cost_parts', 'unpriced_coverage', 'context_size', 'long_context_premium', 'big_turns', 'interrupted_turns', 'subagent_share', 'premium_tiers', 'credits', 'energy', 'limit_hits', 'quota_share')
+    order = ('model_share', 'price_comparison', 'cost_parts', 'reasoning_share', 'unpriced_coverage', 'context_size', 'long_context_premium', 'big_turns', 'interrupted_turns', 'subagent_share', 'premium_tiers', 'credits', 'energy', 'limit_hits', 'quota_share')
     facts = [_finish(f, ctx) for f in sorted(facts, key=lambda f: order.index(f['id']))]
     return {'window': {'start': start and start.isoformat(), 'end': end and end.isoformat()}, **{k_: scope[k_] for k_ in ('requests', 'priced_requests', 'unpriced_requests')},
             'unpriced_models': unpriced_models, 'ambiguous_requests': ctx['ambiguous'], 'incomplete_requests': ctx['incomplete'],
@@ -288,6 +295,83 @@ def _comparison(ranked, total, table, name, scope, unpriced_models):
     for m in out:
         del m['_x']
     return [_fact('price_comparison', dict(models=out, unpriced_models=unpriced_models, **scope), 'ins_price_comparison_c', (*COMMON, 'ins_a_samecounts', 'ins_a_alternatives'), used=used)] if out else []
+
+
+def _reasoning_share(rows, table, name):
+    """Reasoning tokens as a share of output tokens across non-synthetic requests where reasoning is observed and output > 0.
+    API-equivalent reasoning cost uses each priced request's output unit rate (reasoning is a subset of output, never added twice)."""
+    observed, unobserved = [], 0
+    total_reasoning = total_output = 0
+    total_rcost, priced_observed = 0.0, 0
+    groups = {}
+    used = []
+    for row in rows:
+        r, res, cost, tier = row
+        t = r.get('tokens') or {}
+        reas, out = t.get('reasoning'), t.get('output')
+        if isinstance(reas, bool) or not isinstance(reas, int) or reas < 0:
+            unobserved += 1
+            continue
+        if isinstance(out, bool) or not isinstance(out, int) or out <= 0:
+            continue
+        observed.append(row)
+        total_reasoning += reas
+        total_output += out
+        unit = pricing.unit_prices(r, table)
+        rcost = None
+        if unit is not None:
+            rcost = reas * unit[4]
+            total_rcost += rcost
+            priced_observed += 1
+            used.append(row)
+        else:
+            used.append((r, {'assumptions': []}, None, tier))
+        harness = r['harness'] if r.get('harness') in PUBLIC_HARNESS else 'other'
+        ref = res.get('price_ref') or {}
+        provider = ref.get('provider') or r.get('provider') or 'unknown'
+        raw_model = ref.get('model') or r.get('model') or 'unknown'
+        model = name(provider, raw_model)
+        raw_effort = r.get('effort')
+        effort = raw_effort if raw_effort in PUBLIC_EFFORT else ('unknown' if raw_effort in (None, '', 'unknown') else 'other')
+        g = groups.setdefault((harness, model, effort), {'requests': 0, 'reasoning_tokens': 0, 'output_tokens': 0, 'reasoning_cost': 0.0, 'priced': 0})
+        g['requests'] += 1
+        g['reasoning_tokens'] += reas
+        g['output_tokens'] += out
+        if rcost is not None:
+            g['reasoning_cost'] += rcost
+            g['priced'] += 1
+    if not observed or total_reasoning == 0:
+        return []
+    ranked = sorted(groups.items(), key=lambda kv: (-(kv[1]['reasoning_cost'] if kv[1]['priced'] else -1.0), -kv[1]['reasoning_tokens'], kv[0]))[:TOP_MODELS * 2]
+    by_model = [
+        dict(
+            harness=h,
+            model=m,
+            effort=e,
+            requests=g['requests'],
+            reasoning_tokens=g['reasoning_tokens'],
+            output_tokens=g['output_tokens'],
+            share=g['reasoning_tokens'] / g['output_tokens'],
+            reasoning_cost=g['reasoning_cost'] if g['priced'] else None,
+            cost_complete=g['priced'] == g['requests'],
+        )
+        for (h, m, e), g in ranked
+    ]
+    has_cost = priced_observed > 0
+    values = dict(
+        reasoning_tokens=total_reasoning,
+        output_tokens=total_output,
+        share=total_reasoning / total_output,
+        observed_requests=len(observed),
+        unobserved_requests=unobserved,
+        reasoning_cost=total_rcost if has_cost else None,
+        cost_complete=has_cost and priced_observed == len(observed),
+        priced_observed_requests=priced_observed,
+        unpriced_observed_requests=len(observed) - priced_observed,
+        by_model=by_model,
+    )
+    assumptions = (*COMMON, 'ins_a_reasoning_observed', 'ins_a_reasoning') if has_cost else ('ins_a_reasoning_observed', 'ins_a_reasoning', 'ins_a_logs')
+    return [_fact('reasoning_share', values, 'ins_reasoning_share_c', assumptions, 'computed' if has_cost else 'measured', used=used, unobserved=unobserved)]
 
 
 def _context(rows):
@@ -553,6 +637,19 @@ def _lines(f):
                f"without a complete USD list price: {v['unpriced_requests']:,} of {_rq(v['requests'])} ({_pct(v['unpriced_share'])})"]
         if v.get('unpriced_models'):
             out.append("largest unpriced models: " + ', '.join(_unpriced_label(m) for m in v['unpriced_models']))
+        return out
+    if i == 'reasoning_share':
+        cost_text = 'n/a' if v['reasoning_cost'] is None else (('≥' if v['lower_bound'] or not v['cost_complete'] else '') + _usd_text(v['reasoning_cost']))
+        out = [
+            f"reasoning tokens: {lb}{v['reasoning_tokens']:,} of {lb}{v['output_tokens']:,} output tokens ({_pct(v['share'])}) across {_rq(v['observed_requests'])}",
+            f"API-equivalent reasoning cost (subset of output): {cost_text}",
+        ]
+        if v['unobserved_requests']:
+            out.append(f"requests without recorded reasoning: {v['unobserved_requests']:,}")
+        for m in v['by_model']:
+            eff = f" ({m['effort']})" if m['effort'] and m['effort'] != 'unknown' else ''
+            mc = '' if m['reasoning_cost'] is None else f", {('≥' if v['lower_bound'] or not m['cost_complete'] else '') + _usd_text(m['reasoning_cost'])}"
+            out.append(f"  {m['harness']} / {m['model']}{eff}: {m['reasoning_tokens']:,} / {m['output_tokens']:,} ({_pct(m['share'])}){mc}, {_rq(m['requests'])}")
         return out
     if i == 'unpriced_coverage':
         return [f"complete USD list price: {v['priced_requests']:,} of {_rq(v['requests'])}",
