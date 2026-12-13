@@ -9,7 +9,7 @@ Costs are list prices (USD) and are lower bounds when a request has no price.
 """
 from datetime import datetime, timedelta, timezone
 
-from tokenatlas import insights
+from tokenatlas import insights, quota_status, usage_profiles
 from tokenatlas.terminal import terminal_safe
 
 KINDS = ('fresh_input', 'cache_write', 'cache_read', 'output')
@@ -33,9 +33,19 @@ def meters(rows, now):
     for row in rows or ():
         used, resets, seen = row.get('used_percent'), row.get('resets_at'), row.get('observed_at')
         resets_t, seen_t = (_t(resets) if resets else None), (_t(seen) if seen else None)
+        minutes = row.get('minutes')
+        expired_without_reset = (
+            resets_t is None
+            and used is not None
+            and used >= 100
+            and seen_t is not None
+            and isinstance(minutes, int)
+            and not isinstance(minutes, bool)
+            and seen_t + timedelta(minutes=minutes) <= now
+        )
         if used is None:
             state = 'unknown'
-        elif resets_t is not None and resets_t <= now:
+        elif (resets_t is not None and resets_t <= now) or expired_without_reset:
             state = 'awaiting'
         elif seen_t is None or now - seen_t > STALE_AFTER:
             state = 'last_known'
@@ -60,7 +70,17 @@ def _finish(g, total, cost_total):
     g['cost_share'] = None if g['cost'] is None else _share(g['cost'], cost_total)
 
 
-def threads(records, assigned, cost_of, limit=10):
+def _thread_share_val(entry, *keys):
+    if not isinstance(entry, dict):
+        return None
+    for k in keys:
+        v = entry.get(k)
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            return float(v)
+    return None
+
+
+def threads(records, assigned, cost_of, limit=10, thread_shares=None):
     """Root threads by tokens. `assigned` is parallel to `records` (prompts.assign_prompts): a request is counted on its root session, a
     subagent's on its parent's. Requests no turn owns go to one `unassigned` row, so the shares always add up to the whole."""
     groups, total = {}, 0
@@ -69,8 +89,11 @@ def threads(records, assigned, cost_of, limit=10):
         if r.get('id_synthetic'):
             continue  # an ambiguous identity may overlap an identified request: in no total, as in the cost facts
         key = (a[0], a[1]) if a else None
-        g = groups.setdefault(key, dict(harness=a[0] if a else None, session=a[1] if a else None, unassigned=a is None, requests=0, total_tokens=0,
-                                        cost=0.0, priced_requests=0, unpriced_requests=0, incomplete_requests=0, first_ts=r['ts'], last_ts=r['ts'], models=set(), project=None))
+        g = groups.setdefault(key, dict(
+            harness=a[0] if a else None, session=a[1] if a else None, unassigned=a is None, requests=0, total_tokens=0,
+            cost=0.0, priced_requests=0, unpriced_requests=0, incomplete_requests=0, first_ts=r['ts'], last_ts=r['ts'],
+            models=set(), _model_tokens={}, _efforts=set(), _tiers=set(), _surfaces=set(), project=None,
+        ))
         n = sum((r.get('tokens') or {}).get(k) or 0 for k in KINDS)
         g['requests'] += 1
         g['total_tokens'] += n
@@ -84,12 +107,38 @@ def threads(records, assigned, cost_of, limit=10):
             cost_total += c
         g['incomplete_requests'] += r.get('complete') is False
         g['first_ts'], g['last_ts'] = min(g['first_ts'], r['ts']), max(g['last_ts'], r['ts'])
-        g['models'].add(r.get('model') or 'unknown')
+        model_name = r.get('model') or 'unknown'
+        g['models'].add(model_name)
+        g['_model_tokens'][model_name] = g['_model_tokens'].get(model_name, 0) + n
+        effort = r.get('effort')
+        if isinstance(effort, str) and effort and effort != 'unknown':
+            g['_efforts'].add(effort)
+        tariff = r.get('tariff')
+        if isinstance(tariff, dict):
+            for tk in ('service_tier', 'speed'):
+                tv = tariff.get(tk)
+                if isinstance(tv, str) and tv and tv != 'unknown':
+                    g['_tiers'].add(tv)
+        surf = usage_profiles.client_key(r.get('harness'), r.get('origin'))
+        if surf and surf != 'unknown':
+            g['_surfaces'].add(surf)
         if g['project'] is None and r.get('thread_kind') != 'subagent':
             g['project'] = r.get('project_label') or r.get('project_id')
     rows = sorted(groups.values(), key=lambda g: (-g['total_tokens'], g['unassigned'], str(g['session'])))
+    shares_map = thread_shares or {}
     for g in rows:
         g['models'] = sorted(g['models'])
+        mt = g.pop('_model_tokens')
+        g['model_mix'] = [
+            dict(model=m, tokens=tok, share=_share(tok, g['total_tokens']))
+            for m, tok in sorted(mt.items(), key=lambda kv: (-kv[1], kv[0]))
+        ]
+        g['efforts'] = sorted(g.pop('_efforts'))
+        g['service_tiers'] = sorted(g.pop('_tiers'))
+        g['surfaces'] = sorted(g.pop('_surfaces'))
+        sh = None if g['unassigned'] else shares_map.get((g['harness'], g['session']))
+        g['quota_share_5h'] = _thread_share_val(sh, 300, '5h')
+        g['quota_share_7d'] = _thread_share_val(sh, 10080, '7d')
         _finish(g, total, cost_total)
     shown = rows[:limit]
     rest = rows[limit:]
@@ -166,17 +215,182 @@ def enrich_threads(view, records, assigned, local=frozenset(), max_turns=15, uni
     return view
 
 
-def build(records, table, quota_rows=(), start=None, end=None, now=None, memo=None, assigned=None, top_threads=10):
+def _ag_bucket_of_record(r):
+    provider = r.get('provider')
+    if provider == 'google':
+        return 'gemini'
+    if provider in ('anthropic', 'openai'):
+        return 'third_party'
+    return None
+
+
+def _ag_reset_info(item, now):
+    """Extract (window_label, bucket_name, resets_at_iso) from an Antigravity 429 rejection row, or None."""
+    if not isinstance(item, dict) or item.get('harness') != 'antigravity':
+        return None
+    quota = item.get('quota')
+    if not isinstance(quota, dict) or quota.get('status') != 'rejected':
+        return None
+    observed = quota_status._time(item.get('ts'))
+    if observed is None or observed > now:
+        return None
+    limit_id = quota.get('limit_id')
+    if isinstance(limit_id, str) and limit_id in ('gemini', 'third_party'):
+        bucket = limit_id
+    else:
+        bucket = _ag_bucket_of_record(item)
+    if bucket is None:
+        return None
+    windows = quota.get('windows')
+    if isinstance(windows, (list, tuple)):
+        for w in windows:
+            if isinstance(w, dict) and w.get('minutes') in (300, 10080):
+                resets_iso = quota_status._utc_iso(w.get('resets_at'))
+                if resets_iso:
+                    return (WINDOW_LABEL[w['minutes']], bucket, resets_iso)
+    resets_iso = quota_status._utc_iso(quota.get('resets_at'))
+    if not resets_iso:
+        return None
+    resets_dt = quota_status._time(resets_iso)
+    reached = str(quota.get('reached') or '').lower()
+    if reached in ('weekly', 'seven_day') or (resets_dt is not None and (resets_dt - observed).total_seconds() > 6 * 3600):
+        win = '7d'
+    else:
+        win = '5h'
+    return (win, bucket, resets_iso)
+
+
+def antigravity_buckets(records, table, now=None, quota_events=(), memo=None):
+    """Split Antigravity observed 5h and 7d activity (relative to `now`) into `gemini` vs `third_party`."""
+    now = now or datetime.now(timezone.utc)
+    ag_records = [r for r in (records or ()) if isinstance(r, dict) and not r.get('id_synthetic') and r.get('harness') == 'antigravity']
+    resets = {}  # (win, bucket) -> (resets_dt, resets_iso)
+    for src in (records or ()), (quota_events or ()):
+        for item in src:
+            info = _ag_reset_info(item, now)
+            if info is None:
+                continue
+            win, bucket, resets_iso = info
+            rdt = quota_status._time(resets_iso)
+            if rdt is None:
+                continue
+            prev = resets.get((win, bucket))
+            if prev is None or rdt > prev[0]:
+                resets[(win, bucket)] = (rdt, resets_iso)
+    if not ag_records and not resets:
+        return None
+    cost_of = insights.memo_cost(table, memo if memo is not None else {})
+    spans = {'5h': now - timedelta(hours=5), '7d': now - timedelta(days=7)}
+    out = {'now': now.isoformat()}
+    for win, lo in spans.items():
+        buckets = {}
+        for name in ('gemini', 'third_party'):
+            reqs = toks = priced = unpriced = incomplete = 0
+            cost_sum = 0.0
+            for r in ag_records:
+                if _ag_bucket_of_record(r) != name:
+                    continue
+                ts = quota_status._time(r.get('ts'))
+                if ts is None or ts < lo or ts > now:
+                    continue
+                reqs += 1
+                toks += sum((r.get('tokens') or {}).get(k) or 0 for k in KINDS)
+                incomplete += r.get('complete') is False
+                c = cost_of(r)
+                if c is None:
+                    unpriced += 1
+                else:
+                    cost_sum += c
+                    priced += 1
+            rinfo = resets.get((win, name))
+            buckets[name] = dict(
+                requests=reqs,
+                total_tokens=toks,
+                tokens_complete=incomplete == 0,
+                cost=cost_sum if priced > 0 else (0.0 if reqs == 0 else None),
+                cost_complete=unpriced == 0 and incomplete == 0,
+                latest_reset_at=rinfo[1] if rinfo else None,
+            )
+        out[win] = buckets
+    return out
+
+
+def _by_project(records, assigned, cost_of, total, cost_total, limit=20):
+    """Top projects by observed tokens, each with its top 5 root threads and per-project share."""
+    projects = {}
+    paired = zip(records, assigned) if assigned is not None else ((r, None) for r in records)
+    for r, a in paired:
+        if r.get('id_synthetic'):
+            continue
+        pid = r.get('project_id') or r.get('project_label') or 'unknown'
+        label = r.get('project_label') or r.get('project_id') or 'unknown'
+        p = projects.setdefault(pid, dict(
+            project_id=pid, project=label, requests=0, total_tokens=0,
+            cost=0.0, priced_requests=0, unpriced_requests=0, incomplete_requests=0, _threads={},
+        ))
+        n = sum((r.get('tokens') or {}).get(k) or 0 for k in KINDS)
+        c = cost_of(r)
+        is_inc = r.get('complete') is False
+        p['requests'] += 1
+        p['total_tokens'] += n
+        p['incomplete_requests'] += is_inc
+        if c is None:
+            p['unpriced_requests'] += 1
+        else:
+            p['cost'] += c
+            p['priced_requests'] += 1
+        t_key = (a[0], a[1]) if a is not None else (r['harness'], r.get('parent_session') or r.get('session') or 'unknown')
+        thr = p['_threads'].setdefault(t_key, dict(
+            harness=t_key[0], session=t_key[1], requests=0, total_tokens=0,
+            cost=0.0, priced=0, unpriced=0, incomplete=0,
+        ))
+        thr['requests'] += 1
+        thr['total_tokens'] += n
+        thr['incomplete'] += is_inc
+        if c is None:
+            thr['unpriced'] += 1
+        else:
+            thr['cost'] += c
+            thr['priced'] += 1
+    rows = sorted(projects.values(), key=lambda g: (-g['total_tokens'], str(g['project'])))[:limit]
+    out = []
+    for p in rows:
+        tmap = p.pop('_threads')
+        _finish(p, total, cost_total)
+        top_t = []
+        for thr in sorted(tmap.values(), key=lambda g: (-g['total_tokens'], str(g['session'])))[:5]:
+            top_t.append(dict(
+                harness=thr['harness'],
+                session=thr['session'],
+                requests=thr['requests'],
+                total_tokens=thr['total_tokens'],
+                project_share=_share(thr['total_tokens'], p['total_tokens']),
+                cost=thr['cost'] if thr['priced'] > 0 else None,
+                cost_complete=thr['unpriced'] == 0 and thr['incomplete'] == 0,
+            ))
+        p['threads'] = top_t
+        out.append(p)
+    return out
+
+
+def build(records, table, quota_rows=(), start=None, end=None, now=None, memo=None, assigned=None, top_threads=10,
+          quota_events=(), thread_shares=None):
     """The usage view of `records` (already filtered to the range) with `quota_rows` as meters. `assigned` (parallel to `records`) adds the threads table."""
     now = now or datetime.now(timezone.utc)
-    cost_of = insights.memo_cost(table, memo if memo is not None else {})
+    shared_memo = memo if memo is not None else {}
+    cost_of = insights.memo_cost(table, shared_memo)
     kinds = dict.fromkeys(KINDS, 0)
     groups = {}
     cost, priced, unpriced, incomplete, synthetic = 0.0, 0, 0, 0, 0
+    latest_claude_ts = None
     for r in records:
         if r.get('id_synthetic'):
             synthetic += 1  # counted, but in no total or share: it may overlap an identified request
             continue
+        if r.get('harness') == 'claude':
+            cts = quota_status._time(r.get('ts'))
+            if cts is not None and cts <= now and (latest_claude_ts is None or cts > latest_claude_ts):
+                latest_claude_ts = cts
         tokens = r.get('tokens') or {}
         group = groups.setdefault((r['harness'], r.get('provider'), r.get('model') or 'unknown'),
                                   dict(harness=r['harness'], provider=r.get('provider'), model=r.get('model') or 'unknown', requests=0,
@@ -213,16 +427,28 @@ def build(records, table, quota_rows=(), start=None, end=None, now=None, memo=No
         h['cost'] += g['cost'] or 0.0
     for h in by_harness.values():
         _finish(h, total, cost)
-    thread_view = threads(records, assigned, cost_of, top_threads) if assigned is not None else None
+    meter_rows = meters(quota_rows, now)
+    has_active_claude_meter = any(m['harness'] == 'claude' and m['state'] == 'current' for m in meter_rows)
+    claude_silent = (
+        latest_claude_ts is not None
+        and (now - latest_claude_ts) <= timedelta(days=2)
+        and not has_active_claude_meter
+    )
+    thread_view = threads(records, assigned, cost_of, top_threads, thread_shares=thread_shares) if assigned is not None else None
+    ag_buckets = antigravity_buckets(records, table, now=now, quota_events=quota_events, memo=shared_memo)
+    project_rows = _by_project(records, assigned, cost_of, total, cost)
     return dict(
         threads=thread_view,
         window=dict(start=start.isoformat() if start else None, end=end.isoformat() if end else None, now=now.isoformat()),
-        meters=meters(quota_rows, now),
+        meters=meter_rows,
         totals=dict(requests=len(records) - synthetic, total_tokens=total, tokens=kinds, token_shares={k: _share(v, total) for k, v in kinds.items()},
                     cost=cost if priced else None, cost_complete=unpriced == 0 and incomplete == 0, tokens_complete=incomplete == 0, unpriced_requests=unpriced, incomplete_requests=incomplete,
                     synthetic_identity_requests=synthetic),
         harnesses=sorted(by_harness.values(), key=lambda h: (-h['total_tokens'], h['harness'])),
         models=rows,
+        by_project=project_rows,
+        antigravity_buckets=ag_buckets,
+        claude_statusline_silent=claude_silent,
         notes=(['Requests with an ambiguous identity (synthetic ids) are left out of every total and share: they may overlap identified requests.'] if synthetic else [])
         + ['Meters are the vendor\'s account-wide counters (every device, chat and cloud use); the shares are shares of what tokenatlas saw in this range.',
                'Costs are list prices, not what was paid; "≥" marks a lower bound because some requests have no price or incomplete counters.'])
@@ -331,6 +557,156 @@ def render_trend(view, mix=24):
         out.append(f"  {label:<22} {_tok(b):>8} {_money(b['cost'], b['cost_complete']):>12}")
         for h in b['harnesses']:
             out.append(f"    {h['harness']:<18} {_tok(h):>8} {_money(h['cost'], h['cost_complete']):>12}  {mixbar(h)} cache read {_pct(h['cache_read_share'])}")
+    return out
+
+
+def messages_trend(records, assigned, table, by='day', tz=None, memo=None, start=None, end=None, now=None):
+    """TOKEN-243: distinct user turns (`turns`) and API calls (`requests`) per day or week, broken down by model, surface (+ subagents) and harness."""
+    if by not in ('day', 'week'):
+        raise ValueError("by must be 'day' or 'week'")
+    now = now or datetime.now(timezone.utc)
+    records_list = list(records or ())
+    if assigned is None:
+        from tokenatlas import prompts
+        assigned_list = prompts.assign_prompts(records_list) if records_list else []
+    else:
+        assigned_list = list(assigned)
+    cost_of = insights.memo_cost(table, memo if memo is not None else {})
+
+    def new_acc():
+        return dict(turns=set(), requests=0, total_tokens=0, cost=0.0, priced=0, unpriced=0, incomplete=0)
+
+    def add_acc(acc, turn_key, n, c, is_inc):
+        if turn_key is not None:
+            acc['turns'].add(turn_key)
+        acc['requests'] += 1
+        acc['total_tokens'] += n
+        acc['incomplete'] += is_inc
+        if c is None:
+            acc['unpriced'] += 1
+        else:
+            acc['cost'] += c
+            acc['priced'] += 1
+
+    def finish_acc(acc, **extra):
+        t_count = len(acc['turns'])
+        cost_val = acc['cost'] if acc['priced'] > 0 else None
+        out_row = dict(
+            extra,
+            turns=t_count,
+            requests=acc['requests'],
+            total_tokens=acc['total_tokens'],
+            tokens_complete=acc['incomplete'] == 0,
+            cost=cost_val,
+            cost_complete=acc['unpriced'] == 0 and acc['incomplete'] == 0,
+            tokens_per_turn=(acc['total_tokens'] / t_count) if t_count else None,
+            cost_per_turn=(cost_val / t_count) if (t_count and cost_val is not None) else None,
+        )
+        return out_row
+
+    buckets_data = {}
+    tot_all = new_acc()
+    tot_models = {}
+    tot_surfaces = {}
+    tot_harnesses = {}
+    synthetic = 0
+
+    for r, a in zip(records_list, assigned_list):
+        if r.get('id_synthetic'):
+            synthetic += 1
+            continue
+        bkey = _bucket(r['ts'], by, tz)
+        if a is not None and a[2] is not None:
+            turn_key = (a[0], a[1], a[2])
+        elif r.get('turn_id') is not None:
+            turn_key = (r['harness'], r.get('session'), r.get('turn_id'))
+        else:
+            turn_key = None
+        n = sum((r.get('tokens') or {}).get(k) or 0 for k in KINDS)
+        c = cost_of(r)
+        is_inc = r.get('complete') is False
+        harness = r['harness']
+        provider = r.get('provider')
+        model = r.get('model') or 'unknown'
+        surface = 'subagents' if r.get('thread_kind') == 'subagent' else usage_profiles.client_key(harness, r.get('origin'))
+
+        slot = buckets_data.setdefault(bkey, dict(total=new_acc(), models={}, surfaces={}, harnesses={}))
+        add_acc(slot['total'], turn_key, n, c, is_inc)
+        add_acc(slot['models'].setdefault((harness, provider, model), new_acc()), turn_key, n, c, is_inc)
+        add_acc(slot['surfaces'].setdefault(surface, new_acc()), turn_key, n, c, is_inc)
+        add_acc(slot['harnesses'].setdefault(harness, new_acc()), turn_key, n, c, is_inc)
+
+        add_acc(tot_all, turn_key, n, c, is_inc)
+        add_acc(tot_models.setdefault((harness, provider, model), new_acc()), turn_key, n, c, is_inc)
+        add_acc(tot_surfaces.setdefault(surface, new_acc()), turn_key, n, c, is_inc)
+        add_acc(tot_harnesses.setdefault(harness, new_acc()), turn_key, n, c, is_inc)
+
+    def format_models(m_map):
+        items = [finish_acc(acc, harness=h, provider=p, model=m) for (h, p, m), acc in m_map.items()]
+        items.sort(key=lambda g: (-g['turns'], -g['total_tokens'], g['harness'], g['model']))
+        return items
+
+    def format_surfaces(s_map):
+        items = [finish_acc(acc, surface=s) for s, acc in s_map.items()]
+        items.sort(key=lambda g: (-g['turns'], -g['total_tokens'], g['surface']))
+        return items
+
+    def format_harnesses(h_map):
+        items = [finish_acc(acc, harness=h) for h, acc in h_map.items()]
+        items.sort(key=lambda g: (-g['turns'], -g['total_tokens'], g['harness']))
+        return items
+
+    rows = []
+    for bkey in sorted(buckets_data):
+        slot = buckets_data[bkey]
+        lo, hi = _bucket_span(bkey, by, tz)
+        upper = min(x for x in (end, now) if x is not None)
+        partial = (start is not None and start > lo) or hi > upper
+        row = finish_acc(slot['total'], bucket=bkey, partial=partial)
+        row['by_model'] = format_models(slot['models'])
+        row['by_surface'] = format_surfaces(slot['surfaces'])
+        row['by_harness'] = format_harnesses(slot['harnesses'])
+        rows.append(row)
+
+    totals = finish_acc(tot_all)
+    totals['by_model'] = format_models(tot_models)
+    totals['by_surface'] = format_surfaces(tot_surfaces)
+    totals['by_harness'] = format_harnesses(tot_harnesses)
+
+    return dict(
+        by=by,
+        timezone=str(tz) if tz else 'local',
+        totals=totals,
+        buckets=rows,
+        synthetic_identity_requests=synthetic,
+    )
+
+
+def render_messages_text(view):
+    """Terminal rendering for `messages_trend`: turns, API calls, tokens/turn, cost/turn over time and by model/surface."""
+    out = ['', f"Messages / turns per {view['by']} ({view.get('timezone', 'local')})"]
+    if not view.get('buckets'):
+        return out + ['  no requests in this range']
+    t = view['totals']
+    tpt = '–' if t['tokens_per_turn'] is None else compact(round(t['tokens_per_turn']))
+    cpt = _money(t['cost_per_turn'], t['cost_complete'])
+    out.append(f"  Total: {t['turns']:,} turns · {t['requests']:,} requests · {tpt} tok/turn · {cpt}/turn")
+    out.append(f"  {'Bucket':<22} {'Turns':>6} {'Req':>7} {'Tokens':>8} {'Tok/turn':>9} {'Cost/turn':>10}")
+    for b in view['buckets']:
+        label = b['bucket'] + (' (week of)' if view['by'] == 'week' else '') + (' partial' if b.get('partial') else '')
+        btpt = '–' if b['tokens_per_turn'] is None else compact(round(b['tokens_per_turn']))
+        bcpt = _money(b['cost_per_turn'], b['cost_complete'])
+        out.append(f"  {label:<22} {b['turns']:>6,} {b['requests']:>7,} {_tok(b):>8} {btpt:>9} {bcpt:>10}")
+    if t.get('by_model'):
+        out.append('  By model:')
+        for m in t['by_model'][:8]:
+            mtpt = '–' if m['tokens_per_turn'] is None else compact(round(m['tokens_per_turn']))
+            out.append(f"    {terminal_safe(m['model'])[:30]:<30} {m['turns']:>5,} turns · {m['requests']:>6,} req · {mtpt:>7}/turn · {_money(m['cost'], m['cost_complete']):>10}")
+    if t.get('by_surface'):
+        out.append('  By surface:')
+        for s in t['by_surface'][:8]:
+            stpt = '–' if s['tokens_per_turn'] is None else compact(round(s['tokens_per_turn']))
+            out.append(f"    {terminal_safe(s['surface'])[:30]:<30} {s['turns']:>5,} turns · {s['requests']:>6,} req · {stpt:>7}/turn · {_money(s['cost'], s['cost_complete']):>10}")
     return out
 
 
@@ -508,6 +884,28 @@ def render_text(result, tz=None):
             continue
         reset = f"resets {_local(m['resets_at'], tz)} ({_in(m['resets_at'], now)})" if m['resets_at'] and m['state'] != 'awaiting' else ''
         out.append(f"  {label:<24} {bar(m['used_percent'] / 100)} {m['used_percent']:>3.0f}%  {reset}{STATE_NOTE.get(m['state'], '')}")
+    if result.get('claude_statusline_silent'):
+        out.append('  note: recent Claude requests have no active statusline reading (Claude Desktop, Cowork, and claude -p do not run the statusline hook).')
+    ag = result.get('antigravity_buckets')
+    if ag:
+        ag_lines = []
+        for win in ('5h', '7d'):
+            wb = ag.get(win) or {}
+            parts = []
+            for key, title in (('gemini', 'Gemini'), ('third_party', 'Third-Party')):
+                b = wb.get(key) or {}
+                if not b.get('requests') and not b.get('latest_reset_at'):
+                    continue
+                seg = f"{title}: {_tok(b)} ({b['requests']:,} req, {_money(b.get('cost'), b.get('cost_complete'))})"
+                if b.get('latest_reset_at'):
+                    seg += f" [reset {_local(b['latest_reset_at'], tz)}]"
+                parts.append(seg)
+            if parts:
+                ag_lines.append(f"  {win:<3} " + ' · '.join(parts))
+        if ag_lines:
+            out.append('')
+            out.append('Antigravity activity (Gemini vs Third-Party, observed locally)')
+            out.extend(ag_lines)
     t = result['totals']
     out.append('')
     out.append(f"Tokens seen by tokenatlas: {('' if t['tokens_complete'] else '≥') + compact(t['total_tokens'])} in {t['requests']:,} requests · list price {_money(t['cost'], t['cost_complete'])}")
@@ -546,6 +944,23 @@ def _threads_text(view, tz, indent=''):
         else:
             label = f"{terminal_safe(g['project'] or '?')} · {g['harness']} {str(g['session'])[:8]} · {_day(g['first_ts'], tz)}"
         out.append(f"{indent}  {label[:58]:<58} {_tok(g):>8} {_pct(g['token_share']):>5}  {_money(g['cost'], g['cost_complete']):>10}")
+        meta_bits = []
+        mix = g.get('model_mix') or []
+        if len(mix) > 1:
+            meta_bits.append('models: ' + ', '.join(f"{terminal_safe(x['model'])} {_pct(x['share'])}" for x in mix[:3]))
+        if g.get('efforts'):
+            meta_bits.append('effort: ' + '/'.join(terminal_safe(e) for e in g['efforts']))
+        if g.get('service_tiers'):
+            meta_bits.append('tier: ' + '/'.join(terminal_safe(t) for t in g['service_tiers']))
+        if g.get('quota_share_5h') is not None or g.get('quota_share_7d') is not None:
+            qs = []
+            if g.get('quota_share_5h') is not None:
+                qs.append(f"5h {g['quota_share_5h']:.0f}%")
+            if g.get('quota_share_7d') is not None:
+                qs.append(f"7d {g['quota_share_7d']:.0f}%")
+            meta_bits.append('quota: ' + ', '.join(qs))
+        if meta_bits:
+            out.append(f"{indent}      " + ' · '.join(meta_bits))
         out.extend(_made_text(g, indent))
     if view['hidden']:
         out.append(f"{indent}  … {view['hidden']} more, {compact(view['hidden_tokens'])} tokens")

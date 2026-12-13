@@ -477,5 +477,294 @@ class GitTests(TmpCase):
         self.assertNotIn(KEY, out["repository"])
 
 
+class AllHarnessLocPluginsSkillsTests(TmpCase):
+    """TOKEN-240 + TOKEN-241: LOC, tool_counts, plugins/MCP, and skills across all 5 harnesses."""
+
+    SECRET = "SECRET_SOURCE_CODE_TOKEN_999"
+
+    def test_claude_tools_plugins_skills_and_dedupe(self):
+        dup = {"type": "tool_use", "id": "d1", "name": "mcp__github__list_prs", "input": {"repo": "acme/x"}}
+        path = write_jsonl(self.tmp / "c.jsonl", [
+            claude_row("u1", "user", "check prs"),
+            claude_row("a1", "assistant", [
+                dup,
+                use("Skill", skill="ship-it"),
+                use("Read", file_path="/home/u/.claude/skills/review-pr/SKILL.md"),
+                use("Edit", file_path="/w/a.py", old_string=f"old {self.SECRET}", new_string=f"new1 {self.SECRET}\nnew2"),
+                use("cat /etc/passwd; BAD", command="nope"),
+            ]),
+            claude_row("a2", "assistant", [dup]),  # streamed duplicate: must not double-count
+        ])
+        got = turn_context("claude", [str(path)], "s1", "u1")
+        self.assertEqual(got["activity"]["lines_added"], 2)
+        self.assertEqual(got["activity"]["lines_removed"], 1)
+        self.assertEqual(got["edits_with_lines"], 1)
+        self.assertEqual(got["plugins"], {"github": 1})
+        self.assertEqual(got["skills"], {"review-pr": 1, "ship-it": 1})
+        self.assertEqual(got["tool_counts"], {"Edit": 1, "Read": 1, "Skill": 1, "mcp__github__list_prs": 1})
+        self.assertNotIn(self.SECRET, json.dumps(got))
+        self.assertNotIn("BAD", json.dumps(got))
+
+    def test_codex_apply_patch_loc_plugins_and_skills(self):
+        patch_body = (
+            "*** Begin Patch\n"
+            "*** Update File: app.py\n"
+            "@@ -1,3 +1,4 @@\n"
+            " keep\n"
+            f"-old {self.SECRET}\n"
+            "+new line 1\n"
+            "+new line 2\n"
+            "*** Add File: extra.py\n"
+            "+added1\n"
+            "+added2\n"
+            "*** Delete File: dead.py\n"
+            "-gone\n"
+            "*** End Patch"
+        )
+        shell_patch = (
+            "apply_patch <<'EOF'\n"
+            "*** Begin Patch\n"
+            "*** Update File: b.py\n"
+            "@@\n"
+            "-x\n"
+            "+y\n"
+            "*** End Patch\nEOF"
+        )
+        path = write_jsonl(self.tmp / "rollout-c.jsonl", [
+            codex_meta(), event("task_started", "T1"), codex_ctx(turn_id="T1"),
+            msg("user", "patch and check"), item_user("T1", "patch and check"),
+            call("apply_patch", input=patch_body),
+            call("exec", input=shell_patch),
+            call("write_file", arguments=json.dumps({"path": "c.py", "content": "a\nb\nc"})),
+            call("mcp__munin__memory_query", arguments="{}"),
+            call("functions.linear:create_issue", arguments="{}"),
+            call("exec", input="cat /home/u/.codex/skills/deploy/SKILL.md"),
+            msg("assistant", "done"), codex_tokens(1),
+            event("task_complete", "T1"),
+        ])
+        got = turn_context("codex", [str(path)], "cs1", "T1", codex_index=self.tmp / "none")
+        # apply_patch (+4/-2) + shell apply_patch (+1/-1) + write_file (+3/-0) = +8/-3
+        self.assertEqual(got["activity"]["edits"], 3)
+        self.assertEqual((got["activity"]["lines_added"], got["activity"]["lines_removed"]), (8, 3))
+        self.assertEqual(got["edits_with_lines"], 3)
+        self.assertEqual(got["plugins"], {"linear": 1, "munin": 1})
+        self.assertEqual(got["skills"], {"deploy": 1})
+        self.assertEqual(got["tool_counts"]["apply_patch"], 1)
+        self.assertEqual(got["tool_counts"]["mcp__munin__memory_query"], 1)
+        self.assertNotIn(self.SECRET, json.dumps(got))
+
+    def test_opencode_loc_plugins_skills_and_failed_edit_skipped(self):
+        db = self.tmp / "oc2.db"
+        c = sqlite3.connect(db)
+        c.executescript("""
+            CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, title TEXT,
+                directory TEXT, version TEXT, time_created INTEGER, time_updated INTEGER);
+            CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT,
+                time_created INTEGER, time_updated INTEGER, data TEXT);
+            CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT,
+                time_created INTEGER, data TEXT);
+        """)
+        ms = int(datetime(2026, 9, 3, 9, tzinfo=timezone.utc).timestamp() * 1000)
+        c.execute("INSERT INTO session VALUES ('s1','p',NULL,'t','/w','1',?,?)", (ms, ms))
+        c.execute("INSERT INTO message VALUES ('u1','s1',?,?,?)", (ms, ms, json.dumps({"role": "user"})))
+        c.execute("INSERT INTO message VALUES ('a1','s1',?,?,?)", (ms + 1, ms + 5, json.dumps({"role": "assistant", "parentID": "u1"})))
+        patch_txt = "*** Begin Patch\n*** Update File: a.py\n@@\n-r1\n+a1\n+a2\n*** End Patch"
+        parts = [
+            ("u1", {"type": "text", "text": "go"}),
+            ("a1", {"type": "tool", "tool": "edit", "state": {"status": "completed", "input": {"oldString": f"o1\no2 {self.SECRET}", "newString": "n1\nn2\nn3"}}}),
+            ("a1", {"type": "tool", "tool": "edit", "state": {"status": "error", "input": {"oldString": "bad", "newString": "a\nb\nc\nd\ne"}}}),
+            ("a1", {"type": "tool", "tool": "write", "state": {"status": "completed", "input": {"content": "w1\nw2"}}}),
+            ("a1", {"type": "tool", "tool": "apply_patch", "state": {"status": "completed", "input": {"patchText": patch_txt}}}),
+            ("a1", {"type": "tool", "tool": "mcp__plane__list_issues", "state": {"status": "completed", "input": {}}}),
+            ("a1", {"type": "tool", "tool": "skill", "state": {"status": "completed", "input": {"name": "pdf"}}}),
+        ]
+        for i, (mid, data) in enumerate(parts):
+            c.execute("INSERT INTO part VALUES (?,?,?,?,?)", (f"p{i}", mid, "s1", ms + i, json.dumps(data)))
+        c.commit()
+        c.close()
+        got = turn_context("opencode", [str(db)], "s1", "u1")
+        # edit (+3/-2) + write (+2/-0) + apply_patch (+2/-1) = +7/-3; error edit skipped
+        self.assertEqual((got["activity"]["lines_added"], got["activity"]["lines_removed"]), (7, 3))
+        self.assertEqual(got["edits_with_lines"], 3)
+        self.assertEqual(got["plugins"], {"plane": 1})
+        self.assertEqual(got["skills"], {"pdf": 1})
+        self.assertEqual(got["tool_counts"]["edit"], 2)
+        self.assertNotIn(self.SECRET, json.dumps(got))
+
+    def test_pi_loc_plugins_skills_and_error_result_skipped(self):
+        def m(i, role, content, **extra):
+            return {"type": "message", "id": i, "timestamp": TS, "message": {"role": role, "content": content, **extra}}
+        tc_block = lambda i, name, **a: {"type": "toolCall", "id": i, "name": name, "arguments": a}
+        path = write_jsonl(self.tmp / "pi2.jsonl", [
+            {"type": "session", "id": "ps2", "timestamp": TS, "cwd": "/w"},
+            m("e1", "user", "edit files"),
+            m("e2", "assistant", [
+                tc_block("c1", "edit", oldText=f"a {self.SECRET}\nb", newText="x\ny\nz"),
+                tc_block("c2", "edit", old_string="p", new_string="q\nr"),
+                tc_block("c3", "write", content="one\ntwo"),
+                tc_block("c4", "mcp__postgres__query", sql="SELECT 1"),
+                tc_block("c5", "use_skill", skill="tdd"),
+                tc_block("c6", "read", path="/home/u/.pi/skills/refactor/SKILL.md"),
+            ]),
+            m("e3", "toolResult", [{"type": "text", "text": "err"}], toolCallId="c2", isError=True),
+        ])
+        got = turn_context("pi", [str(path)], "ps2", "e1")
+        # c1 (+3/-2) + c3 (+2/-0) = +5/-2; c2 failed
+        self.assertEqual((got["activity"]["lines_added"], got["activity"]["lines_removed"]), (5, 2))
+        self.assertEqual(got["edits_with_lines"], 2)
+        self.assertEqual(got["plugins"], {"postgres": 1})
+        self.assertEqual(got["skills"], {"refactor": 1, "tdd": 1})
+        self.assertEqual(got["tool_counts"]["edit"], 2)
+        self.assertNotIn(self.SECRET, json.dumps(got))
+
+    def test_antigravity_loc_mcp_and_skills(self):
+        cid = "ag-loc-1"
+        logs = self.tmp / "antigravity" / "brain" / cid / ".system_generated" / "logs"
+        logs.mkdir(parents=True)
+        tr = write_jsonl(logs / "transcript.jsonl", [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": TS, "content": "<USER_REQUEST>ship</USER_REQUEST>"},
+            {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": TS, "content": "done",
+             "tool_calls": [
+                 {"name": "edit_file", "args": {"Target": json.dumps(f"a {self.SECRET}\nb"), "Replacement": json.dumps("x\ny\nz")}},
+                 {"name": "edit_file", "args": {"Edits": json.dumps([{"Target": "t1", "Replacement": "r1\nr2"}])}},
+                 {"name": "write_file", "args": {"Content": json.dumps("w1\nw2")}},
+                 {"name": "replace_file_content", "args": {"TargetContent": "o1\no2", "ReplacementContent": "n1"}},
+                 {"name": "multi_replace_file_content", "args": {"ReplacementChunks": [{"TargetContent": "c1", "ReplacementContent": "d1\nd2"}]}},
+                 {"name": "write_to_file", "args": {"CodeContent": "k1\nk2\nk3"}},
+                 {"name": "call_mcp_tool", "args": {"ServerName": '"munin-memory"', "ToolName": '"memory_orient"'}},
+                 {"name": "mcp_plane_create_issue", "args": {}},
+                 {"name": "read_file", "args": {"Path": '"/Users/u/.agents/skills/ship-it/SKILL.md"'}},
+                 {"name": "load_skill", "args": {"name": "commit"}},
+             ]},
+        ])
+        got = turn_context("antigravity", [str(tr)], cid, "step:0")
+        # (+3/-2) + (+2/-1) + (+2/-0) + (+1/-2) + (+2/-1) + (+3/-0) = +13/-6
+        self.assertEqual(got["activity"]["edits"], 6)
+        self.assertEqual((got["activity"]["lines_added"], got["activity"]["lines_removed"]), (13, 6))
+        self.assertEqual(got["edits_with_lines"], 6)
+        self.assertEqual(got["plugins"], {"munin-memory": 1, "plane": 1})
+        self.assertEqual(got["skills"], {"commit": 1, "ship-it": 1})
+        self.assertNotIn(self.SECRET, json.dumps(got))
+
+    def test_codex_apply_patch_as_command_list_and_hunk_dashes_pluses(self):
+        # HIGH #3: Codex apply_patch sent as list command (argv) + MEDIUM #5: --- / +++ inside hunks
+        patch_with_sql = (
+            "*** Begin Patch\n"
+            "*** Update File: query.sql\n"
+            "@@ -1,2 +1,2 @@\n"
+            "--- old sql comment\n"
+            "+-- new sql comment\n"
+            "+++x\n"
+            "*** Add File: front.md\n"
+            "+---\n"
+            "+title: hi\n"
+            "*** End Patch"
+        )
+        list_bash_patch = (
+            "apply_patch <<'EOF'\n"
+            "*** Begin Patch\n"
+            "*** Update File: b.py\n"
+            "@@\n"
+            "-a\n"
+            "+b\n"
+            "*** End Patch\n"
+            "EOF"
+        )
+        path = write_jsonl(self.tmp / "rollout-list.jsonl", [
+            codex_meta(), event("task_started", "T1"), codex_ctx(turn_id="T1"),
+            msg("user", "patch via list"), item_user("T1", "patch via list"),
+            call("shell", arguments=json.dumps({"command": ["apply_patch", patch_with_sql]}), call_id="c1"),
+            {"timestamp": TS, "type": "response_item", "payload": {"type": "local_shell_call", "call_id": "c2",
+                                                                   "action": {"type": "exec", "command": ["bash", "-lc", list_bash_patch]}}},
+            msg("assistant", "done"), codex_tokens(1), event("task_complete", "T1"),
+        ])
+        got = turn_context("codex", [str(path)], "cs1", "T1", codex_index=self.tmp / "none")
+        # c1: +4 (-old sql comment -> removed 1; +-- new, +++x, +---, +title -> added 4); c2: +1/-1 -> total +5/-2
+        self.assertEqual(got["activity"]["edits"], 2)
+        self.assertEqual((got["activity"]["lines_added"], got["activity"]["lines_removed"]), (5, 2))
+        self.assertEqual(got["edits_with_lines"], 2)
+
+        # Standard unified diff skips file headers --- a/... +++ b/... before @@, keeps --- inside hunk
+        udiff = "--- a/query.sql\n+++ b/query.sql\n@@ -1,2 +1,2 @@\n--- old comment\n+++new\n"
+        self.assertEqual(tc._apply_patch_lines(udiff), (1, 1))
+
+    def test_failed_edits_excluded_for_codex_and_antigravity(self):
+        # MEDIUM #8: failed Codex edit
+        good_patch = "*** Begin Patch\n*** Update File: a.py\n@@\n-o\n+n1\n+n2\n*** End Patch"
+        bad_patch = "*** Begin Patch\n*** Update File: b.py\n@@\n-x\n+y1\n+y2\n+y3\n*** End Patch"
+        cx_path = write_jsonl(self.tmp / "rollout-fail.jsonl", [
+            codex_meta(), event("task_started", "T1"), codex_ctx(turn_id="T1"),
+            msg("user", "patch"), item_user("T1", "patch"),
+            call("apply_patch", input=good_patch, call_id="ok1"),
+            {"timestamp": TS, "type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "ok1", "output": "Success"}},
+            call("apply_patch", input=bad_patch, call_id="bad1"),
+            {"timestamp": TS, "type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "bad1", "output": "apply_patch verification failed: no match"}},
+            call("exec", input=f"apply_patch <<'EOF'\n{bad_patch}\nEOF", call_id="bad2"),
+            {"timestamp": TS, "type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "bad2", "output": "Process exited with code 1"}},
+            msg("assistant", "done"), codex_tokens(1), event("task_complete", "T1"),
+        ])
+        cx_got = turn_context("codex", [str(cx_path)], "cs1", "T1", codex_index=self.tmp / "none")
+        self.assertEqual((cx_got["activity"]["lines_added"], cx_got["activity"]["lines_removed"]), (2, 1))
+        self.assertEqual(cx_got["edits_with_lines"], 1)
+        self.assertEqual(cx_got["failed_edits"], 2)
+
+        # MEDIUM #8: failed Antigravity edit
+        cid = "ag-fail-1"
+        logs = self.tmp / "antigravity" / "brain" / cid / ".system_generated" / "logs"
+        logs.mkdir(parents=True)
+        tr = write_jsonl(logs / "transcript.jsonl", [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": TS, "content": "edit"},
+            {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": TS, "content": "ok",
+             "tool_calls": [
+                 {"name": "edit_file", "args": {"Target": '"a"', "Replacement": '"b\\nc"'}},
+                 {"name": "edit_file", "args": {"Target": '"x"', "Replacement": '"y1\\ny2\\ny3"'}},
+                 {"name": "write_file", "args": {"Content": '"z1\\nz2\\nz3\\nz4"'}},
+             ]},
+            {"step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "DONE", "created_at": TS, "content": "Applied"},
+            {"step_index": 3, "source": "MODEL", "type": "GENERIC", "status": "ERROR", "created_at": TS, "content": "Target not found"},
+            {"step_index": 4, "source": "MODEL", "type": "GENERIC", "status": "DONE", "created_at": TS, "content": "Error: permission denied"},
+        ])
+        ag_got = turn_context("antigravity", [str(tr)], cid, "step:0")
+        self.assertEqual((ag_got["activity"]["lines_added"], ag_got["activity"]["lines_removed"]), (2, 1))
+        self.assertEqual(ag_got["edits_with_lines"], 1)
+        self.assertEqual(ag_got["failed_edits"], 2)
+
+    def test_authoring_skill_md_is_not_counted_as_skill_activation(self):
+        # LOW #9: Write/Edit/edit_file/write_file on SKILL.md must NOT be counted as invoking a skill
+        c_path = write_jsonl(self.tmp / "skill-author.jsonl", [
+            claude_row("u1", "user", "create skill"),
+            claude_row("a1", "assistant", [
+                use("Write", file_path="/home/u/.claude/skills/new-skill/SKILL.md", content="# New skill"),
+                use("Edit", file_path="/home/u/.claude/skills/old-skill/SKILL.md", old_string="a", new_string="b"),
+                use("Read", file_path="/home/u/.claude/skills/real-read/SKILL.md"),
+                use("Bash", command="echo hi > /home/u/.claude/skills/shell-write/SKILL.md"),
+                use("Bash", command="cat >/home/u/.claude/skills/nospace-write/SKILL.md"),
+            ]),
+        ])
+        c_got = turn_context("claude", [str(c_path)], "s1", "u1")
+        self.assertEqual(c_got.get("skills"), {"real-read": 1})
+
+        # Codex shell apply_patch authoring SKILL.md must NOT count as invoking the skill
+        from tokenatlas import turn_context as tc
+        self.assertEqual(tc._skills_from_tool("exec_command", {"command": "bash -lc \"apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: /Users/u/.codex/skills/foo/SKILL.md\n+# hi\n*** End Patch\nEOF\""}), [])
+        self.assertEqual(tc._skills_from_tool("shell", {"command": ["apply_patch", "*** Begin Patch\n*** Update File: /u/skills/bar/SKILL.md\n+hi\n*** End Patch"]}), [])
+        self.assertEqual(tc._skills_from_tool("Bash", {"command": "cat >/u/skills/baz/SKILL.md"}), [])
+
+        cid = "ag-skill-author"
+        logs = self.tmp / "antigravity" / "brain" / cid / ".system_generated" / "logs"
+        logs.mkdir(parents=True)
+        ag_tr = write_jsonl(logs / "transcript.jsonl", [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": TS, "content": "author"},
+            {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": TS, "content": "ok",
+             "tool_calls": [
+                 {"name": "write_file", "args": {"Path": '"/Users/u/.agents/skills/authored/SKILL.md"', "Content": '"# hi"'}},
+                 {"name": "edit_file", "args": {"Path": '"/Users/u/.agents/skills/edited/SKILL.md"', "Target": '"a"', "Replacement": '"b"'}},
+                 {"name": "view_file", "args": {"AbsolutePath": "/Users/u/.agents/skills/viewed/SKILL.md"}},
+             ]},
+        ])
+        ag_got = turn_context("antigravity", [str(ag_tr)], cid, "step:0")
+        self.assertEqual(ag_got.get("skills"), {"viewed": 1})
+
+
 if __name__ == "__main__":
     unittest.main()

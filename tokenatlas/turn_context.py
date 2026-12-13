@@ -37,6 +37,17 @@ _PR_MERGE = re.compile(r"\bgh\s+pr\s+merge\s+#?(\d+)")
 _SPAWN = re.compile(r"spawn_agent\s*\(")
 _PR_REF = re.compile(r"(?:\bPR\s*#|/pull/)(\d+)", re.I)
 _SAFE_TOOL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}$")
+_MCP_DUNDER = re.compile(r"^mcp__([A-Za-z0-9][A-Za-z0-9._-]{0,63})__.+")
+_MCP_SINGLE = re.compile(r"^mcp_([A-Za-z0-9][A-Za-z0-9.-]{0,63})_.+")
+_CODEX_NS = re.compile(r"^(?:functions\.)?([A-Za-z0-9][A-Za-z0-9._-]{0,63}):[A-Za-z0-9._-]+$")
+_SKILL_PATH = re.compile(r"""(?:~|/)[^\s'"`]*?/skills/(?P<name>[A-Za-z0-9][A-Za-z0-9._:-]{0,80})/SKILL\.md""")
+_SKILL_TOOLS = frozenset({"Skill", "skill", "use_skill", "load_skill"})
+_SKILL_READ_TOOLS = frozenset({"Read", "read_file", "view_file", "read"})
+_SKILL_SHELL_TOOLS = frozenset({"Bash", "bash", "exec", "exec_command", "shell", "shell_command", "local_shell", "run_command"})
+_SHELL_WRITE_RE = re.compile(r"(?:>>?\s*|\b(?:tee|cp|mv)\s+)[^\n]*SKILL\.md|\*\*\*\s*(?:Add|Update|Delete)\s+File:[^\n]*SKILL\.md")
+_CODEX_EXIT_NONZERO = re.compile(r"(?i)(?:process exited with code|exit code[:\s]+)\s*([1-9]\d*)")
+_AG_ERROR_STATUS = frozenset({"ERROR", "FAILED", "CANCELLED", "CANCELED"})
+_NON_PLUGIN_NS = frozenset({"default_api", "http", "https", "file", "data", "mailto"})
 _CATEGORY = {  # tool name -> activity category; Codex exec is classified by its input instead
     "claude": {"Bash": "shell", **dict.fromkeys(("Edit", "Write", "MultiEdit", "NotebookEdit"), "edits"),
                "WebFetch": "web", "WebSearch": "web", "Agent": "subagents", "Task": "subagents"},
@@ -141,6 +152,335 @@ def _claude_edit_lines(name: object, tool_input: dict) -> tuple[int, int] | None
     return None
 
 
+def _apply_patch_lines(text: object) -> tuple[int, int] | None:
+    """Count added/removed diff body lines in an `apply_patch` or unified diff payload (excluding file headers, preserving `---`/`+++` inside hunks)."""
+    if not isinstance(text, str) or not text:
+        return None
+    body = text
+    begin = body.find("*** Begin Patch")
+    if begin >= 0:
+        end = body.find("*** End Patch", begin)
+        body = body[begin:end] if end > begin else body[begin:]
+    is_apply_patch = any(marker in body for marker in ("*** Add File:", "*** Update File:", "*** Delete File:", "*** Begin Patch"))
+    has_patch_marker = is_apply_patch or ("\n@@ " in body) or body.startswith("@@ ") or ("\n@@\n" in body)
+    if not has_patch_marker:
+        return None
+    added = removed = 0
+    in_hunk = False
+    lines = body.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if line.startswith(("*** Add File:", "*** Delete File:")):
+            in_hunk = True
+            i += 1
+            continue
+        if line.startswith("*** Update File:"):
+            in_hunk = False
+            i += 1
+            continue
+        if line.startswith("@@"):
+            in_hunk = True
+            i += 1
+            continue
+        if line.startswith(("*** ", "diff --git ", "index ")):
+            in_hunk = False
+            i += 1
+            continue
+        if line.startswith("\\ No newline"):
+            i += 1
+            continue
+        if not in_hunk:
+            # Before a hunk header, `--- ` / `+++ ` are unified-diff file headers.
+            i += 1
+            continue
+        # Inside a unified-diff hunk (without `*** ` markers), only a paired `--- ` + `+++ ` begins a new file header.
+        if not is_apply_patch and line.startswith("--- ") and i + 1 < len(lines) and lines[i + 1].startswith("+++ "):
+            in_hunk = False
+            i += 2
+            continue
+        if line.startswith("+"):
+            added += 1
+        elif line.startswith("-"):
+            removed += 1
+        i += 1
+    return (added, removed) if (added or removed) else None
+
+
+def _parse_json_dict(value: object) -> dict:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str):
+        s = value.strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, dict):
+                    return parsed
+            except ValueError:
+                pass
+    return {}
+
+
+def _ag_arg_val(value: object) -> object:
+    """Decode an Antigravity transcript tool arg (which may be a JSON-encoded string, list, or dict)."""
+    if not isinstance(value, str):
+        return value
+    s = value.strip()
+    if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "[" and s[-1] == "]") or (s[0] == "{" and s[-1] == "}")):
+        try:
+            return json.loads(s)
+        except ValueError:
+            pass
+    return value
+
+
+def _extract_patch_from_value(val: object) -> tuple[int, int] | None:
+    if isinstance(val, str):
+        return _apply_patch_lines(val)
+    if isinstance(val, list):
+        str_elems = [x for x in val if isinstance(x, str)]
+        for elem in str_elems:
+            found = _apply_patch_lines(elem)
+            if found is not None:
+                return found
+        if str_elems:
+            return _apply_patch_lines("\n".join(str_elems))
+    return None
+
+
+def _codex_has_apply_patch(parsed_args: dict, raw_args: str) -> bool:
+    if "apply_patch" in raw_args:
+        return True
+    for key in ("command", "cmd", "argv", "args"):
+        val = parsed_args.get(key)
+        if isinstance(val, list) and any(isinstance(x, str) and "apply_patch" in x for x in val):
+            return True
+    return False
+
+
+def _codex_edit_lines(name: object, parsed_args: dict, raw_args: str) -> tuple[int, int] | None:
+    """(added, removed) line counts of one Codex patch/edit/write tool call, numbers only."""
+    if name in {"apply_patch", "patch"} or (name in _CODEX_SHELL and _codex_has_apply_patch(parsed_args, raw_args)):
+        for key in ("patch", "patchText", "input", "diff", "content", "cmd", "command", "argv", "args"):
+            found = _extract_patch_from_value(parsed_args.get(key))
+            if found is not None:
+                return found
+        return _apply_patch_lines(raw_args)
+    if name in {"write_file", "write", "write_to_file"}:
+        for key in ("content", "Content", "CodeContent"):
+            val = parsed_args.get(key)
+            if isinstance(val, str):
+                return (_nlines(val), 0)
+    if name in {"edit", "edit_file"}:
+        for old_k, new_k in (("old_string", "new_string"), ("oldText", "newText"), ("oldString", "newString"), ("Target", "Replacement")):
+            old, new = parsed_args.get(old_k), parsed_args.get(new_k)
+            if isinstance(old, str) and isinstance(new, str):
+                return (_nlines(new), _nlines(old))
+    return None
+
+
+def _codex_output_failed(payload: dict) -> bool:
+    status = payload.get("status")
+    if isinstance(status, str) and status.lower() in {"error", "failed"}:
+        return True
+    if payload.get("is_error") is True:
+        return True
+    out = payload.get("output")
+    if isinstance(out, dict):
+        code = out.get("exit_code") if "exit_code" in out else out.get("returncode")
+        if isinstance(code, int) and not isinstance(code, bool) and code != 0:
+            return True
+        st = out.get("status")
+        if isinstance(st, str) and st.lower() in {"error", "failed"}:
+            return True
+        if out.get("is_error") is True or out.get("error"):
+            return True
+        return False
+    if isinstance(out, str):
+        parsed = _parse_json_dict(out)
+        if parsed:
+            code = parsed.get("exit_code") if "exit_code" in parsed else parsed.get("returncode")
+            if isinstance(code, int) and not isinstance(code, bool) and code != 0:
+                return True
+            meta = _mapping(parsed.get("metadata"))
+            mcode = meta.get("exit_code") if "exit_code" in meta else meta.get("returncode")
+            if isinstance(mcode, int) and not isinstance(mcode, bool) and mcode != 0:
+                return True
+            st = parsed.get("status")
+            if isinstance(st, str) and st.lower() in {"error", "failed"}:
+                return True
+            if parsed.get("error"):
+                return True
+        if _CODEX_EXIT_NONZERO.search(out):
+            return True
+        low = out.lstrip().lower()
+        if low.startswith(("error:", "apply_patch verification failed", "failed to apply patch", "failed to find expected lines")):
+            return True
+    return False
+
+
+def _ag_result_failed(res: dict | None) -> bool:
+    if not isinstance(res, dict):
+        return False
+    status = res.get("status")
+    if isinstance(status, str) and status.upper() in _AG_ERROR_STATUS:
+        return True
+    if res.get("is_error") is True or res.get("error") or res.get("type") == "ERROR_MESSAGE":
+        return True
+    content = res.get("content")
+    if isinstance(content, str):
+        low = content.lstrip().lower()
+        if low.startswith(("error:", "failed to edit", "target not found", "edit failed")):
+            return True
+    return False
+
+
+def _antigravity_edit_lines(name: object, args: dict) -> tuple[int, int] | None:
+    """(added, removed) line counts of one Antigravity edit/write call, numbers only."""
+    if name == "edit_file":
+        edits = _ag_arg_val(args.get("Edits"))
+        if isinstance(edits, list):
+            pairs = [(_ag_arg_str(e.get("Target")), _ag_arg_str(e.get("Replacement")))
+                     for e in edits if isinstance(e, dict)]
+            if pairs and all(isinstance(t, str) and isinstance(r, str) for t, r in pairs):
+                return sum(_nlines(r) for _, r in pairs), sum(_nlines(t) for t, _ in pairs)
+        tgt, rep = _ag_arg_str(args.get("Target")), _ag_arg_str(args.get("Replacement"))
+        if isinstance(tgt, str) and isinstance(rep, str):
+            return (_nlines(rep), _nlines(tgt))
+    elif name == "write_file":
+        content = _ag_arg_str(args.get("Content"))
+        if isinstance(content, str):
+            return (_nlines(content), 0)
+    elif name == "write_to_file":
+        content = _ag_arg_str(args.get("CodeContent") if args.get("CodeContent") is not None else args.get("Content"))
+        if isinstance(content, str):
+            return (_nlines(content), 0)
+    elif name == "replace_file_content":
+        tgt, rep = _ag_arg_str(args.get("TargetContent")), _ag_arg_str(args.get("ReplacementContent"))
+        if isinstance(tgt, str) and isinstance(rep, str):
+            return (_nlines(rep), _nlines(tgt))
+    elif name == "multi_replace_file_content":
+        chunks = _ag_arg_val(args.get("ReplacementChunks"))
+        if isinstance(chunks, list):
+            pairs = [(_ag_arg_str(c.get("TargetContent")), _ag_arg_str(c.get("ReplacementContent")))
+                     for c in chunks if isinstance(c, dict)]
+            if pairs and all(isinstance(t, str) and isinstance(r, str) for t, r in pairs):
+                return sum(_nlines(r) for _, r in pairs), sum(_nlines(t) for t, _ in pairs)
+        tgt, rep = _ag_arg_str(args.get("TargetContent")), _ag_arg_str(args.get("ReplacementContent"))
+        if isinstance(tgt, str) and isinstance(rep, str):
+            return (_nlines(rep), _nlines(tgt))
+    return None
+
+
+def _opencode_edit_lines(name: object, tool_input: dict) -> tuple[int, int] | None:
+    """(added, removed) line counts of one OpenCode edit/write/apply_patch call, numbers only."""
+    if name == "write":
+        content = tool_input.get("content")
+        return (_nlines(content), 0) if isinstance(content, str) else None
+    if name == "edit":
+        for old_k, new_k in (("oldString", "newString"), ("old_string", "new_string")):
+            old, new = tool_input.get(old_k), tool_input.get(new_k)
+            if isinstance(old, str) and isinstance(new, str):
+                return (_nlines(new), _nlines(old))
+    if name == "apply_patch":
+        for key in ("patchText", "patch", "diff", "input", "content"):
+            val = tool_input.get(key)
+            if isinstance(val, str):
+                found = _apply_patch_lines(val)
+                if found is not None:
+                    return found
+    return None
+
+
+def _pi_edit_lines(name: object, tool_args: dict) -> tuple[int, int] | None:
+    """(added, removed) line counts of one Pi edit/write call, numbers only."""
+    if name == "write":
+        content = tool_args.get("content")
+        return (_nlines(content), 0) if isinstance(content, str) else None
+    if name == "edit":
+        for old_k, new_k in (("oldText", "newText"), ("old_string", "new_string")):
+            old, new = tool_args.get(old_k), tool_args.get(new_k)
+            if isinstance(old, str) and isinstance(new, str):
+                return (_nlines(new), _nlines(old))
+    return None
+
+
+def _plugin_from_tool(name: object, args: dict | None = None) -> str | None:
+    """Sanitized MCP server or plugin namespace for a tool call, else None."""
+    if not isinstance(name, str) or not name:
+        return None
+    if name == "call_mcp_tool" and isinstance(args, dict):
+        srv = _ag_arg_str(args.get("ServerName") or args.get("server_name") or args.get("server"))
+        if isinstance(srv, str) and _SAFE_TOOL.match(srv):
+            return srv
+        return None
+    m = _MCP_DUNDER.match(name)
+    if m and _SAFE_TOOL.match(m.group(1)):
+        return m.group(1)
+    m = _MCP_SINGLE.match(name)
+    if m and _SAFE_TOOL.match(m.group(1)):
+        return m.group(1)
+    m = _CODEX_NS.match(name)
+    if m and m.group(1).lower() not in _NON_PLUGIN_NS and _SAFE_TOOL.match(m.group(1)):
+        return m.group(1)
+    return None
+
+
+def _skills_from_tool(name: object, args: dict | None = None, raw_text: str | None = None) -> list[str]:
+    """Sanitized skill names invoked or read by a tool call (read/skill tools only — authoring a SKILL.md does not count)."""
+    found: list[str] = []
+    if isinstance(name, str) and name in _SKILL_TOOLS and isinstance(args, dict):
+        for key in ("skill", "name", "skill_name", "Skill", "Name"):
+            val = _ag_arg_str(args.get(key))
+            if isinstance(val, str) and _SAFE_TOOL.match(val):
+                found.append(val)
+                break
+    candidates: list[str] = []
+    if isinstance(name, str) and name in _SKILL_READ_TOOLS and isinstance(args, dict):
+        for key in ("file_path", "path", "Path", "AbsolutePath", "absolute_path"):
+            val = _ag_arg_str(args.get(key))
+            if isinstance(val, str) and "SKILL.md" in val:
+                candidates.append(val)
+    elif isinstance(name, str) and name in _SKILL_SHELL_TOOLS:
+        shell_texts: list[str] = []
+        if isinstance(args, dict):
+            for key in ("command", "CommandLine", "cmd", "input"):
+                val = args.get(key)
+                if isinstance(val, list):
+                    val = " ".join(x for x in val if isinstance(x, str))
+                else:
+                    val = _ag_arg_str(val)
+                if isinstance(val, str) and "SKILL.md" in val:
+                    shell_texts.append(val)
+        if not shell_texts and isinstance(raw_text, str) and "SKILL.md" in raw_text:
+            shell_texts.append(raw_text)
+        for txt in shell_texts:
+            if not _SHELL_WRITE_RE.search(txt) and not _codex_has_apply_patch(args or {}, txt):
+                candidates.append(txt)
+    for text in candidates:
+        for m in _SKILL_PATH.finditer(text):
+            sname = m.group("name")
+            if _SAFE_TOOL.match(sname):
+                found.append(sname)
+    return list(dict.fromkeys(found))
+
+
+def _record_tool(tool_counts: dict[str, int], plugins: dict[str, int], skills: dict[str, int],
+                 name: object, args: dict | None = None, raw_text: str | None = None) -> None:
+    if isinstance(name, str) and _SAFE_TOOL.match(name):
+        tool_counts[name] = tool_counts.get(name, 0) + 1
+    plugin = _plugin_from_tool(name, args)
+    if plugin:
+        plugins[plugin] = plugins.get(plugin, 0) + 1
+    for skill in _skills_from_tool(name, args, raw_text):
+        skills[skill] = skills.get(skill, 0) + 1
+
+
+def _sorted_counts(counts: dict[str, int]) -> dict[str, int]:
+    return dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
+
+
 def _tools(raw: dict, harness: str, names_inputs: list[tuple[object, object]]) -> None:
     """Count tool calls per category; shell/Bash command text only feeds PR detection."""
     counts = {"shell": 0, "edits": 0, "web": 0, "subagents": 0}
@@ -222,7 +562,7 @@ def _claude(sources: object, session: str, turn_id: str) -> dict | None:
         message = _mapping(head.get("message"))
         raw["inputs"] = [_strip_claude_wrappers(_blocks_text(message.get("content", head.get("content"))))]
         raw["count"] = 1
-        calls, edit_lines, failed = {}, {}, set()
+        calls, call_inputs, edit_lines, failed = {}, {}, {}, set()
         for row in [head, *body]:
             raw["cwd"] = raw["cwd"] or _meta_text(row.get("cwd"), limit=4096)
             raw["branch"] = raw["branch"] or _meta_text(row.get("gitBranch"), limit=256)
@@ -235,14 +575,34 @@ def _claude(sources: object, session: str, turn_id: str) -> dict | None:
                 if block.get("type") == "text" and isinstance(block.get("text"), str) and block["text"].strip():
                     raw["final"] = block["text"]
                 elif block.get("type") == "tool_use":
-                    calls[block.get("id") or id(block)] = (block.get("name"), _mapping(block.get("input")).get("command"))
-                    lines = _claude_edit_lines(block.get("name"), _mapping(block.get("input")))
+                    tid = block.get("id") or id(block)
+                    inp = _mapping(block.get("input"))
+                    calls[tid] = (block.get("name"), inp.get("command"))
+                    call_inputs[tid] = (block.get("name"), inp)
+                    lines = _claude_edit_lines(block.get("name"), inp)
                     if lines is not None:
-                        edit_lines[block.get("id") or id(block)] = lines
+                        edit_lines[tid] = lines
         _tools(raw, "claude", list(calls.values()))
-        edited = [sum(v[i] for k, v in edit_lines.items() if k not in failed) for i in (0, 1)]
+        tool_counts: dict[str, int] = {}
+        plugins: dict[str, int] = {}
+        skills: dict[str, int] = {}
+        for name, inp in call_inputs.values():
+            _record_tool(tool_counts, plugins, skills, name, inp)
+        if tool_counts:
+            raw["tool_counts"] = _sorted_counts(tool_counts)
+        if plugins:
+            raw["plugins"] = _sorted_counts(plugins)
+        if skills:
+            raw["skills"] = _sorted_counts(skills)
+        kept_lines = [v for k, v in edit_lines.items() if k not in failed]
+        failed_edits = sum(1 for k, (name, _) in call_inputs.items() if k in failed and _CATEGORY["claude"].get(name) == "edits")
+        edited = [sum(v[i] for v in kept_lines) for i in (0, 1)]
         if any(edited):
             raw["act"]["lines_added"], raw["act"]["lines_removed"] = edited
+        if kept_lines:
+            raw["edits_with_lines"] = len(kept_lines)
+        if failed_edits:
+            raw["failed_edits"] = failed_edits
         return raw
     return None
 
@@ -360,17 +720,29 @@ def _codex(sources: object, session: str, turn_id: str, index: Path) -> dict | N
         raw["inputs"], raw["count"] = texts, len(texts) or None
     counts = {"shell": 0, "edits": 0, "web": 0, "subagents": 0}
     web_items = 0
+    tool_counts: dict[str, int] = {}
+    plugins: dict[str, int] = {}
+    skills: dict[str, int] = {}
+    edit_lines: dict[object, tuple[int, int]] = {}
+    edit_call_ids: set[object] = set()
+    failed: set[object] = set()
     for row in body:
         payload = _mapping(row.get("payload"))
         row_type, kind = row.get("type"), payload.get("type")
         _span(raw, row.get("timestamp"))
         if row_type == "turn_context":
             raw["cwd"] = _meta_text(payload.get("cwd"), default=raw["cwd"], limit=4096)
+        if row_type == "response_item" and kind in {"function_call_output", "custom_tool_call_output", "local_shell_call_output"}:
+            cid = payload.get("call_id") or payload.get("id")
+            if cid and _codex_output_failed(payload):
+                failed.add(cid)
+            continue
         if row_type == "response_item" and kind == "message" and payload.get("role") == "assistant":
             text = "\n".join(b["text"] for b in _blocks(payload, {}) if isinstance(b.get("text"), str))
             raw["final"] = text if text.strip() else raw["final"]
         elif row_type == "response_item" and kind == "web_search_call":
             counts["web"] += 1
+            _record_tool(tool_counts, plugins, skills, "web_search_call")
         elif row_type == "event_msg" and kind == "item_completed" \
                 and _mapping(payload.get("item")).get("type") in {"WebSearch", "web_search"}:
             web_items += 1
@@ -378,21 +750,44 @@ def _codex(sources: object, session: str, turn_id: str, index: Path) -> dict | N
             name = payload.get("name") or ("local_shell" if kind == "local_shell_call" else None)
             args = payload.get("arguments") or payload.get("input") or json.dumps(payload.get("action") or "")
             args = args if isinstance(args, str) else json.dumps(args)
+            parsed_args = _parse_json_dict(args)
+            _record_tool(tool_counts, plugins, skills, name, parsed_args, args)
+            cid = payload.get("call_id") or payload.get("id") or id(row)
+            lines = _codex_edit_lines(name, parsed_args, args)
+            if lines is not None:
+                edit_lines[cid] = lines
             if name in _CODEX_SHELL:
-                if "apply_patch" in args:
+                if _codex_has_apply_patch(parsed_args, args):
                     counts["edits"] += 1
+                    edit_call_ids.add(cid)
                 else:
                     counts["shell"] += 1
                 counts["subagents"] += len(_SPAWN.findall(args))
                 raw["cmds"].append(args)
-            elif name in {"apply_patch", "patch"}:
+            elif name in {"apply_patch", "patch", "write_file", "write", "edit", "edit_file"}:
                 counts["edits"] += 1
+                edit_call_ids.add(cid)
             elif isinstance(name, str) and (name.startswith("spawn") or "spawn_agent" in name):
                 counts["subagents"] += 1
             elif isinstance(name, str) and name in {"web_search", "web.run", "web_fetch"}:
                 counts["web"] += 1
     counts["web"] = max(counts["web"], web_items)
+    kept_lines = [v for k, v in edit_lines.items() if k not in failed]
+    failed_edits = sum(1 for cid in edit_call_ids if cid in failed)
+    edited = [sum(v[i] for v in kept_lines) for i in (0, 1)]
+    if any(edited):
+        counts["lines_added"], counts["lines_removed"] = edited
+    if kept_lines:
+        raw["edits_with_lines"] = len(kept_lines)
+    if failed_edits:
+        raw["failed_edits"] = failed_edits
     raw["act"] = counts
+    if tool_counts:
+        raw["tool_counts"] = _sorted_counts(tool_counts)
+    if plugins:
+        raw["plugins"] = _sorted_counts(plugins)
+    if skills:
+        raw["skills"] = _sorted_counts(skills)
     return raw
 
 
@@ -447,10 +842,28 @@ def _opencode(sources: object, session: str, turn_id: str) -> dict | None:
                                    and isinstance(d.get("text"), str) and not d.get("synthetic"))]
         raw["count"] = 1
         calls, ms = [], [head["time_created"]]
+        tool_counts: dict[str, int] = {}
+        plugins: dict[str, int] = {}
+        skills: dict[str, int] = {}
+        added = removed = edits_with_lines = failed_edits = 0
         for mid, (data, m) in kids.items():
             ms += [m["time_created"], m["time_updated"], _mapping(data.get("time")).get("completed")]
             tools = [p for p in by_message.get(mid, []) if p.get("type") == "tool"]
-            calls += [(p.get("tool"), _mapping(_mapping(p.get("state")).get("input")).get("command")) for p in tools]
+            for p in tools:
+                tname = p.get("tool")
+                state = _mapping(p.get("state"))
+                inp = _mapping(state.get("input"))
+                calls.append((tname, inp.get("command")))
+                _record_tool(tool_counts, plugins, skills, tname, inp)
+                if state.get("status") == "error":
+                    if _CATEGORY["opencode"].get(tname) == "edits":
+                        failed_edits += 1
+                else:
+                    lines = _opencode_edit_lines(tname, inp)
+                    if lines is not None:
+                        added += lines[0]
+                        removed += lines[1]
+                        edits_with_lines += 1
             if any(p.get("type") == "patch" for p in by_message.get(mid, [])) \
                     and not any(_CATEGORY["opencode"].get(p.get("tool")) == "edits" for p in tools):
                 calls.append(("edit", None))
@@ -459,6 +872,18 @@ def _opencode(sources: object, session: str, turn_id: str) -> dict | None:
                         and not p.get("synthetic"):
                     raw["final"] = p["text"]
         _tools(raw, "opencode", calls)
+        if added or removed:
+            raw["act"]["lines_added"], raw["act"]["lines_removed"] = added, removed
+        if edits_with_lines:
+            raw["edits_with_lines"] = edits_with_lines
+        if failed_edits:
+            raw["failed_edits"] = failed_edits
+        if tool_counts:
+            raw["tool_counts"] = _sorted_counts(tool_counts)
+        if plugins:
+            raw["plugins"] = _sorted_counts(plugins)
+        if skills:
+            raw["skills"] = _sorted_counts(skills)
         ms = [v for v in ms if isinstance(v, (int, float)) and not isinstance(v, bool)]
         try:
             if ms:
@@ -487,17 +912,54 @@ def _pi(sources: object, session: str, turn_id: str) -> dict | None:
         head = _mapping(rows[begin].get("message"))
         raw["inputs"], raw["count"] = [_blocks_text(head.get("content"))], 1
         calls = []
+        tool_counts: dict[str, int] = {}
+        plugins: dict[str, int] = {}
+        skills: dict[str, int] = {}
+        edit_lines: dict[object, tuple[int, int]] = {}
+        edit_call_ids: set[object] = set()
+        failed: set[object] = set()
         for row in rows[begin:end]:
             _span(raw, row.get("timestamp"))
             message = _mapping(row.get("message"))
-            if row.get("type") != "message" or message.get("role") != "assistant":
+            if row.get("type") != "message":
+                continue
+            if message.get("role") == "toolResult" and message.get("isError"):
+                tc_id = message.get("toolCallId") or message.get("tool_call_id")
+                if tc_id:
+                    failed.add(tc_id)
+                continue
+            if message.get("role") != "assistant":
                 continue
             for block in _blocks(message, row):
                 if block.get("type") == "text" and isinstance(block.get("text"), str) and block["text"].strip():
                     raw["final"] = block["text"]
                 elif block.get("type") == "toolCall":
-                    calls.append((block.get("name"), _mapping(block.get("arguments")).get("command")))
+                    tname = block.get("name")
+                    targs = _mapping(block.get("arguments"))
+                    tid = block.get("id") or id(block)
+                    calls.append((tname, targs.get("command")))
+                    _record_tool(tool_counts, plugins, skills, tname, targs)
+                    if _CATEGORY["pi"].get(tname) == "edits":
+                        edit_call_ids.add(tid)
+                    lines = _pi_edit_lines(tname, targs)
+                    if lines is not None:
+                        edit_lines[tid] = lines
         _tools(raw, "pi", calls)
+        kept_lines = [v for k, v in edit_lines.items() if k not in failed]
+        failed_edits = sum(1 for tid in edit_call_ids if tid in failed)
+        edited = [sum(v[i] for v in kept_lines) for i in (0, 1)]
+        if any(edited):
+            raw["act"]["lines_added"], raw["act"]["lines_removed"] = edited
+        if kept_lines:
+            raw["edits_with_lines"] = len(kept_lines)
+        if failed_edits:
+            raw["failed_edits"] = failed_edits
+        if tool_counts:
+            raw["tool_counts"] = _sorted_counts(tool_counts)
+        if plugins:
+            raw["plugins"] = _sorted_counts(plugins)
+        if skills:
+            raw["skills"] = _sorted_counts(skills)
         return raw
     return None
 
@@ -755,7 +1217,7 @@ def _antigravity(sources: object, session: str, turn_id: str) -> dict | None:
             pass
 
     raw["cwd"] = raw["cwd"] or summary.get("cwd")
-    rows = list(_json_rows(transcript_path)) if transcript_path is not None else []
+    rows = _rows(transcript_path) if transcript_path is not None else []
 
     start_step: int | None = None
     end_step: int | None = None
@@ -838,7 +1300,18 @@ def _antigravity(sources: object, session: str, turn_id: str) -> dict | None:
 
     calls: list[tuple[object, object]] = []
     tool_counts: dict[str, int] = {}
-    for row in span_rows or ():
+    plugins: dict[str, int] = {}
+    skills: dict[str, int] = {}
+    added = removed = edits_with_lines = failed_edits = 0
+    span_list = list(span_rows or ())
+    by_step = {r["step_index"]: r for r in span_list if isinstance(r.get("step_index"), int)}
+    by_call_id: dict[str, dict] = {}
+    for r in span_list:
+        if r.get("type") not in ("PLANNER_RESPONSE", "USER_INPUT"):
+            ckey = r.get("tool_call_id") or r.get("call_id")
+            if isinstance(ckey, str) and ckey:
+                by_call_id[ckey] = r
+    for pos, row in enumerate(span_list):
         _span(raw, row.get("created_at"), row.get("timestamp"))
         raw["cwd"] = raw["cwd"] or _uri_to_path(row.get("cwd"))
         if _ag_is_user_row(row):
@@ -849,23 +1322,56 @@ def _antigravity(sources: object, session: str, turn_id: str) -> dict | None:
             text = _blocks_text(row.get("content"))
             if text.strip():
                 raw["final"] = text
+            row_failed = isinstance(row.get("status"), str) and row["status"].upper() in _AG_ERROR_STATUS
+            sidx = row.get("step_index")
             tool_calls = row.get("tool_calls")
             if isinstance(tool_calls, list):
-                for tc in tool_calls:
+                for j, tc in enumerate(tool_calls):
                     if not isinstance(tc, dict):
                         continue
                     name = tc.get("name")
-                    if isinstance(name, str) and _SAFE_TOOL.match(name):
-                        tool_counts[name] = tool_counts.get(name, 0) + 1
                     args = _mapping(tc.get("args") or tc.get("arguments") or tc.get("input"))
+                    _record_tool(tool_counts, plugins, skills, name, args)
+                    res = None
+                    tc_id = tc.get("id") or tc.get("call_id") or tc.get("tool_call_id")
+                    if isinstance(tc_id, str) and tc_id in by_call_id:
+                        res = by_call_id[tc_id]
+                    elif isinstance(sidx, int):
+                        cand = by_step.get(sidx + 1 + j)
+                        if cand is not None and cand.get("type") not in ("PLANNER_RESPONSE", "USER_INPUT"):
+                            res = cand
+                    elif pos + 1 + j < len(span_list):
+                        cand = span_list[pos + 1 + j]
+                        if cand.get("type") not in ("PLANNER_RESPONSE", "USER_INPUT"):
+                            res = cand
+                    tc_failed = row_failed or (isinstance(tc.get("status"), str) and tc["status"].upper() in _AG_ERROR_STATUS) or _ag_result_failed(res)
+                    if tc_failed:
+                        if _CATEGORY["antigravity"].get(name) == "edits":
+                            failed_edits += 1
+                    else:
+                        lines = _antigravity_edit_lines(name, args)
+                        if lines is not None:
+                            added += lines[0]
+                            removed += lines[1]
+                            edits_with_lines += 1
                     cmd = _ag_arg_str(args.get("CommandLine") or args.get("command") or args.get("cmd"))
                     calls.append((name, cmd))
 
-    if span_rows:
+    if span_list:
         raw["count"] = len(raw["inputs"]) or None
         _tools(raw, "antigravity", calls)
+        if added or removed:
+            raw["act"]["lines_added"], raw["act"]["lines_removed"] = added, removed
+        if edits_with_lines:
+            raw["edits_with_lines"] = edits_with_lines
+        if failed_edits:
+            raw["failed_edits"] = failed_edits
     if tool_counts:
-        raw["tool_counts"] = dict(sorted(tool_counts.items(), key=lambda kv: (-kv[1], kv[0])))
+        raw["tool_counts"] = _sorted_counts(tool_counts)
+    if plugins:
+        raw["plugins"] = _sorted_counts(plugins)
+    if skills:
+        raw["skills"] = _sorted_counts(skills)
     turn_start = parse_iso_timestamp(raw["start"])
     sub_act = _ag_subagent_activity(session, child_sources, summaries, turn_start, next_turn_start)
     if sub_act is not None:
@@ -939,6 +1445,14 @@ def _finish(raw: dict, limit: int, start: object, end: object) -> dict:
         out["subagent_activity"] = dict(raw["sub_act"])
     if raw.get("tool_counts"):
         out["tool_counts"] = dict(raw["tool_counts"])
+    if raw.get("plugins"):
+        out["plugins"] = dict(raw["plugins"])
+    if raw.get("skills"):
+        out["skills"] = dict(raw["skills"])
+    if raw.get("edits_with_lines"):
+        out["edits_with_lines"] = raw["edits_with_lines"]
+    if raw.get("failed_edits"):
+        out["failed_edits"] = raw["failed_edits"]
     out["outcomes"]["prs"] = _prs(raw["cmds"], raw["final"])
     out["outcomes"]["commits"] = git_commits(cwd, raw["start"] or start, raw["end"] or end)
     return out

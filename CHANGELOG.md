@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file. The project fol
 
 ## [Unreleased]
 
+### Added
+
+- Multi-harness tool, MCP/plugin, skill, and observed lines-of-code activity (TOKEN-240, TOKEN-241): extracts sanitized `tool_counts`, `plugins` (MCP servers/namespaces), `skills`, and numeric `lines_added`/`lines_removed` (never storing source code, prompts, or tool outputs) across Claude Code, Codex, Antigravity, OpenCode, and Pi. Exposed via `tokenatlas activity [--days N] [--by day|week] [--harness H] [--project P] [--max-turns N] [--json]` (`tokenatlas.activity/1`), `tokenatlas usage --activity`, and the offline HTML report's `#activity-section` (saved-view section id `activity`, opt out with `report --html --no-activity`; a `view.json` saved with the `activity` section requires this release or newer to load, matching `cache-spend`).
+- Historical 5-hour and weekly plan quota windows (TOKEN-242): reconstructs distinct 5h (`300m`) and weekly (`10080m`) quota windows across Codex rollouts, Claude statusline/429 records, and Antigravity 429 windows with feature (`main`, `subagents`, `code_review`), surface, token/cache-read, and list-price USD breakdowns. Exposed via `tokenatlas quota history [--days N] [--harness H] [--json]` (`tokenatlas.quota_history/1`), `tokenatlas usage --history`, and side-by-side 5-hour and weekly tables in the HTML report.
+- Messages and turns over time plus enriched thread & project attribution (TOKEN-243): `tokenatlas usage --messages` and the HTML report analytics toggle (`Tokens` | `Cost` | `Messages/Turns`, groupable by model, surface, or harness) track user turns, API requests, tokens per turn, and list-price cost per turn; `usage` threads add `model_mix`, `efforts`, `service_tiers`, `surfaces`, and optional `quota_share_5h`/`quota_share_7d`, plus `by_project` per-project thread shares.
+- Antigravity quota meters and Gemini vs Third-Party 5h/7d buckets (TOKEN-244): surfaces Antigravity 429 `ResourceExhausted` quota windows in `quota_status` / `usage` alongside Claude and Codex, splits Antigravity 5h/7d activity into Gemini (`google`) vs Third-Party (`anthropic`/`openai`) in `usage` and the HTML report, and prints an explicit notice when recent Claude usage has no active statusline readings (Claude Desktop, Cowork, `claude -p`).
+
 ## [1.34.0] - 2026-12-13
 
 ### Added

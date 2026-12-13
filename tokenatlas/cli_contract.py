@@ -76,7 +76,8 @@ EXAMPLES = {
     'top': 'tokenatlas top -n 1 --start 2026-10-03 --end 2026-10-04 --json',
     'cache': 'tokenatlas cache --days 30\n  tokenatlas cache --json --top 5',
     'insights': 'tokenatlas insights --days 7 --json\n  tokenatlas insights --start 2026-10-03 --end 2026-10-04 --json',
-    'usage': 'tokenatlas usage\n  tokenatlas usage --days 30 --harness codex --json',
+    'usage': 'tokenatlas usage\n  tokenatlas usage --days 30 --harness codex --json\n  tokenatlas usage --days 30 --activity --history --messages --json',
+    'activity': 'tokenatlas activity --days 30\n  tokenatlas activity --by week --harness claude --json',
     'overhead': 'tokenatlas overhead --refresh --json',
     'collect': 'tokenatlas collect --no-report --json',
     'schedule': 'tokenatlas schedule --status --json\n  tokenatlas schedule --every 30m --dry-run --json',
@@ -86,6 +87,7 @@ EXAMPLES = {
     'quota calibrate': 'tokenatlas quota calibrate --harness claude --window 5h --used 52% --json',
     'quota set': 'tokenatlas quota set --harness claude --window 5h --budget-usd 100 --json',
     'quota show': 'tokenatlas quota show --json',
+    'quota history': 'tokenatlas quota history --days 30\n  tokenatlas quota history --harness codex --json',
     'quota forget': 'tokenatlas quota forget --harness claude --window 5h --json',
     'plan': 'tokenatlas plan show --json',
     'plan set': 'tokenatlas plan set --harness claude max-5x --json',
@@ -128,6 +130,11 @@ DESCRIPTIONS = {
     'budget_usd': 'Known list-price size of the window in USD.',
     'window': 'Quota window to select; omit to select all where supported.',
     'name': 'Local printable label (1–120 characters).',
+    'activity': 'Include tool, MCP/plugin, skill, and lines-of-code activity read from local logs.',
+    'history': 'Include 5-hour and weekly plan usage window history.',
+    'messages': 'Include user turns and requests over time by model and surface.',
+    'max_turns': 'Maximum number of largest turns (by tokens) to inspect from local logs.',
+    'no_activity': 'With --html: skip local-log tool, skill, and lines-of-code activity scanning.',
 }
 
 
