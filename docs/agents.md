@@ -113,6 +113,10 @@ Each turn contains:
   `credits_lower_bound`, and `quota_share` (null when no quota share is known);
   `limit_hit` is added only to matched turns.
 - Continuation: `interrupted`, `stopped_request_at`, `resume` (nullable, quoted command).
+- What the text view shows, as fields: `title`, `inputs` (count), `activity` (`shell`, `edits`, `web`, `subagents`; each null where the
+  harness log cannot be read), `final` and `context_source` (`stored`, `logs` or null). Without `--keep-text` the first three are read now
+  from this machine's local logs for the listed turns only (`context_source: "logs"`, nothing stored; remote or unreadable turns give nulls).
+  `final`, the last assistant message, is text and only comes from the kept store (`--keep-text`); otherwise it is null.
 - Opt-in additions: `text`, `context` with `--with-text`; top-level `text_store`
   with `--keep-text`. Text retention is off by default. `--forget-text` instead
   returns a `forgotten` path receipt.

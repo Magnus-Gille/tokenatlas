@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file. The project fol
 
 ## [Unreleased]
 
+### Added
+
+- `top --json` rows carry `title`, `inputs`, `activity` (shell, edits, web, subagents; null where the harness cannot be read), `final` and `context_source` (TOKEN-249), matching what the text view shows. Without `--keep-text` title, inputs and activity are read now from local logs (never stored); the final message needs `--keep-text`.
+
 ## [1.34.0] - 2026-12-13
 
 ### Added
