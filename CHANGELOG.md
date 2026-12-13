@@ -11,6 +11,7 @@ All notable changes to this project are documented in this file. The project fol
 ### Changed
 
 - `top --json` `interrupted` is `null` (not `false`) for Antigravity, whose logs never record a user stop; the interrupted-turns insight wording now says so. `overhead --json` `components_available` is `null` where the harness records no components (Pi, OpenCode) and `false` where it does but none were found; new `components_supported`.
+- `top --json` rows carry `title`, `inputs`, `activity` (shell, edits, web, subagents; null where the harness cannot be read), `final` and `context_source` (TOKEN-249), matching what the text view shows. Without `--keep-text` title, inputs and activity are read now from local logs (never stored); the final message needs `--keep-text`.
 
 ## [1.34.0] - 2026-12-13
 

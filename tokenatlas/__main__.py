@@ -1036,6 +1036,13 @@ def _main(argv=None):
                     print(render_top(result,texts,ctx))
                     if kept:print(f"kept text for {kept['kept']+kept['added']} prompts in {kept['path']} ({kept['added']} new, {kept['evicted']} evicted)",file=sys.stderr)
                     return 0
+                live=prompt_store.live_contexts([p for p in result['prompts'] if not ctx.get((p['harness'],p['session'],p['turn_id']))],everything,history.machine,history.local_source_paths(),assigned=assigned)
+                for p in result['prompts']:  # what the text view shows, as fields: stored context first, else read now from local logs (never stored, no final message)
+                    key=(p['harness'],p['session'],p['turn_id']);c=ctx.get(key);source='stored' if c else 'logs' if key in live else None;c=c or live.get(key) or {}
+                    a=c.get('activity') or {}
+                    p['title']=c.get('title');p['inputs']=(c.get('inputs') or {}).get('count')
+                    p['activity']={k:a.get(k) for k in ('shell','edits','web','subagents')}
+                    p['final']=c.get('final') if source=='stored' else None;p['context_source']=source
                 if args.with_text:
                     for p in result['prompts']:
                         key=(p['harness'],p['session'],p['turn_id']);p['text']=texts.get(key);p['context']=ctx.get(key)

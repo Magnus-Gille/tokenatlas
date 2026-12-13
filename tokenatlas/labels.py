@@ -54,6 +54,11 @@ FIELDS = {
         'prompts[].quota_share.*': 'estimate',
         'prompts[].limit_hit.*': 'logged',
         'prompts[].context.*': 'logged',
+        'prompts[].title': 'logged',
+        'prompts[].inputs': 'logged',
+        'prompts[].activity.*': 'logged',
+        'prompts[].final': 'logged',
+        'prompts[].context_source': 'derived',
         'text_store.*': 'logged',
     },
 }

@@ -522,12 +522,31 @@ class Cli(Base):
         i = max(n for n, l in enumerate(lines) if l.strip() == 'TITLE-TOKEN')  # u3 (rank 1) has the title too, no branch or final
         self.assertEqual(lines[i:i + 4], ['    TITLE-TOKEN', '    feat/x · app', '    1 input', '    final: FINAL-ANSWER shipped'])
         plain = self.top('--json')[1]
-        self.assertNotIn('TITLE-TOKEN', plain)
-        self.assertTrue(all('context' not in p for p in json.loads(plain)['prompts']))
+        self.assertTrue(all('context' not in p and 'text' not in p for p in json.loads(plain)['prompts']))  # the raw context and text stay behind --with-text
         withtext = json.loads(self.top('--json', '--with-text')[1])['prompts']
         by = {p['turn_id']: p.get('context') for p in withtext}
         self.assertEqual(by['u2']['title'], 'TITLE-TOKEN')
         self.assertEqual((by['u2']['branch'], by['u2']['inputs']['count'], by['u2']['final']), ('feat/x', 1, 'FINAL-ANSWER shipped'))
+
+    def test_top_json_rows_carry_title_inputs_activity_and_final_only_when_kept(self):
+        self.rich_log()
+        rows = {p['turn_id']: p for p in json.loads(self.top('--json')[1])['prompts']}  # no store yet: read from the local logs
+        u2 = rows['u2']
+        self.assertEqual((u2['title'], u2['inputs'], u2['context_source']), ('TITLE-TOKEN', 1, 'logs'))
+        self.assertEqual(u2['activity'], {'shell': 0, 'edits': 0, 'web': 0, 'subagents': 0})
+        self.assertIsNone(u2['final'])  # the final message is text: never without --keep-text
+        self.assertFalse(self.store.exists())  # reading live stores nothing
+        self.keep_rich()
+        rows = {p['turn_id']: p for p in json.loads(self.top('--json')[1])['prompts']}
+        self.assertEqual((rows['u2']['context_source'], rows['u2']['final']), ('stored', 'FINAL-ANSWER shipped'))
+        self.assertEqual(rows['u2']['title'], 'TITLE-TOKEN')
+
+    def test_top_json_unreadable_log_gives_nulls(self):
+        self.rich_log()
+        for f in list(why.CLAUDE_PROJECTS.rglob('*.jsonl')):f.unlink()
+        for p in json.loads(self.top('--json')[1])['prompts']:
+            self.assertEqual((p['title'], p['inputs'], p['final'], p['context_source']), (None, None, None, None))
+            self.assertEqual(p['activity'], {'shell': None, 'edits': None, 'web': None, 'subagents': None})
 
     def test_malformed_stored_context_is_normalized_not_fatal(self):
         self.keep_rich()
