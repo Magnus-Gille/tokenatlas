@@ -534,6 +534,7 @@ def _main(argv=None):
     report.add_argument('--if-changed',action='store_true',help='With --html: skip when the history revision matches the existing report.')
     report.add_argument('--max-age',help='With --html: skip when the existing report is younger than this (90s, 30m, 1h, 2d).')
     report.add_argument('--lang',choices=('auto','sv','en'),default='auto',help='With --html: report language; auto uses the saved view language, then the browser (Swedish for sv, otherwise English).')
+    report.add_argument('--no-activity',action='store_true',help='With --html: skip local-log tool, skill, and lines-of-code activity scanning.')
     report.add_argument('--records',action='store_true',help='Include per-observation counters and source-file references. Reports contain private local paths.')
     for name,text in (('session','Show the session tree, per-model totals and outcomes for one root session.'),
                       ('rate','List threads of a session, or record an outcome rating for a unit.')):
@@ -568,10 +569,23 @@ def _main(argv=None):
     usage.add_argument('--threads',type=int,default=10,help='How many threads to list (largest first).')
     usage.add_argument('--titles',action='store_true',help='Also read each listed thread\'s title and what it made (pull requests, commits, edits) from your local logs. Printed only, never stored; cloud sessions have none.')
     usage.add_argument('--by',choices=('day','week'),help='Also show the token mix and list price per local day or week, per harness (a trend; --json has the models too).')
+    usage.add_argument('--activity',action='store_true',help='Also include tool, MCP/plugin, skill, and lines-of-code activity read from local logs.')
+    usage.add_argument('--history',action='store_true',help='Also include historical 5-hour and weekly plan usage windows.')
+    usage.add_argument('--messages',action='store_true',help='Also include user turns and requests over time by model and surface.')
     usage.add_argument('--harness',choices=harnesses.NAMES)
     usage.add_argument('--project',help='A project: its id, a saved directory or its label.')
     usage.add_argument('--timezone',help='IANA timezone for dates and reset times (default: this machine\'s).')
     usage.add_argument('--prices',type=Path,help='Price table JSON; default the packaged price table.')
+    activity_cmd=commands.add_parser('activity',help='Tool, MCP/plugin, skill, and observed lines-of-code activity across harnesses (read from local logs; never stores source code or prompts).')
+    activity_cmd.add_argument('--days',type=int,help='Only the last N days (default: all history unless --start/--end is given).')
+    activity_cmd.add_argument('--start',help='Inclusive ISO 8601 date/time; no offset uses --timezone.')
+    activity_cmd.add_argument('--end',help='Exclusive ISO 8601 date/time; no offset uses --timezone.')
+    activity_cmd.add_argument('--by',choices=('day','week'),default='day',help='Bucket size for activity over time (day or week; default day).')
+    activity_cmd.add_argument('--harness',choices=harnesses.NAMES)
+    activity_cmd.add_argument('--project',help='A project: its id, a saved directory or its label.')
+    activity_cmd.add_argument('--max-turns',type=int,default=200,help='Maximum number of largest turns (by tokens) to inspect from local logs (default 200).')
+    activity_cmd.add_argument('--timezone',help='IANA timezone for buckets and dates without offsets (default: this machine\'s).')
+    activity_cmd.add_argument('--prices',type=Path,help='Price table JSON; default the packaged price table.')
     cache=commands.add_parser('cache',help='Explain cache spend: full re-caches by cause (idle gap, model switch, ...), the resume tax per session and a 5-minute versus 1-hour TTL what-if (Claude; list-price estimates).')
     cache.add_argument('--days',type=int,help='Only the last N days (default: all history).')
     cache.add_argument('--start',help='Inclusive ISO 8601 date/time; no offset uses the command timezone (UTC).')
@@ -647,6 +661,11 @@ def _main(argv=None):
     show.add_argument('--resets',help='With --used: when the window resets, as shown (see calibrate); without it the window is the trailing one and the comparison is approximate.')
     show.add_argument('--plan',help='With --used, Codex only: the plan the reading is for.')
     show.add_argument('--at',help='With --used: when you read it (ISO; default now).')
+    qhist=quota.add_parser('history',help='Historical 5-hour and weekly plan usage windows with feature, surface, token, and list-price breakdowns.')
+    qhist.add_argument('--days',type=int,help='Only windows resetting or observed within the last N days (default: all recorded windows).')
+    qhist.add_argument('--harness',choices=harnesses.plan_meter_names(),help='Harness to select; omitted includes all supported harnesses.')
+    qhist.add_argument('--timezone',help='IANA timezone for window timestamps (default: this machine\'s).')
+    qhist.add_argument('--prices',type=Path,help='Price table JSON; default the packaged price table.')
     forget=quota.add_parser('forget',help='Delete readings and budgets (all, or one harness and/or window).')
     forget.add_argument('--harness',choices=('claude','codex'))
     forget.add_argument('--window',choices=('5h','7d'))
@@ -739,7 +758,7 @@ def _main(argv=None):
                     data=usage_profiles.save(args.db,data)
         except (OSError,ValueError) as exc:raise
         emit(args.command,data);return 0
-    slow=args.command in ('refresh','sync-cloud','open','report','top','insights','cache','usage','session','rate','import','import-emissions','snapshot','collect') or args.command=='quota' and args.quota in ('show','calibrate') or args.command=='overhead'
+    slow=args.command in ('refresh','sync-cloud','open','report','top','insights','cache','usage','activity','session','rate','import','import-emissions','snapshot','collect') or args.command=='quota' and args.quota in ('show','calibrate','history') or args.command=='overhead'
     owned=slow and progress.start()
     done=lambda:progress.finish() if owned else None  # before any result goes to stdout
     try:
@@ -763,7 +782,14 @@ def _main(argv=None):
         if args.command=='usage':
             if args.days is not None and (args.days<1 or args.start or args.end):raise ValueError('--days must be at least 1 and cannot be combined with --start or --end')
             if args.timezone:ZoneInfo(args.timezone)
-        if args.command in ('report','top','insights','cache','usage'):
+        if args.command=='activity':
+            if args.days is not None and (args.days<1 or args.start or args.end):raise ValueError('--days must be at least 1 and cannot be combined with --start or --end')
+            if args.max_turns<1:raise ValueError('--max-turns must be at least 1')
+            if args.timezone:ZoneInfo(args.timezone)
+        if args.command=='quota' and args.quota=='history':
+            if args.days is not None and args.days<1:raise ValueError('--days must be at least 1')
+            if args.timezone:ZoneInfo(args.timezone)
+        if args.command in ('report','top','insights','cache','usage','activity'):
             if args.command=='report':
                 max_age=parse_duration(args.max_age) if args.max_age is not None else None
                 if (args.if_changed or max_age is not None) and not args.html:raise ValueError('--if-changed and --max-age need --html')
@@ -771,11 +797,11 @@ def _main(argv=None):
             for name in ('start','end'):
                 value=getattr(args,name)
                 if value:
-                    parsed=iso_date(value,name,(getattr(args,'timezone',None) or (__import__('tokenatlas.usage',fromlist=['x']).local_zone() or _LocalZone if args.command=='usage' else 'UTC')))
+                    parsed=iso_date(value,name,(getattr(args,'timezone',None) or (__import__('tokenatlas.usage',fromlist=['x']).local_zone() or _LocalZone if args.command in ('usage','activity') else 'UTC')))
                     if name=='start':start=parsed
                     else:end=parsed
             if start and end and start>=end:raise ValueError('--start must precede --end')
-            if args.command in ('insights','cache','usage') and (args.days or args.command=='usage' and not (args.start or args.end)):end=datetime.now(ZoneInfo('UTC'));start=end-timedelta(days=args.days or 7)  # one captured now: the exclusive end
+            if args.command in ('insights','cache','usage','activity') and (args.days or args.command=='usage' and not (args.start or args.end)):end=datetime.now(ZoneInfo('UTC'));start=end-timedelta(days=args.days or 7)  # one captured now: the exclusive end
             if args.command=='report' and args.html:_output_path(args.html,args.db)
         if args.command=='open':path=_output_path(args.html or args.db.parent/'report.html',args.db)
         if args.command=='collect':
@@ -803,6 +829,28 @@ def _main(argv=None):
             from tokenatlas import overhead as _overhead
             return _overhead.run(args)
         if args.command=='quota':
+            if args.quota=='history':
+                from tokenatlas import quota_history as _quota_history, usage as _usage
+                if not args.db.expanduser().is_file():raise NotFound('history database does not exist; run refresh first')
+                with History(args.db,read_only=True) as history:
+                    history.connection.execute('BEGIN')
+                    table=shared.call(pricing.load_prices,args.prices)
+                    with progress.step('Read history'):everything,events=_plan_history(history)
+                    assigned=shared.call(prompts.assign_prompts,everything)
+                    owner={id(r):a for r,a in zip(everything,assigned)}
+                    scope=_select_records(everything,None,None,args.harness,None)
+                    scope_assigned=[owner[id(r)] for r in scope]
+                    scope_events=[e for e in events if args.harness in (None,e.get('harness'))]
+                    claude=_claude_quota(args.db) if args.harness in (None,'claude') else None
+                    zone=ZoneInfo(args.timezone) if args.timezone else _usage.local_zone()
+                    now=datetime.now(ZoneInfo('UTC'))
+                    cutoff=now-timedelta(days=args.days) if args.days is not None else None
+                    with progress.step('Quota window history'):
+                        result=_quota_history.build_window_history(scope,scope_events,table=table,assigned=scope_assigned,claude_sidecar=claude,tz=zone,memo={},now=now,since=cutoff)
+                done()
+                if args.json:emit('quota_history',result)
+                else:print('\n'.join(_quota_history.render_window_history_text(result,zone)).lstrip('\n'))
+                return 0
             from tokenatlas import budget,pricing
             if args.quota!='calibrate':
                 if args.quota=='show' and args.db.expanduser().is_file():
@@ -841,10 +889,29 @@ def _main(argv=None):
         if args.command=='rate' and (args.unit or args.thread or args.outcome) and not (args.unit and args.thread and args.outcome):
             raise ValueError('rating needs --unit, --thread and --outcome')
         if args.command=='import' and not args.snapshot.expanduser().is_file():raise NotFound(f'snapshot not found: {args.snapshot}')
-        read_only = (args.command in ('report', 'insights', 'cache', 'usage', 'session', 'doctor')
+        read_only = (args.command in ('report', 'insights', 'cache', 'usage', 'activity', 'session', 'doctor')
                      or args.command == 'top' and not args.keep_text and not args.forget_text
-                     or args.command == 'quota' and args.quota == 'show')
+                     or args.command == 'quota' and args.quota in ('show', 'history'))
         with History(args.db, read_only=read_only) as history:
+            if args.command=='activity':
+                from tokenatlas import activity as _activity, usage as _usage
+                history.connection.execute('BEGIN')
+                table=shared.call(pricing.load_prices,args.prices)
+                with progress.step('Read history'):everything,_events=_plan_history(history)
+                args.project=_project_arg(history,args.project)
+                selected=_select_records(everything,start,end,args.harness,args.project)
+                if not selected:raise NoData()
+                assigned=shared.call(prompts.assign_prompts,everything)
+                owner={id(r):a for r,a in zip(everything,assigned)}
+                selected_assigned=[owner[id(r)] for r in selected]
+                local=frozenset(history.local_source_paths())
+                zone=ZoneInfo(args.timezone) if args.timezone else _usage.local_zone()
+                with progress.step('Activity'):
+                    result=_activity.build_activity(selected,selected_assigned,table,local=local,universe=(everything,assigned),by=args.by,tz=zone,max_turns=args.max_turns,memo={})
+                done()
+                if args.json:emit('activity',result)
+                else:print('\n'.join(_activity.render_activity_text(result)))
+                return 0
             if args.command=='usage':
                 from tokenatlas import quota_status, subscriptions, usage as _usage
                 history.connection.execute('BEGIN')
@@ -864,12 +931,12 @@ def _main(argv=None):
                         r['plan_source']='observed' if r.get('plan_type') else ('manual' if manual else 'n/a' if r['harness'] in subscriptions.NO_PLAN_HARNESSES else 'none')
                         if r['plan_source']=='manual':r['plan_type']=manual
                 if not selected and not rows:raise NoData()  # meters are account-wide: with readings, an empty range still shows them
-                local=frozenset(history.local_source_paths()) if args.titles else frozenset()
+                local=frozenset(history.local_source_paths()) if (args.titles or args.activity) else frozenset()
                 titles_memo={}
                 owner={id(r):a for r,a in zip(everything,assigned)}
                 assign=lambda rs:[owner[id(r)] for r in rs]
                 with progress.step('Usage'):
-                    memo={};result=_usage.build(selected,table,rows,start,end,now,memo,assign(selected),max(1,args.threads))
+                    memo={};result=_usage.build(selected,table,rows,start,end,now,memo,assign(selected),max(1,args.threads),quota_events=events)
                     if args.titles:
                         with progress.step('Thread titles and outcomes'):_usage.enrich_threads(result['threads'],selected,assign(selected),local,universe=(everything,assigned),memo=titles_memo)
                     if args.window:
@@ -877,6 +944,19 @@ def _main(argv=None):
                         result['windows'],result['windows_skipped']=_usage.scoped_windows(scope,rows,table,args.window,now,assign,memo,max(1,args.threads),{r['harness'] for r in scope},(lambda view,rs:_usage.enrich_threads(view,rs,assign(rs),local,universe=(everything,assigned),memo=titles_memo)) if args.titles else None)
                 zone=ZoneInfo(args.timezone) if args.timezone else _usage.local_zone()  # None: the platform's rules for each date
                 if args.by:result['trend']=_usage.trend(selected,table,args.by,zone,memo,start,end,now)
+                if args.messages:
+                    with progress.step('Messages over time'):
+                        result['messages']=_usage.messages_trend(selected,assign(selected),table,by=args.by or 'day',tz=zone,memo=memo,start=start,end=end,now=now)
+                if args.activity:
+                    from tokenatlas import activity as _activity
+                    with progress.step('Activity'):
+                        result['activity']=_activity.build_activity(selected,assign(selected),table,local=local,universe=(everything,assigned),by=args.by or 'day',tz=zone,max_turns=200,memo=memo)
+                if args.history:
+                    from tokenatlas import quota_history as _quota_history
+                    with progress.step('Quota window history'):
+                        hist_scope=_select_records(everything,None,None,args.harness,None)
+                        hist_events=[e for e in events if args.harness in (None,e.get('harness'))]
+                        result['quota_history']=_quota_history.build_window_history(hist_scope,hist_events,table=table,assigned=assign(hist_scope),claude_sidecar=claude if args.harness in (None,'claude') else None,tz=zone,memo=memo,now=now)
                 profile=usage_profiles.load(args.db)
                 if profile.get('credits'):result['credits']=profile['credits']
                 prices=profile.get('plan_prices') or {}
@@ -887,7 +967,15 @@ def _main(argv=None):
                 if args.json:emit('usage',result)
                 else:
                     text=_usage.render_text(result,ZoneInfo(args.timezone) if args.timezone else None)
-                    extra=(_usage.render_trend(result['trend']) if result.get('trend') else [])+(_usage.render_plan_value(result['plan_value']) if result.get('plan_value') else [])+_usage.render_credits(result.get('credits'),now,zone,args.harness)
+                    extra=(_usage.render_trend(result['trend']) if result.get('trend') else [])
+                    if result.get('messages'):extra+=_usage.render_messages_text(result['messages'])
+                    if result.get('activity'):
+                        from tokenatlas import activity as _activity
+                        extra+=['',*_activity.render_activity_text(result['activity'])]
+                    if result.get('quota_history'):
+                        from tokenatlas import quota_history as _quota_history
+                        extra+=_quota_history.render_window_history_text(result['quota_history'],zone)
+                    extra+=(_usage.render_plan_value(result['plan_value']) if result.get('plan_value') else [])+_usage.render_credits(result.get('credits'),now,zone,args.harness)
                     print(text+('\n'+'\n'.join(extra) if extra else ''))
                 return 0
             if args.command=='cache':
@@ -963,7 +1051,8 @@ def _main(argv=None):
                     texts,ctx=_visible(history,args.db,records,assigned=assigned,table=table) if not args.shared else (None,None)
                     budgets=_budgets(args.db,table,lambda:records)
                     with progress.step('Limit hits'):hits_all=_hits(history,records,events,assigned)  # one read of the limit events serves the hits and the quota windows
-                    payload=build_report(records,source_status,DEFAULT_TIMEZONE,redact=args.shared,prompt_texts=texts,table=table,lang=args.lang,prompt_context=ctx,prompt_inputs=None if args.shared else _counts(ctx),limit_hits=hits_all,all_hits=hits_all,quota_events=events,claude_quota=_claude_quota(args.db),budgets=budgets,assigned=assigned,whole_assigned=assigned,profile=profile,view=saved_view)
+                    local_sources=frozenset(history.local_source_paths()) if not args.shared else None
+                    payload=build_report(records,source_status,DEFAULT_TIMEZONE,redact=args.shared,prompt_texts=texts,table=table,lang=args.lang,prompt_context=ctx,prompt_inputs=None if args.shared else _counts(ctx),limit_hits=hits_all,all_hits=hits_all,quota_events=events,claude_quota=_claude_quota(args.db),budgets=budgets,assigned=assigned,whole_assigned=assigned,profile=profile,view=saved_view,local_sources=local_sources,include_activity=True,activity_max_turns=120)
                     payload['initial_granularity']='day'
                     if not args.shared:payload.update(saved_at=str(path.absolute()),reopen=_reopen(path,args.db,always=True))  # private only: a shared report never carries a local path
                     with progress.step('Render and write report'):write_report(path,render_report(payload,state=state))
@@ -1150,6 +1239,7 @@ def _main(argv=None):
                         budget_token=_budget_token(args.db)
                         if budget_token:spec['budget_token']=budget_token
                         if args.private:spec['dest']=str(path.absolute())  # as in open: a private report names its file
+                        if args.no_activity:spec['no_activity']=True
                         store_token=None if not args.private else _store_token(args.db)
                         state=report_state(history.revision,history.machine,spec,coverage_key(source_status,redact=not args.private),history.revision_token,store_token,datetime.now(ZoneInfo('UTC')).date().isoformat(),_quota_token(args.db))
                     if path.exists() and (args.if_changed or max_age is not None):
@@ -1196,7 +1286,9 @@ def _main(argv=None):
                 if args.html:
                     texts,ctx=_visible(history,args.db,universe,assigned=whole_assigned,table=table) if args.private else (None,None)
                     budgets=_budgets(args.db,table,lambda:universe)
-                    payload=build_report(records,source_status,args.timezone,redact=not args.private,prompt_texts=texts,table=table,lang=args.lang,prompt_context=ctx,prompt_inputs=_counts(ctx) if args.private else None,limit_hits=scoped,universe=universe if filtered else None,all_hits=hits_all,quota_events=events,claude_quota=_claude_quota(args.db),budgets=budgets,assigned=assigned,whole_assigned=whole_assigned,profile=profile,view=saved_view)
+                    include_activity=not args.no_activity
+                    local_sources=frozenset(history.local_source_paths()) if (args.private and include_activity) else None
+                    payload=build_report(records,source_status,args.timezone,redact=not args.private,prompt_texts=texts,table=table,lang=args.lang,prompt_context=ctx,prompt_inputs=_counts(ctx) if args.private else None,limit_hits=scoped,universe=universe if filtered else None,all_hits=hits_all,quota_events=events,claude_quota=_claude_quota(args.db),budgets=budgets,assigned=assigned,whole_assigned=whole_assigned,profile=profile,view=saved_view,local_sources=local_sources,include_activity=include_activity,activity_max_turns=120)
                     payload['initial_granularity']=args.granularity
                     if args.private:payload.update(saved_at=str(path.absolute()),reopen=_reopen(path,args.db))  # private only: a shared report never carries a local path
                     with progress.step('Render and write report'):write_report(path,render_report(payload,state=state))

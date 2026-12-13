@@ -29,7 +29,7 @@ HARNESSES = {
                      interrupt_logged=True, plan_meter=None, plan_source='n/a', credits='not_applicable', cache_model='none',
                      overhead_components=None, edits_shell_counted=True),
     'antigravity': dict(label='Antigravity', agent='Antigravity', source_type='conversation', revision=3, resume=['agy', '--conversation'],
-                        interrupt_logged=None, plan_meter=None, plan_source='manual', credits='not_applicable', cache_model='implicit',
+                        interrupt_logged=None, plan_meter=True, plan_source='manual', credits='not_applicable', cache_model='implicit',
                         overhead_components=True, edits_shell_counted=True),
 }
 
@@ -49,3 +49,8 @@ def supports(harness, flag):
     """True when `harness` supports `flag` (a None / 'n/a' / 'not_applicable' value is unsupported)."""
     value = HARNESSES.get(harness, {}).get(flag)
     return value not in (None, False, 'n/a', 'not_applicable', 'none')
+
+
+def plan_meter_names():
+    """Harnesses whose plan quota windows can be read (Claude, Codex, Antigravity)."""
+    return tuple(h for h in NAMES if HARNESSES[h].get('plan_meter'))

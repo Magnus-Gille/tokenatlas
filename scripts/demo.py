@@ -217,8 +217,23 @@ def claude_thread(rng, t0, n, model, effort, sid, cwd, *, floor, gap, out_range=
             text = lorem(rng, 60)
         content = [{'type': 'text', 'text': text}]
         if script and not agent and not last and rng.random() < .5:
-            content.append({'type': 'tool_use', 'id': 'toolu_' + hexid(rng, 10), 'name': rng.choice(('Bash', 'Edit', 'Read')),
-                            'input': {'command': 'python -m pytest -q', 'file_path': f'{cwd}/src/app.py'}})
+            tool_name = rng.choice(('Bash', 'Edit', 'Read'))
+            tool_input = ({'file_path': f'{cwd}/src/app.py', 'old_string': 'def handle(req):\n    return None\n',
+                           'new_string': 'def handle(req):\n    if not req:\n        return None\n    return process(req)\n'}
+                          if tool_name == 'Edit'
+                          else {'command': 'python -m pytest -q', 'file_path': f'{cwd}/src/app.py'})
+            content.append({'type': 'tool_use', 'id': 'toolu_' + hexid(rng, 10), 'name': tool_name, 'input': tool_input})
+        if script and not agent and not last:
+            if i == 1:
+                content.append({'type': 'tool_use', 'id': f'toolu_mcp_{sid}_{i}', 'name': 'mcp__github__search_code',
+                                'input': {'query': 'pagination'}})
+            elif i == 2:
+                content.append({'type': 'tool_use', 'id': f'toolu_wr_{sid}_{i}', 'name': 'Write',
+                                'input': {'file_path': f'{cwd}/src/helper.py',
+                                          'content': 'def paginate(items, page=1, size=20):\n    start = (page - 1) * size\n    return items[start:start + size]\n'}})
+            elif i == 4:
+                content.append({'type': 'tool_use', 'id': f'toolu_mcp_{sid}_{i}', 'name': 'mcp__playwright__navigate',
+                                'input': {'url': 'http://localhost:3000'}})
         if pending and i == 3:
             content.append({'type': 'tool_use', 'id': 'toolu_' + hexid(rng, 10), 'name': 'Skill', 'input': {'skill': pending}})
         rows.append({'type': 'assistant', 'timestamp': iso(t), 'requestId': 'req_' + hexid(rng, 14), 'uuid': hexid(rng, 12),
@@ -333,6 +348,12 @@ def codex_rollout(w, rng, name, key, t0, n, models, *, kind='tui', parent=None, 
                                                  'input': f'cat /Users/demo/.codex/skills/{skill}/SKILL.md'}))
             rows.append(row(t, 'response_item', {'type': 'custom_tool_call_output', 'call_id': call,
                                                  'output': SKILL_BODY.format(name=skill, text=lorem(rng, rng.randint(3000, 5000)))}))
+        if i == 1:
+            rows.append(row(t, 'response_item', {'type': 'custom_tool_call', 'name': 'apply_patch', 'call_id': f'call_patch_{sid}_{i}',
+                                                 'input': '*** Begin Patch\n*** Update File: src/orders.py\n@@\n-def fetch():\n-    return []\n+def fetch(limit=20, offset=0):\n+    rows = query(limit, offset)\n+    return rows\n*** End Patch\n'}))
+        if i == 3:
+            rows.append(row(t, 'response_item', {'type': 'function_call', 'name': 'mcp__linear__list_issues', 'call_id': f'call_mcp_{sid}_{i}',
+                                                 'arguments': json.dumps({'team': 'ENG'})}))
         if rng.random() < .5:
             rows.append(row(t, 'response_item', {'type': 'function_call', 'name': 'exec_command', 'call_id': 'call_' + hexid(rng, 8),
                                                  'arguments': json.dumps({'cmd': 'python -m pytest -q'})}))
@@ -392,10 +413,16 @@ def pi_session(w, rng, sid, key, t0, n, provider, model, turn_len=6):
         usage = {'input': delta if i == 0 else rng.randint(20, 300), 'cacheRead': read, 'cacheWrite': 0 if i == 0 else delta,
                  'output': out, 'reasoning': int(out * .3)}
         usage['totalTokens'] = sum(usage[k] for k in ('input', 'cacheRead', 'cacheWrite', 'output'))
+        content = [{'type': 'text', 'text': script.final() if i % turn_len == turn_len - 1 or i == n - 1 else script.progress()}]
+        if i == 1:
+            content.append({'type': 'toolCall', 'id': f'tc_{sid}_{i}', 'name': 'edit',
+                            'arguments': {'path': f'{cwd}/src/main.py', 'oldText': 'return 0\n', 'newText': 'result = compute()\nreturn result\n'}})
+        elif i == 3:
+            content.append({'type': 'toolCall', 'id': f'tc_mcp_{sid}_{i}', 'name': 'mcp__github__get_issue',
+                            'arguments': {'number': 42}})
         rows.append({'type': 'message', 'id': f'{sid}-{i}', 'timestamp': iso(t),
                      'message': {'role': 'assistant', 'provider': provider, 'model': model, 'responseId': f'resp_{sid}_{i}',
-                                 'usage': usage, 'content': [{'type': 'text', 'text': script.final() if i % turn_len == turn_len - 1 or i == n - 1 else script.progress()}]
-                                 + pi_tool_calls(rng, cwd, i)}})
+                                 'usage': usage, 'content': content + pi_tool_calls(rng, cwd, i)}})
         ctx += out
     write_jsonl(w['pi'] / f'{t0:%Y-%m-%dT%H-%M-%S}_{sid}.jsonl', rows)
 
@@ -449,6 +476,13 @@ def opencode_db(path, rng, script):
                     part = {'type': 'tool', 'tool': tool, 'callID': f'{sid}-m{i}-{kind}', 'state': {'status': 'completed', 'input': tinput, 'output': ''}}
                     con.execute('INSERT INTO part VALUES (?,?,?,?,?,?)', (f'{sid}-m{i}-{kind}', f'{sid}-m{i}', sid, created + 2000, created + 2000, json.dumps(part)))
             ctx += out
+        if n >= 3:
+            edit_part = {'type': 'tool', 'tool': 'edit', 'state': {'input': {'filePath': f'{cwd}/src/index.ts',
+                                                                             'oldString': 'export const v = 1;\n',
+                                                                             'newString': 'export const v = 2;\nexport const ready = true;\n'}}}
+            con.execute('INSERT INTO part VALUES (?,?,?,?,?,?)', (f'{sid}-edit', f'{sid}-m1', sid, ms0 + 120000, ms0 + 120000, json.dumps(edit_part)))
+            mcp_part = {'type': 'tool', 'tool': 'mcp__github__list_pulls', 'state': {'input': {'state': 'open'}}}
+            con.execute('INSERT INTO part VALUES (?,?,?,?,?,?)', (f'{sid}-mcp', f'{sid}-m2', sid, ms0 + 180000, ms0 + 180000, json.dumps(mcp_part)))
         if sid == 'oc-webshop-1':
             skill = {'type': 'tool', 'tool': 'skill', 'state': {'input': {'name': 'brainstorming'}, 'output': lorem(rng, 2600)}}
             con.execute('INSERT INTO part VALUES (?,?,?,?,?,?)', (f'{sid}-p1', f'{sid}-m2', sid, ms0 + 200000, ms0 + 200000, json.dumps(skill)))
@@ -471,8 +505,8 @@ def antigravity_sessions(root, rng, script):
         )""")
     specs = [
         ('ag-acme-01', 'acme', utc(6, 9, 15), 22, 'gemini-4-neon-high', 'antigravity-app', 6, 'brainstorming'),
-        ('ag-shop-01', 'shop', utc(14, 10, 30), 18, 'gemini-4-hydrogen-medium', 'antigravity-app', 6, None),
-        ('ag-docs-01', 'docs', utc(21, 8, 45), 14, 'gemini-4-hydrogen-low', 'antigravity-app', 5, None),
+        ('ag-shop-01', 'shop', utc(14, 10, 30), 18, 'gemini-4-hydrogen-medium', 'antigravity-cli', 6, 'writing-plans'),
+        ('ag-docs-01', 'docs', utc(21, 8, 45), 14, 'claude-sonnet-5-5', 'antigravity-ide', 5, None),
         # One long agentic turn on the larger model so Antigravity appears in the costliest turns.
         ('ag-acme-long', 'acme', utc(26, 13, 0), 40, 'gemini-4-neon-high', 'antigravity-app', 40, None),
     ]
@@ -514,9 +548,24 @@ def antigravity_sessions(root, rng, script):
                     'content': SKILL_BODY.format(name=skill, text=lorem(rng, rng.randint(2400, 3800))),
                 })
             else:
+                calls = []
                 if not last and rng.random() < .5:
-                    row['tool_calls'] = [{'name': rng.choice(('run_command', 'edit_file')),
-                                          'args': {'CommandLine': 'python -m pytest -q', 'Path': f'{cwd}/src/app.py'}}]
+                    tool_name = rng.choice(('run_command', 'edit_file'))
+                    if tool_name == 'edit_file':
+                        calls.append({'name': 'edit_file', 'args': {'Path': f'{cwd}/src/app.py',
+                                                                    'Target': 'return False\n',
+                                                                    'Replacement': 'validated = check()\nreturn validated\n'}})
+                    else:
+                        calls.append({'name': 'run_command', 'args': {'CommandLine': 'python -m pytest -q'}})
+                if not last and i == 1:
+                    calls.append({'name': 'mcp_munin_memory_query', 'args': {'query': 'demo'}})
+                elif not last and i == 3:
+                    calls.append({'name': 'write_file', 'args': {'Path': f'{cwd}/src/utils.py',
+                                                                 'Content': 'def clamp(x, lo, hi):\n    return max(lo, min(hi, x))\n'}})
+                elif not last and i == 4:
+                    calls.append({'name': 'call_mcp_tool', 'args': {'ServerName': 'github', 'ToolName': 'get_issue'}})
+                if calls:
+                    row['tool_calls'] = calls
                 rows.append(row)
             step += 1
             ctx += out

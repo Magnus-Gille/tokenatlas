@@ -36,10 +36,14 @@
 </style><style>
 .eff-section{margin-top:24px;padding-top:20px;border-top:1px solid var(--line)}.eff-controls{display:flex;align-items:end;gap:8px;flex-wrap:wrap}.eff-controls label{width:135px}.eff-controls input,.eff-controls select{font-size:12px;padding:7px 9px}.eff-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.eff-card{border:1px solid var(--line);border-radius:11px;padding:15px;min-width:0}.eff-card h4{margin:0 0 8px;font-size:14px}.eff-value{font-size:22px;font-weight:650;letter-spacing:-.5px}.eff-meta{font-size:11px;color:var(--muted);overflow-wrap:anywhere}.eff-card details{margin-top:10px}.eff-card summary{cursor:pointer;font-size:12px}.eff-card ul{padding-left:20px;font-size:11px}.eff-scenario{border-top:1px solid var(--line);margin-top:20px;padding-top:16px}.eff-scenario h3{margin-bottom:6px}@media(max-width:700px){.eff-grid{grid-template-columns:1fr}.eff-controls{justify-content:flex-start}}
 .view-standalone{margin-top:24px}.view-standalone .qw-title{margin-top:0}#view-note{line-height:1.7;overflow-wrap:anywhere}#view-sections:empty{display:none}
-.mix{grid-column:1/5;margin:2px 0 0}.mix-head{margin-bottom:6px}.mix-bar{display:flex;height:12px;border-radius:6px;overflow:hidden;background:var(--line)}.mix-bar span{display:block;height:100%}.mix-legend{list-style:none;margin:8px 0 0;padding:0;display:flex;flex-wrap:wrap;gap:4px 18px;color:var(--muted)}.mix-legend li{display:flex;align-items:center;gap:6px;font-variant-numeric:tabular-nums}.mix-legend i{width:9px;height:9px;border-radius:50%;display:inline-block}.rank-metric{margin:2px 0 10px}.rank-label{margin:8px 0 4px}.rank-row .pct.sub{display:block;font-size:11px;margin:0;text-align:right}.rank-row .pct{margin-left:8px;color:var(--muted);font-variant-numeric:tabular-nums}</style></head><body><div class="shell"><header><div class="brand"><span>↗</span>TokenAtlas</div><nav class="toplinks"><div class="view-toggle" role="group" data-t-aria-label="view"><button type="button" data-view="overview" data-t="n_ov"></button><button type="button" data-view="subscriptions" data-t="n_sub"></button></div><a href="#sessions" data-t="n_se"></a><a href="#coverage" data-t="n_co"></a></nav><div class="hdr-right"><div class="segments langtoggle" role="group" data-t-aria-label="lang"><button data-lang="sv">SV</button><button data-lang="en">EN</button></div><div class="badge"><span class="dot"></span><span data-t="badge"></span></div></div></header>
+.mix{grid-column:1/5;margin:2px 0 0}.mix-head{margin-bottom:6px}.mix-bar{display:flex;height:12px;border-radius:6px;overflow:hidden;background:var(--line)}.mix-bar span{display:block;height:100%}.mix-legend{list-style:none;margin:8px 0 0;padding:0;display:flex;flex-wrap:wrap;gap:4px 18px;color:var(--muted)}.mix-legend li{display:flex;align-items:center;gap:6px;font-variant-numeric:tabular-nums}.mix-legend i{width:9px;height:9px;border-radius:50%;display:inline-block}.rank-metric{margin:2px 0 10px}.rank-label{margin:8px 0 4px}.rank-row .pct.sub{display:block;font-size:11px;margin:0;text-align:right}.rank-row .pct{margin-left:8px;color:var(--muted);font-variant-numeric:tabular-nums}
+.analytics-chart-controls{display:flex;align-items:end;gap:12px;flex-wrap:wrap}
+.act-kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin:14px 0 18px}.act-kpi{border:1px solid var(--line);border-radius:10px;padding:14px;min-width:0}.act-kpi strong{display:block;font-size:22px;letter-spacing:-.5px;overflow-wrap:anywhere;margin:4px 0}.act-kpi span,.act-kpi small{display:block;color:var(--muted);font-size:11px}.act-tables{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px;margin-top:18px}.act-table-card{border:1px solid var(--line);border-radius:11px;padding:15px;min-width:0}.act-table-card h3{margin:0 0 10px}.act-table-card td:nth-child(n+2),.act-table-card th:nth-child(n+2){text-align:right;font-variant-numeric:tabular-nums}.act-table-card td:last-child,.act-table-card th:last-child{text-align:left}
+.agb-section,.qh-section{margin-top:20px;padding-top:16px;border-top:1px solid var(--line)}.agb-grid,.qh-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-top:10px}.agb-card,.qh-col{border:1px solid var(--line);border-radius:11px;padding:14px;min-width:0}.agb-card h4,.qh-col h4{margin:0 0 8px;font-size:14px}.agb-row{display:flex;justify-content:space-between;gap:10px;padding:6px 0;border-top:1px solid var(--line);font-size:12px}.qh-item{border-top:1px solid var(--line);padding:9px 0;font-size:12px}.qh-item:first-of-type{border-top:0}.qh-head{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;align-items:baseline}.qh-status{font-size:10px;padding:2px 7px;border-radius:999px;background:#ecefe7;color:var(--ink)}.qh-status.rejected_hit{background:#f3e0d6;color:#8a3b1c}.qh-status.active{background:#dff0e6;color:var(--green)}.qh-details{margin-top:6px}.qh-details summary{cursor:pointer;color:var(--muted);font-size:11px}.qh-details ul{margin:6px 0 0;padding-left:18px;font-size:11px;color:var(--muted)}
+@media(max-width:900px){.act-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.act-tables,.agb-grid,.qh-grid{grid-template-columns:1fr}}@media(max-width:600px){.act-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.act-kpi{padding:11px}.act-kpi strong{font-size:18px}}</style></head><body><div class="shell"><header><div class="brand"><span>↗</span>TokenAtlas</div><nav class="toplinks"><div class="view-toggle" role="group" data-t-aria-label="view"><button type="button" data-view="overview" data-t="n_ov"></button><button type="button" data-view="subscriptions" data-t="n_sub"></button></div><a href="#sessions" data-t="n_se"></a><a href="#coverage" data-t="n_co"></a></nav><div class="hdr-right"><div class="segments langtoggle" role="group" data-t-aria-label="lang"><button data-lang="sv">SV</button><button data-lang="en">EN</button></div><div class="badge"><span class="dot"></span><span data-t="badge"></span></div></div></header>
 <main><section class="hero" id="overview"><div><div class="eyebrow" data-t="hero_e"></div><h1 data-t="hero_title"></h1><p data-t="hero_p"></p></div><div class="actions"><button id="export-json">JSON ↓</button><button id="export-csv">CSV ↓</button><button id="print" data-t="print"></button></div></section>
 <section class="panel answer" id="answer" aria-labelledby="answer-title" aria-live="polite"><div class="eyebrow" data-t="ans_e"></div><h2 id="answer-title"></h2><div class="answer-head"><div class="answer-total"><div class="label" id="total-label"></div><div class="value count" id="total">—</div><div class="small muted" id="total-note"></div></div><div class="answer-total"><div class="label" data-t="ans_cost"></div><div class="value" id="answer-cost">—</div><div class="small muted" id="answer-unpriced"></div></div></div><p class="small muted answer-note" id="answer-coverage"></p><div id="quality" class="small muted answer-note hidden"></div><div class="answer-grid"><div><h3 data-t="ans_tools"></h3><table class="answer-table" id="answer-tools"></table></div><div><h3 data-t="ans_projects"></h3><table class="answer-table" id="answer-projects"></table><a class="small" href="#work" id="answer-projects-more"></a></div><div><h3 data-t="ans_turns"></h3><ol class="answer-turns" id="answer-turns"></ol><a class="small" href="#prompts" id="answer-turns-more" data-t="ans_turns_more"></a></div></div></section>
-<section class="panel quota-status" id="subscriptions" aria-labelledby="subscriptions-title"><div class="panel-top"><div><div class="eyebrow" data-t="sub_e"></div><h2 id="subscriptions-title" data-t="sub_title"></h2><p class="small muted quota-status-intro" data-t="sub_intro"></p></div><div class="view-toggle" role="group" data-t-aria-label="view"><button type="button" data-view="overview" data-t="sub_back"></button><button type="button" class="active" data-view="subscriptions" data-t="sub_current"></button></div></div><div id="subscriptions-body" aria-live="polite"></div></section>
+<section class="panel quota-status" id="subscriptions" aria-labelledby="subscriptions-title"><div class="panel-top"><div><div class="eyebrow" data-t="sub_e"></div><h2 id="subscriptions-title" data-t="sub_title"></h2><p class="small muted quota-status-intro" data-t="sub_intro"></p></div><div class="view-toggle" role="group" data-t-aria-label="view"><button type="button" data-view="overview" data-t="sub_back"></button><button type="button" class="active" data-view="subscriptions" data-t="sub_current"></button></div></div><div id="subscriptions-body" aria-live="polite"></div><div id="antigravity-buckets" class="agb-section hidden" aria-live="polite"></div><div id="quota-history" class="qh-section hidden" aria-live="polite"></div></section>
 <section class="filters" data-t-aria-label="flt"><div class="filter-grid"><label><span data-t="f_from"></span><input id="from" type="date"></label><label><span data-t="f_to"></span><input id="to" type="date"></label><label><span data-t="f_harness"></span><select id="harness"></select></label><label><span data-t="f_project"></span><select id="project_id"></select></label><label><span data-t="f_model"></span><select id="model"></select></label><label><span data-t="f_effort"></span><select id="effort"></select></label></div><details class="advanced"><summary data-t="more_f"></summary><div class="filter-grid"><label><span data-t="f_provider"></span><select id="provider"></select></label><label><span data-t="f_session"></span><select id="session"></select></label><label><span data-t="f_agent"></span><select id="agent"></select></label><label><span data-t="f_thread"></span><select id="thread_kind"></select></label><label><span data-t="f_subscription"></span><select id="plan"></select></label><label><span data-t="view_account"></span><input id="account" type="text"></label><label><span data-t="f_search"></span><input id="search" type="search" data-t-placeholder="search_ph"></label></div></details><div class="filter-footer"><span id="selection" class="small muted" aria-live="polite"></span><button class="linkbutton" id="reset" data-t="reset"></button></div></section>
 <p id="view-note" class="small muted"><span id="view-active" class="hidden" data-t="view_active"></span> <span data-t="view_customise"></span> <button type="button" class="linkbutton hidden" id="show-everything" data-t="view_everything"></button></p><div id="view-sections"></div>
 <section class="glance" id="glance" aria-live="polite"><div class="eyebrow" data-t="glance_e"></div><ul id="glance-text" class="glance-list"></ul></section>
@@ -49,13 +53,15 @@
 <div class="panel-top"><div><div class="eyebrow" data-t="analytics_e"></div><h2 id="analytics-title" data-t="analytics_title"></h2><p class="small muted" data-t="analytics_intro"></p><p id="analytics-freshness" class="small muted"></p><p id="analytics-period" class="small muted"></p><p id="analytics-comparison-period" class="small muted"></p></div>
 <div class="analytics-controls"><div class="segments" role="group" data-t-aria-label="analytics_window"><button type="button" data-analytics-days="7" data-t="analytics_7d"></button><button type="button" class="active" data-analytics-days="30" data-t="analytics_30d"></button></div><div class="segments" role="group" data-t-aria-label="analytics_nav"><button type="button" id="analytics-prev" data-t="analytics_prev"></button><button type="button" id="analytics-next" data-t="analytics_next"></button></div></div></div>
 <div class="analytics-kpis" id="analytics-kpis"></div>
-<div class="analytics-chart-head"><h3 data-t="analytics_history"></h3><label><span data-t="analytics_group"></span><select id="analytics-group"><option value="token_class" data-t="analytics_token_class"></option><option value="model" data-t="analytics_model"></option><option value="thread_kind" data-t="analytics_thread"></option><option value="origin" data-t="analytics_surface"></option><option value="harness" data-t="analytics_harness"></option><option value="effort" data-t="analytics_effort"></option></select></label></div>
+<div class="analytics-chart-head"><h3 data-t="analytics_history"></h3><div class="analytics-chart-controls"><div class="segments" role="group" data-t-aria-label="analytics_metric"><button type="button" class="active" data-analytics-metric="tokens" data-t="analytics_m_tokens"></button><button type="button" data-analytics-metric="cost" data-t="analytics_m_cost"></button><button type="button" data-analytics-metric="turns" data-t="analytics_m_turns"></button></div><label><span data-t="analytics_group"></span><select id="analytics-group"><option value="token_class" data-t="analytics_token_class"></option><option value="model" data-t="analytics_model"></option><option value="thread_kind" data-t="analytics_thread"></option><option value="origin" data-t="analytics_surface"></option><option value="harness" data-t="analytics_harness"></option><option value="effort" data-t="analytics_effort"></option></select></label></div></div>
+<p id="analytics-metric-summary" class="small muted hidden"></p>
 <div class="analytics-legend" id="analytics-legend"></div><div id="analytics-chart" aria-live="polite"></div><details id="analytics-daily-details"><summary data-t="analytics_daily_details"></summary><div id="analytics-day-list"></div></details>
 <details class="analytics-more" id="analytics-more"><summary data-t="analytics_more"></summary><div class="analytics-grid"><div><h3 data-t="analytics_sessions"></h3><div id="analytics-sessions"></div></div><div><h3 data-t="analytics_weeks"></h3><div id="analytics-weeks"></div></div></div>
 <div class="analytics-grid"><div><h3 data-t="analytics_requests"></h3><div id="analytics-requests"></div></div><div><h3 data-t="analytics_turns"></h3><div id="analytics-turns"></div></div></div>
 <div><h3 data-t="analytics_activity"></h3><p class="small muted" data-t="analytics_activity_scope"></p><p id="analytics-activity-coverage" class="small muted"></p><div id="analytics-activity"></div></div></details>
 <section id="token-efficiency" class="eff-section" aria-labelledby="eff-title"><div class="panel-top"><div><div class="eyebrow" data-t="eff_eyebrow"></div><h3 id="eff-title" data-t="eff_title"></h3><p class="small muted" data-t="eff_intro"></p><p id="eff-window" class="small muted"></p></div><div class="eff-controls"><label><span data-t="eff_top_n"></span><input id="eff-top-n" type="number" min="1" max="10000" value="50"></label><label><span data-t="eff_threshold"></span><input id="eff-threshold" type="number" min="1" value="200000"></label><button type="button" id="eff-refresh" data-t="eff_refresh"></button><button type="button" id="eff-export" data-t="eff_export"></button><button type="button" id="eff-copy" data-t="eff_copy"></button></div></div><p id="eff-zoom-note" class="notice hidden" data-t="eff_zoom"></p><details class="analytics-more" id="eff-more"><summary data-t="eff_more"></summary><div id="eff-cards" class="eff-grid"></div><div class="eff-scenario"><h3 data-t="eff_scenario_title"></h3><p class="small muted" data-t="eff_scenario_note"></p><div class="eff-controls"><label><span data-t="eff_population"></span><select id="eff-population"><option value="" data-t="eff_choose"></option><option value="large_context_input" data-t="eff_large"></option><option value="subagent_input" data-t="eff_subagent_population"></option></select></label><label><span data-t="eff_percent"></span><input id="eff-percent" type="number" min="0" max="100" step="1" value=""></label><button type="button" id="eff-calculate" data-t="eff_calculate"></button></div><p id="eff-scenario-result" class="small muted" aria-live="polite"></p></div></details></section>
 </section>
+<section id="activity-section" class="panel section hidden" aria-labelledby="activity-title"><div class="panel-top"><div><div class="eyebrow" data-t="act_e"></div><h2 id="activity-title" data-t="act_title"></h2><p class="small muted" data-t="act_p"></p><p id="activity-coverage" class="small muted"></p></div><div class="analytics-controls"><div class="segments" role="group" data-t-aria-label="act_window"><button type="button" data-act-days="7" data-t="analytics_7d"></button><button type="button" class="active" data-act-days="30" data-t="analytics_30d"></button><button type="button" data-act-days="all" data-t="act_all"></button></div><div class="segments" role="group" data-t-aria-label="act_mode"><button type="button" class="active" data-act-mode="plugins_skills" data-t="act_mode_plugins"></button><button type="button" data-act-mode="loc" data-t="act_mode_loc"></button></div></div></div><div class="act-kpis" id="activity-kpis"></div><div class="analytics-legend" id="activity-legend"></div><div id="activity-chart" aria-live="polite"></div><div class="act-tables" id="activity-tables"></div><p class="small muted" id="activity-notes"></p></section>
 <section id="prompts" class="panel section"><div class="panel-top"><div><div class="eyebrow" data-t="e4"></div><h2 data-t="p4_title"></h2><p class="small muted" data-t="p4_p"></p><p class="small muted" id="p4-priv"></p></div></div><div id="top-prompts"></div></section>
 <section id="limit-hits" class="panel section hidden"><div class="panel-top"><div><div class="eyebrow" data-t="lh_e"></div><h2 data-t="lh_title"></h2><p class="small muted" data-t="lh_p"></p><p class="small muted" data-t="lh_cover"></p><p class="small muted" data-t="lh_scope"></p></div></div><div id="limit-list"></div><div id="quota-calibration" class="hidden"><h3 class="qw-title" data-t="qc_title"></h3><p class="small muted" data-t="qc_p"></p><ul id="qc-list" class="small"></ul></div><div id="quota-windows" class="hidden"><details class="analytics-more" id="quota-windows-more"><summary><h3 class="qw-title" data-t="qw_title" style="display:inline"></h3></summary><p class="small muted" data-t="qw_p"></p><p class="small muted" data-t="qw_scope"></p><p class="small muted hidden" id="qw-inferred-note" data-t="qw_inferred_note"></p><div class="table-wrap"><table id="qw-table"></table></div><p class="small muted hidden" id="qw-note" data-t="qw_note"></p></details></div></section>
 <section id="cost-facts" class="panel section"><div class="panel-top"><div><div class="eyebrow" data-t="ins_e"></div><h2 data-t="ins_title"></h2><p class="small muted" data-t="ins_p"></p><p class="small muted" id="ins-period"></p></div><div class="segments" data-t-aria-label="ins_win"><button data-win="30d" class="active" data-t="ins_w30"></button><button data-win="all" data-t="ins_wall"></button></div></div><div id="ins-body" class="ins-grid"></div></section>
@@ -126,13 +132,13 @@ const fmt=n=>nf.format(n), dec=(x,d)=>x.toLocaleString(locale,{minimumFractionDi
 // sv: mdr/milj.; en: B/M/K (1000.0K becomes 1.0M).
 const short=n=>{if(LANG==='sv')return n>=1e9?dec(n/1e9,1)+' mdr':n>=1e6?dec(n/1e6,1)+' milj.':fmt(Math.round(n));for(let i=0;i<3;i++){const[u,s]=SUF[i],r=Math.round(n/u*10)/10;if(n>=u)return r>=1000&&i>0?dec(1,1)+SUF[i-1][1]:dec(r,1)+s}return fmt(Math.round(n))}, pct=x=>dec(x,1)+(LANG==='sv'?' %':'%'), label=v=>v===null||v===undefined||v===''?unknown:String(v), value=r=>FIELDS.reduce((n,k)=>n+(r.tokens[k]??0),0);
 const el=(tag,text,cls)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n};
-const state={win:'30d',gran:DATA.initial_granularity||'day',rank:'project_id',metric:'tokens',zoom:null,limit:10,workAll:false,hitsAll:false,cloudReference:'',analyticsDays:30,analyticsEnd:null};let selected=[];const LH=new Map;for(const h of DATA.limit_hits||[])if(h.prompt!=null&&!LH.has(h.prompt))LH.set(h.prompt,h);
+const state={win:'30d',gran:DATA.initial_granularity||'day',rank:'project_id',metric:'tokens',zoom:null,limit:10,workAll:false,hitsAll:false,cloudReference:'',analyticsDays:30,analyticsEnd:null,analyticsMetric:'tokens',actDays:'30',actMode:'plugins_skills'};let selected=[];const LH=new Map;for(const h of DATA.limit_hits||[])if(h.prompt!=null&&!LH.has(h.prompt))LH.set(h.prompt,h);
 const QS=DATA.quota_shares||{},PR=DATA.prompt_requests||{},partialTurn=(id,n)=>Object.prototype.hasOwnProperty.call(PR,id)&&n<PR[id],qsAgent=h=>h==='claude'?'Claude':TOOLS[h]||label(h),qsWin=(m,h)=>t(m===300?'qs_w_5h':m===10080?'qs_w_week':'qs_w_other',{n:m,agent:qsAgent(h)}),qf=x=>Math.floor(x+1e-6),qc=x=>Math.ceil(x-1e-6),qsBounded=s=>s.label==='range'||(s.label==='estimate'&&s.lower!=null&&s.upper!=null&&qc(s.upper)-qf(s.lower)>=1),qsBare=s=>{const l=qf(s.lower);if(s.upper==null)return t('qs_atleast',{n:l});const u=qc(s.upper),r=s.upper<1-1e-6?t('qw_lt1'):l===u?t('qw_pct',{n:u}):l<1?t('qs_rng_lt1',{up:u}):t('qs_rng',{lo:l,up:u}),n=Math.round(s.percent);return s.label==='estimate'&&s.percent!=null&&n>=1&&u-l>=1?t('qs_pt_short',{n,r}):r},qsPlain=s=>{const l=qf(s.lower);if(s.upper==null)return t('qs_pl_atleast',{n:l});const u=qc(s.upper),r=s.upper<1-1e-6?t('qs_pl_lt1'):l===u?t('qw_pct',{n:u}):l<1?t('qs_pl_max',{up:u}):t('qs_pl_range',{lo:l,up:u}),n=Math.round(s.percent);return s.label==='estimate'&&s.percent!=null&&n>=1&&u-l>=1?t('qs_pl_pt',{n,r}):r},qsText=(s,whole)=>{const w=qsWin(s.minutes,s.harness)+(whole?' '+t('qs_whole'):''),est=s.label==='estimate';if(s.label==='auto-calibrated'&&s.unfit)return t('qs_auto_unfit');if(s.label==='unknown'||(s.percent==null&&s.label!=='range'))return t('qs_na',{w});if(qsBounded(s)){if(s.upper==null&&qf(s.lower)<1)return t('qs_na',{w});return t('qs_range',{r:qsPlain(s),w,sh:s.shared_with?t('qs_with',{n:s.shared_with}):''})}const n=Math.round(s.percent);if(s.label==='auto-calibrated'){const src=[s.hits?t(s.hits===1?'qs_ev_hit1':'qs_ev_hits',{n:s.hits}):'',s.readings?t(s.readings===1?'qs_ev_read1':'qs_ev_reads',{n:s.readings}):''].filter(Boolean).join(t('qs_ev_and'));if(s.lower_bound){const f=Math.floor(s.percent);return f>=1?t('qs_auto_lb',{n:f,w,src}):t('qs_auto_unknown',{w,src})}return n<1?t('qs_auto_lt1',{w,src}):t('qs_auto',{n,w,src})}if(s.label==='calibrated'){if(s.lower_bound){const f=Math.floor(s.percent);return f>=1?t('qs_cal_lb',{n:f,w}):t('qs_cal_unknown',{w})}return n<1?t('qs_lt1_cal',{w}):t('qs_cal',{n,w})}return n<1?t(est?'qs_lt1_est':'qs_lt1',{w}):t(est?'qs_est':'qs_obs',{n,w})};
 const limitName=h=>h.window_minutes===300?t('lh_5h'):h.window_minutes===10080?t('lh_week'):t('lh_other',{name:h.reached||'?'}),limitBadge=h=>h.window_minutes===300?t('lh_badge_5h'):h.window_minutes===10080?t('lh_badge_week'):t('lh_badge_other',{name:h.reached||'?'});
 const filterKeys=['harness','project_id','model','effort','provider','session','agent','thread_kind','plan'];
 // Stable public ids are deliberately separate from historical DOM ids. Mark original
 // positions (including nested children) before any mutation; restore parents first.
-const sectionIds={answer:'answer',glance:'glance',glossary:'glossary',kpis:'kpis',analytics:'analytics',efficiency:'token-efficiency',turns:'prompts',limits:'limit-hits','quota-windows':'quota-windows',subscriptions:'subscriptions',facts:'cost-facts','cache-spend':'cache-spend','plan-facts':'plan-facts',usage:'usage',work:'work',energy:'energy',environment:'environment',charts:'charts',cache:'cache-section',sessions:'sessions',coverage:'coverage'};
+const sectionIds={answer:'answer',glance:'glance',glossary:'glossary',kpis:'kpis',analytics:'analytics',efficiency:'token-efficiency',activity:'activity-section',turns:'prompts',limits:'limit-hits','quota-windows':'quota-windows',subscriptions:'subscriptions',facts:'cost-facts','cache-spend':'cache-spend','plan-facts':'plan-facts',usage:'usage',work:'work',energy:'energy',environment:'environment',charts:'charts',cache:'cache-section',sessions:'sessions',coverage:'coverage'};
 const sectionHomes=new Map(Object.entries(sectionIds).map(([key,id])=>{const node=$(id),home=document.createComment('view:'+key);node.before(home);return[key,{node,home}]}));
 function syncSubscriptionsNav(){
   const present=!!document.getElementById('subscriptions');
@@ -225,7 +231,7 @@ function sortSubscriptionScopes(scopes){return [...scopes].sort((a,b)=>{
 function partitionSubscriptionScopes(scopes){
   const codex=scopes.filter(scope=>scope.harness==='codex'),latest=codex.reduce((max,scope)=>Math.max(max,subscriptionScopeStamp(scope)),-Infinity);
   const primaryCodex=new Set(latest===-Infinity?[]:codex.filter(scope=>subscriptionScopeStamp(scope)===latest));
-  return {primary:[...sortSubscriptionScopes(codex.filter(scope=>primaryCodex.has(scope))),...scopes.filter(scope=>scope.harness==='claude')],other:sortSubscriptionScopes(codex.filter(scope=>!primaryCodex.has(scope)))};
+  return {primary:[...sortSubscriptionScopes(codex.filter(scope=>primaryCodex.has(scope))),...scopes.filter(scope=>scope.harness==='claude'||scope.harness==='antigravity')],other:sortSubscriptionScopes(codex.filter(scope=>!primaryCodex.has(scope)))};
 }
 function quotaCountdown(ms){
   if(ms<=0)return t('sub_expired');
@@ -267,7 +273,7 @@ function renderSubscriptionWindow(row,scope,now){
 function renderSubscriptionScope(scope,now,codexLabel){
   const card=el('article',undefined,'quota-scope');card.dataset.scope=JSON.stringify([scope.harness,scope.account,scope.plan_type]);
   if(codexLabel)card.append(el('p',codexLabel,'quota-scope-kicker'));
-  const heading=el('h3',scope.harness==='claude'?'Claude Code':'Codex'),meta=el('p',undefined,'quota-scope-meta');
+  const heading=el('h3',TOOLS[scope.harness]||label(scope.harness)),meta=el('p',undefined,'quota-scope-meta');
   const limit=scope.account?quotaLimitLabel(scope.account):null,plan=scope.plan_type?subscriptionPlanName(scope.plan_type):t('plan_unknown'),planText=el('span',plan);if(scope.plan_type)planText.title=planRaw(scope.plan_type);
   if(scope.latestObservedAt)meta.append(t('sub_latest_observed',{at:quotaDate(scope.latestObservedAt)}),' · ');
   else if(scope.harness==='codex')meta.append(el('span',t('sub_undated'),'quota-stale'),' · ');
@@ -279,9 +285,88 @@ function renderSubscriptionScope(scope,now,codexLabel){
 // Readings older than a day are not the answer (TOKEN-188): the section then moves below the work sections, marked stale.
 const QUOTA_STALE_SECTION_MS=24*60*60*1000;
 function placeSubscriptions(rows,now=Date.now()){const sec=$('subscriptions'),main=sec&&sec.parentNode;if(!sec)return;const fresh=rows.some(r=>r.observed_at&&now-Date.parse(r.observed_at)<=QUOTA_STALE_SECTION_MS);/* a saved view keeps the section where it put it (or in the stash): only the freshness styling below applies then */if(main.tagName==='MAIN'){const cov=$('coverage'),anchor=fresh?$('answer').nextSibling:cov.parentNode===main?cov:$('view-sections').nextSibling;/* a saved view can move coverage out of main: then the stale section goes after the chosen sections */if(anchor&&anchor.parentNode===main&&sec.nextSibling!==anchor&&anchor!==sec)main.insertBefore(sec,anchor)}sec.classList.toggle('quota-stale-section',!fresh);const h=$('subscriptions-title');if(h){if(fresh)h.removeAttribute('data-stale');else h.dataset.stale=t('sub_section_stale')}}
+function renderAntigravityBuckets(){
+  const host=$('antigravity-buckets'),ag=DATA.antigravity_buckets;if(!host)return false;
+  host.replaceChildren();
+  const getW=(key,wk)=>(ag&&ag[wk]&&ag[wk][key])||(ag&&ag[key]&&ag[key][wk])||{};
+  const has=!!(ag&&['gemini','third_party'].some(k=>['5h','7d'].some(wk=>{const w=getW(k,wk);return (w.requests||0)>0||!!w.latest_reset_at})));
+  host.classList.toggle('hidden',!has);
+  if(!has)return false;
+  host.append(el('h3',t('agb_title')),el('p',t('agb_intro'),'small muted'));
+  const grid=el('div',undefined,'agb-grid');
+  const fmtCost=(c,comp)=>c==null?'n/a':(comp===false?'≥':'')+'$'+dec(c,2);
+  for(const [key,titleKey] of [['gemini','agb_gemini'],['third_party','agb_third_party']]){
+    const card=el('article',undefined,'agb-card');
+    card.dataset.bucket=key;
+    card.append(el('h4',t(titleKey)));
+    for(const [wk,wTitle] of [['5h','agb_5h'],['7d','agb_7d']]){
+      const w=getW(key,wk),row=el('div',undefined,'agb-row');
+      row.append(el('span',t(wTitle)),el('strong',t('agb_row',{req:fmt(w.requests||0),tok:short(w.total_tokens||0),cost:fmtCost(w.cost,w.cost_complete)})));
+      card.append(row);
+      if(w.latest_reset_at)card.append(el('p',t('agb_reset',{at:quotaDate(w.latest_reset_at)}),'small muted'));
+    }
+    grid.append(card);
+  }
+  host.append(grid,el('p',t('agb_note'),'small muted'));
+  return true;
+}
+function renderQuotaHistory(){
+  const host=$('quota-history'),qh=DATA.quota_history;if(!host)return false;
+  host.replaceChildren();
+  const five=(qh&&Array.isArray(qh.five_hour))?qh.five_hour:[],week=(qh&&Array.isArray(qh.weekly))?qh.weekly:[];
+  const has=five.length>0||week.length>0;
+  host.classList.toggle('hidden',!has);
+  if(!has)return false;
+  host.append(el('h3',t('qh_title')),el('p',t('qh_intro'),'small muted'));
+  const grid=el('div',undefined,'qh-grid');
+  const fmtCost=(c,comp)=>c==null?'n/a':(comp===false?'≥':'')+'$'+dec(c,2);
+  const when=iso=>iso?iso.slice(0,16).replace('T',' ')+' UTC':'—';
+  const renderCol=(titleKey,list,kind)=>{
+    const col=el('div',undefined,'qh-col');col.dataset.qhKind=kind;
+    col.append(el('h4',t(titleKey)));
+    if(!list.length){col.append(el('p',t('qh_empty'),'small muted'));return col}
+    for(const w of list){
+      const item=el('article',undefined,'qh-item'),head=el('div',undefined,'qh-head');
+      const who=(TOOLS[w.harness]||label(w.harness))+(w.plan_type&&w.plan_type!=='unknown'?' · '+subscriptionPlanName(w.plan_type):'')+(w.account?' · '+quotaLimitLabel(w.account):'');
+      const st=w.status||'completed';
+      head.append(el('strong',who),el('span',t('qh_status_'+st)||st,'qh-status '+st));
+      const peak=w.peak_used_percent==null?(st==='rejected_hit'?t('qh_status_rejected_hit'):'—'):t('qw_pct',{n:Math.round(w.peak_used_percent)});
+      const meta=el('div',when(w.resets_at)+' · '+t('qh_col_peak')+': '+peak+' · '+short(w.total_tokens||0)+' '+t('tok_unit')+' · '+fmtCost(w.cost,w.cost_complete),'small muted');
+      item.append(head,meta);
+      const det=el('details',undefined,'qh-details');det.append(el('summary',t('qh_details')));
+      const ul=el('ul');
+      if(w.cache_read_share!=null)ul.append(el('li',t('qh_cache_share',{pct:pct(w.cache_read_share*100)})));
+      const feats=w.by_feature||{};
+      const featParts=[];
+      for(const fk of ['main','subagents','code_review']){
+        const fv=feats[fk],ftok=fv?(fv.total_tokens??fv.tokens??0):0;
+        if(fv&&((fv.requests||0)>0||ftok>0))featParts.push((t('qh_feat_'+fk)||fk)+': '+fmt(fv.requests||0)+' · '+short(ftok)+' · '+fmtCost(fv.cost,fv.cost_complete));
+      }
+      if(featParts.length)ul.append(el('li',t('qh_features')+': '+featParts.join(' | ')));
+      const surfs=w.by_surface||{};
+      const surfParts=Object.entries(surfs).filter(([,v])=>v&&((typeof v==='number'&&v>0)||(typeof v==='object'&&((v.requests||0)>0||((v.total_tokens??v.tokens)||0)>0)))).map(([k,v])=>{
+        const name=t('usage_client_'+k)||k,stok=typeof v==='object'?((v.total_tokens??v.tokens)||0):0;
+        return typeof v==='number'?name+': '+fmt(v):name+': '+fmt(v.requests||0)+' · '+short(stok);
+      });
+      if(surfParts.length)ul.append(el('li',t('qh_surfaces')+': '+surfParts.join(' | ')));
+      const threads=w.top_threads||[];
+      if(threads.length){
+        const tp=threads.map(th=>(loc(th.session)||th.session||'—')+(th.project?' ('+loc(th.project)+')':'')+' '+short((th.total_tokens??th.tokens)||0)+' '+fmtCost(th.cost,th.cost_complete));
+        ul.append(el('li',t('qh_threads')+': '+tp.join(' · ')));
+      }
+      if(ul.children.length){det.append(ul);item.append(det)}
+      col.append(item);
+    }
+    return col;
+  };
+  grid.append(renderCol('qh_5h',five,'5h'),renderCol('qh_7d',week,'7d'));
+  host.append(grid);
+  return true;
+}
 function renderSubscriptions(){
   const box=$('subscriptions-body');if(!box)return;const historyOpen=box.querySelector('.quota-history')?.open===true;box.replaceChildren();const rows=quotaRows();placeSubscriptions(rows);
-  if(!rows.length){const empty=el('div',undefined,'empty quota-status-empty');empty.append(el('strong',t('sub_empty')),el('span',t('sub_empty_p')));box.append(empty);updateQuotaCountdowns();return}
+  const hasAg=renderAntigravityBuckets(),hasQh=renderQuotaHistory();
+  if(!rows.length){if(!hasAg&&!hasQh){const empty=el('div',undefined,'empty quota-status-empty');empty.append(el('strong',t('sub_empty')),el('span',t('sub_empty_p')));box.append(empty)}updateQuotaCountdowns();return}
   const {primary,other}=partitionSubscriptionScopes(subscriptionScopes(rows)),now=Date.now(),codexPrimary=primary.filter(scope=>scope.harness==='codex'),hasCodex=rows.some(row=>row.harness==='codex');
   box.append(el('p',t('sub_identity_note'),'small muted quota-identity-note'));
   if(hasCodex&&!codexPrimary.length)box.append(el('p',t('sub_no_dated_codex'),'notice quota-no-dated'));
@@ -409,6 +494,7 @@ $('analytics-prev').disabled = !end || !dates.some(date => date < start && (!ear
 $('analytics-next').setAttribute('aria-label', t('analytics_next'));
 $('analytics-prev').setAttribute('aria-label', t('analytics_prev'));
 queryAll('[data-analytics-days]').forEach(button => {const active = Number(button.dataset.analyticsDays) === days; button.classList.toggle('active', active); button.setAttribute('aria-pressed', String(active));});
+queryAll('[data-analytics-metric]').forEach(button => {const active = button.dataset.analyticsMetric === state.analyticsMetric; button.classList.toggle('active', active); button.setAttribute('aria-pressed', String(active));});
 const now = analyticsEfficiency(current);
 const before = analyticsEfficiency(prior);
 const cards = $('analytics-kpis');
@@ -432,7 +518,12 @@ addCard(t('analytics_per_request'), now.tokensPerRequest === null ? unknown : lo
 addCard(t('analytics_per_turn'), now.tokensPerTurn === null ? unknown : lowerBound + short(now.tokensPerTurn), t('analytics_turn_denominator', {n: fmt(now.linkedTurns)}) + ' · ' + comparison(now.tokensPerTurn, before.tokensPerTurn));
 addCard(t('analytics_cache'), now.cacheReuse === null ? unknown : pct(now.cacheReuse * 100), t('analytics_cache_def') + ' · ' + comparison(now.cacheReuse, before.cacheReuse));
 addCard(t('analytics_completeness'), t(now.complete ? 'analytics_complete' : 'analytics_partial'), t('analytics_coverage', {incomplete: fmt(now.incomplete), ambiguous: fmt(now.ambiguous)}));
-renderAnalyticsChart(current, $('analytics-group').value, start, end);
+if (state.analyticsMetric === 'tokens') {
+  $('analytics-metric-summary').classList.add('hidden');
+  renderAnalyticsChart(current, $('analytics-group').value, start, end);
+} else {
+  renderAnalyticsMetricChart(current, $('analytics-group').value, state.analyticsMetric, start, end);
+}
 renderAnalyticsSessions(current);
 renderAnalyticsWeeks(current);
 renderAnalyticsTimelines(current, start, end);
@@ -614,6 +705,191 @@ detailHost.append(details);
 const chartWrap = el('div', undefined, 'analytics-chart');
 chartWrap.append(svg);
 host.append(chartWrap, el('p', t('analytics_group_note', {dimension: ({token_class: t('analytics_token_class'), model: t('analytics_model'), thread_kind: t('analytics_thread'), origin: t('analytics_surface'), harness: t('analytics_harness'), effort: t('analytics_effort')})[dimension]}), 'analytics-meta'), el('p', t('analytics_gaps'), 'analytics-meta'));
+}
+function renderAnalyticsMetricChart(rows, dimension, metric, start, end) {
+  const host = $('analytics-chart'), legend = $('analytics-legend'), detailHost = $('analytics-day-list'), sumNode = $('analytics-metric-summary');
+  host.replaceChildren(); legend.replaceChildren(); detailHost.replaceChildren();
+  const dim = dimension === 'token_class' ? 'model' : dimension;
+  const clean = rows.filter(r => !r.id_synthetic);
+  const turnKey = r => r.prompt != null ? 'p:' + r.prompt : (r.turn_id ? 't:' + r.session + '\x1f' + r.turn_id : null);
+  const allTurns = new Set(), priced = clean.filter(r => r.cost != null), totalCost = priced.reduce((s, r) => s + r.cost, 0);
+  const totalTok = clean.reduce((s, r) => s + value(r), 0), costLb = priced.length < clean.length || clean.some(r => !r.complete);
+  for (const r of clean) { const k = turnKey(r); if (k) allTurns.add(k); }
+  const nTurns = allTurns.size;
+  const costText = priced.length ? (costLb ? '≥' : '') + '$' + dec(totalCost, 2) : 'n/a';
+  const costPerTurn = nTurns && priced.length ? (costLb ? '≥' : '') + '$' + dec(totalCost / nTurns, 2) : 'n/a';
+  const tokPerTurn = nTurns ? short(totalTok / nTurns) : unknown;
+  sumNode.classList.remove('hidden');
+  sumNode.textContent = metric === 'turns'
+    ? t('analytics_turns_summary', {turns: fmt(nTurns), requests: fmt(clean.length), tok_per_turn: tokPerTurn, cost_per_turn: costPerTurn})
+    : t('analytics_cost_summary', {cost: costText, priced: fmt(priced.length), requests: fmt(clean.length), cost_per_turn: costPerTurn});
+  const byDate = new Map();
+  for (const r of clean) {
+    let dm = byDate.get(r.date);
+    if (!dm) { dm = {groups: new Map(), requests: 0, turns: new Set(), cost: 0}; byDate.set(r.date, dm); }
+    dm.requests++;
+    const tk = turnKey(r); if (tk) dm.turns.add(tk);
+    const gname = dim === 'harness' ? (TOOLS[r.harness] || label(r.harness)) : label(r[dim]);
+    let g = dm.groups.get(gname);
+    if (!g) { g = {name: gname, cost: 0, requests: 0, turns: new Set()}; dm.groups.set(gname, g); }
+    g.requests++;
+    if (r.cost != null) { g.cost += r.cost; dm.cost += r.cost; }
+    if (tk) g.turns.add(tk);
+  }
+  const series = [];
+  if (start && end) for (let ms = Date.parse(start + 'T00:00:00Z'); ms <= Date.parse(end + 'T00:00:00Z'); ms += 86400000) {
+    const date = new Date(ms).toISOString().slice(0, 10), dm = byDate.get(date);
+    if (!dm) { series.push({date, groups: [], total: 0, requests: 0}); continue; }
+    const items = [...dm.groups.values()].map(g => ({name: g.name, total: metric === 'turns' ? (g.turns.size || g.requests) : g.cost, requests: g.requests})).filter(g => g.total > 0).sort((a, b) => b.total - a.total || a.name.localeCompare(b.name));
+    series.push({date, groups: items, total: items.reduce((s, g) => s + g.total, 0), requests: dm.requests});
+  }
+  if (!series.length) { host.append(el('div', t('analytics_empty'), 'analytics-empty')); $('analytics-daily-details').classList.add('hidden'); return; }
+  $('analytics-daily-details').classList.remove('hidden');
+  const totals = new Map();
+  for (const day of series) for (const g of day.groups) totals.set(g.name, (totals.get(g.name) || 0) + g.total);
+  const sortedNames = [...totals].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const visibleNames = sortedNames.slice(0, 6).map(([name]) => name);
+  const includeOther = sortedNames.length > visibleNames.length, otherKey = Symbol('other');
+  const colorList = ['#8872c8', '#67aaa0', '#dfb65d', '#d98963', '#537a67', '#aa8d63', '#778ba8'];
+  const colors = new Map(visibleNames.map((name, i) => [name, colorList[i % colorList.length]]));
+  if (includeOther) colors.set(otherKey, '#a8aaa3');
+  const grand = sortedNames.reduce((s, [, a]) => s + a, 0);
+  const fmtVal = v => metric === 'cost' ? '$' + dec(v, 2) : fmt(Math.round(v)) + ' ' + t('analytics_turns_unit');
+  for (const [name, amount] of sortedNames.slice(0, 6)) {
+    const item = el('span'), sw = el('i'); sw.style.background = colors.get(name);
+    item.append(sw, el('span', name + ' · ' + fmtVal(amount) + ' · ' + (grand ? pct(amount / grand * 100) : '—')));
+    legend.append(item);
+  }
+  if (includeOther) {
+    const amount = sortedNames.slice(6).reduce((s, [, v]) => s + v, 0), item = el('span'), sw = el('i'); sw.style.background = colors.get(otherKey);
+    item.append(sw, el('span', t('analytics_other') + ' · ' + fmtVal(amount) + ' · ' + (grand ? pct(amount / grand * 100) : '—')));
+    legend.append(item);
+  }
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 960 270'); svg.setAttribute('role', 'img'); svg.setAttribute('aria-label', t('analytics_chart_aria'));
+  const make = (tag, attrs, text) => { const n = document.createElementNS('http://www.w3.org/2000/svg', tag); for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v); if (text !== undefined) n.textContent = text; svg.append(n); return n; };
+  const max = Math.max(metric === 'cost' ? 0.01 : 1, ...series.map(d => d.total));
+  const left = 72, top = 18, height = 190, width = 850, slot = width / series.length;
+  for (let i = 0; i <= 4; i++) {
+    const a = max * i / 4, y = top + height - height * i / 4;
+    make('line', {x1: left, y1: y, x2: left + width, y2: y, stroke: '#e8e9e1'});
+    make('text', {x: left - 8, y: y + 4, 'text-anchor': 'end'}, metric === 'cost' ? '$' + dec(a, 2) : fmt(Math.round(a)));
+  }
+  series.forEach((day, index) => {
+    const grouped = new Map();
+    for (const g of day.groups) { const k = visibleNames.includes(g.name) ? g.name : otherKey; grouped.set(k, (grouped.get(k) || 0) + g.total); }
+    const bw = Math.min(34, slot * 0.62); let y = top + height;
+    for (const k of [...colors.keys()]) {
+      const a = grouped.get(k) || 0, bh = a / max * height; if (!bh) continue;
+      y -= bh; make('rect', {x: left + index * slot + (slot - bw) / 2, y, width: bw, height: bh, fill: colors.get(k), rx: 2});
+    }
+    if (index % Math.max(1, Math.ceil(series.length / 12)) === 0 || index === series.length - 1) make('text', {x: left + index * slot + slot / 2, y: top + height + 22, 'text-anchor': 'middle'}, day.date.slice(5));
+    const details = el('details', undefined, 'analytics-day');
+    const summaryText = metric === 'turns' ? t('analytics_turns_day_summary', {date: day.date, total: fmt(Math.round(day.total)), requests: fmt(day.requests)}) : t('analytics_cost_day_summary', {date: day.date, total: '$' + dec(day.total, 2), requests: fmt(day.requests)});
+    details.append(el('summary', summaryText), el('p', day.groups.map(g => g.name + ': ' + fmtVal(g.total)).join(' · '), 'analytics-meta'));
+    detailHost.append(details);
+  });
+  const chartWrap = el('div', undefined, 'analytics-chart'); chartWrap.append(svg);
+  host.append(chartWrap, el('p', t('analytics_gaps'), 'analytics-meta'));
+}
+function renderActivity() {
+  const sec = $('activity-section'), A = DATA.activity; if (!sec) return;
+  const totals = A && A.totals;
+  const has = !!(A && totals && ((totals.tool_calls || 0) > 0 || (totals.plugin_calls || 0) > 0 || (totals.skill_calls || 0) > 0 || (totals.lines_added || 0) > 0 || (totals.lines_removed || 0) > 0 || (totals.edits || 0) > 0 || (A.buckets && A.buckets.length)));
+  sec.classList.toggle('hidden', !has);
+  if (!has) return;
+  queryAll('[data-act-days]').forEach(b => { const on = b.dataset.actDays === state.actDays; b.classList.toggle('active', on); b.setAttribute('aria-pressed', String(on)); });
+  queryAll('[data-act-mode]').forEach(b => { const on = b.dataset.actMode === state.actMode; b.classList.toggle('active', on); b.setAttribute('aria-pressed', String(on)); });
+  const cov = A.coverage || {};
+  $('activity-coverage').textContent = t('act_cov', {
+    read: fmt(cov.turns_read || 0), total: fmt(cov.turns_total || 0),
+    sampled: cov.turns_sampled && cov.turns_sampled < (cov.turns_total || 0) ? t('act_cov_sampled', {n: fmt(cov.turns_sampled)}) : '',
+    unreadable: cov.unreadable_turns ? t('act_cov_unreadable', {n: fmt(cov.unreadable_turns)}) : '',
+    partial: totals.lines_partial ? t('act_cov_partial') : '',
+  });
+  const kpis = $('activity-kpis'); kpis.replaceChildren();
+  const addKpi = (title, val, sub) => { const c = el('div', undefined, 'act-kpi'); c.append(el('span', title), el('strong', val), el('small', sub)); kpis.append(c); };
+  const addLines = totals.lines_added || 0, remLines = totals.lines_removed || 0, netLines = totals.net_lines ?? (addLines - remLines);
+  const netStr = (netLines > 0 ? '+' : netLines < 0 ? '−' : '') + fmt(Math.abs(netLines));
+  addKpi(t('act_kpi_plugins'), fmt(totals.plugin_calls || 0), t('act_distinct', {n: fmt((A.plugins || []).length)}));
+  addKpi(t('act_kpi_skills'), fmt(totals.skill_calls || 0), t('act_distinct', {n: fmt((A.skills || []).length)}));
+  addKpi(t('act_kpi_loc'), (totals.lines_partial ? '≥ ' : '') + '+' + fmt(addLines) + ' / −' + fmt(remLines), t('act_edits_meta', {net: netStr, edits: fmt(totals.edits || 0)}));
+  addKpi(t('act_kpi_tploc'), totals.tokens_per_loc != null ? short(totals.tokens_per_loc) : unknown, totals.cost_per_loc != null ? t('act_cost_per_loc', {cost: '$' + dec(totals.cost_per_loc, 4)}) : '—');
+  const legend = $('activity-legend'), chartHost = $('activity-chart');
+  legend.replaceChildren(); chartHost.replaceChildren();
+  let buckets = (A.buckets || []).slice().sort((a, b) => String(a.bucket).localeCompare(String(b.bucket)));
+  if (state.actDays !== 'all' && buckets.length) {
+    const nDays = Number(state.actDays) || 30;
+    const endDate = buckets[buckets.length - 1].bucket;
+    if (/^\d{4}-\d{2}-\d{2}$/.test(endDate)) {
+      const startDate = new Date(Date.parse(endDate + 'T00:00:00Z') - (nDays - 1) * 86400000).toISOString().slice(0, 10);
+      buckets = buckets.filter(b => b.bucket >= startDate);
+    } else buckets = buckets.slice(-nDays);
+  }
+  const seriesDef = state.actMode === 'loc'
+    ? [{key: 'lines_added', color: '#386451', label: t('act_leg_added')}, {key: 'lines_removed', color: '#d98963', label: t('act_leg_removed')}]
+    : [{key: 'plugin_calls', color: '#8872c8', label: t('act_leg_plugins')}, {key: 'skill_calls', color: '#67aaa0', label: t('act_leg_skills')}];
+  if (!buckets.length) {
+    chartHost.append(el('p', t('act_no_buckets'), 'analytics-empty'));
+  } else {
+    for (const s of seriesDef) {
+      const sum = buckets.reduce((n, b) => n + (b[s.key] || 0), 0), item = el('span'), sw = el('i');
+      sw.style.background = s.color; item.append(sw, el('span', s.label + ' · ' + fmt(sum))); legend.append(item);
+    }
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 960 220'); svg.setAttribute('role', 'img'); svg.setAttribute('aria-label', t('act_title'));
+    const make = (tag, attrs, text) => { const n = document.createElementNS('http://www.w3.org/2000/svg', tag); for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v); if (text !== undefined) n.textContent = text; svg.append(n); return n; };
+    const max = Math.max(1, ...buckets.map(b => seriesDef.reduce((n, s) => n + (b[s.key] || 0), 0)));
+    const left = 64, top = 14, height = 160, width = 860, slot = width / buckets.length;
+    for (let i = 0; i <= 4; i++) {
+      const y = top + height - height * i / 4;
+      make('line', {x1: left, y1: y, x2: left + width, y2: y, stroke: '#e8e9e1'});
+      make('text', {x: left - 8, y: y + 4, 'text-anchor': 'end'}, fmt(Math.round(max * i / 4)));
+    }
+    buckets.forEach((b, idx) => {
+      const bw = Math.min(34, slot * 0.62); let y = top + height;
+      for (const s of seriesDef) {
+        const v = b[s.key] || 0, bh = v / max * height; if (!bh) continue;
+        y -= bh; make('rect', {x: left + idx * slot + (slot - bw) / 2, y, width: bw, height: bh, fill: s.color, rx: 2});
+      }
+      if (idx % Math.max(1, Math.ceil(buckets.length / 10)) === 0 || idx === buckets.length - 1) make('text', {x: left + idx * slot + slot / 2, y: top + height + 20, 'text-anchor': 'middle'}, String(b.bucket).slice(5));
+    });
+    const wrap = el('div', undefined, 'analytics-chart'); wrap.append(svg); chartHost.append(wrap);
+  }
+  const tablesHost = $('activity-tables'); tablesHost.replaceChildren();
+  const fmtCost = (c, comp) => c == null ? 'n/a' : (comp === false ? '≥' : '') + '$' + dec(c, 2);
+  const addRankedTable = (titleKey, list, kind) => {
+    if (!list || !list.length) return;
+    const card = el('article', undefined, 'act-table-card'); card.dataset.actTable = kind;
+    card.append(el('h3', t(titleKey)));
+    const wrap = el('div', undefined, 'table-wrap'), table = el('table'), head = el('tr');
+    for (const k of ['act_col_name', 'act_col_calls', 'act_col_turns', 'act_col_tokens', 'act_col_cost', 'act_col_harnesses']) head.append(el('th', t(k)));
+    table.append(head);
+    for (const item of list.slice(0, 15)) {
+      const tr = el('tr');
+      const hs = (item.harnesses || []).map(h => TOOLS[h] || label(h)).join(', ');
+      [item.name, fmt(item.calls || 0), fmt(item.turns || 0), short(item.tokens || 0), fmtCost(item.cost, item.cost_complete), hs || '—'].forEach(v => tr.append(el('td', v)));
+      table.append(tr);
+    }
+    wrap.append(table); card.append(wrap); tablesHost.append(card);
+  };
+  addRankedTable('act_tbl_plugins', A.plugins, 'plugins');
+  addRankedTable('act_tbl_skills', A.skills, 'skills');
+  addRankedTable('act_tbl_tools', A.tools, 'tools');
+  if (A.loc_by_harness && A.loc_by_harness.length) {
+    const card = el('article', undefined, 'act-table-card'); card.dataset.actTable = 'loc';
+    card.append(el('h3', t('act_tbl_loc')));
+    const wrap = el('div', undefined, 'table-wrap'), table = el('table'), head = el('tr');
+    for (const k of ['act_col_harnesses', 'act_col_added', 'act_col_removed', 'act_col_net', 'act_col_edits', 'act_col_tploc', 'act_col_cploc']) head.append(el('th', t(k)));
+    table.append(head);
+    for (const row of A.loc_by_harness) {
+      const tr = el('tr'), net = row.net_lines ?? ((row.lines_added || 0) - (row.lines_removed || 0));
+      [TOOLS[row.harness] || label(row.harness), '+' + fmt(row.lines_added || 0), '−' + fmt(row.lines_removed || 0), (net > 0 ? '+' : net < 0 ? '−' : '') + fmt(Math.abs(net)), fmt(row.edits || 0), row.tokens_per_loc != null ? short(row.tokens_per_loc) : unknown, row.cost_per_loc != null ? '$' + dec(row.cost_per_loc, 4) : 'n/a'].forEach(v => tr.append(el('td', v)));
+      table.append(tr);
+    }
+    wrap.append(table); card.append(wrap); tablesHost.append(card);
+  }
+  $('activity-notes').textContent = t('act_disclaimer');
 }
 function analyticsTokenAmount(amount, complete) { return (complete ? '' : '≥ ') + fmt(amount); }
 function renderAnalyticsSessions(rows) {
@@ -894,13 +1170,16 @@ function populateFilters(keep){for(const key of filterKeys){const select=$(key);
 for(const key of filterKeys)$(key).addEventListener('change',()=>{state.analyticsEnd=null;state.limit=10;render()});
 // Known selections follow their row through localization. Missing saved values stay
 // explicit options (zero matches), and an explicitly cleared filter stays cleared.
-function setLang(l,persist){const keep=ALL&&Object.fromEntries(filterKeys.map(k=>{const value=$(k).value;return[k,{value,index:value?ALL.findIndex(r=>label(r[k])===value):-1}]}));LANG=l;locale=l==='sv'?'sv-SE':'en-US';nf=new Intl.NumberFormat(locale);unknown=t('unknown');applyStatic();ALL=expand(DATA);populateFilters(keep);if(!keep)applyDefaultFilters();renderCoverage();renderGlossary();render();renderInsights();renderCacheSpend();renderSubscriptions();if(persist)store.set(l)}
+function setLang(l,persist){const keep=ALL&&Object.fromEntries(filterKeys.map(k=>{const value=$(k).value;return[k,{value,index:value?ALL.findIndex(r=>label(r[k])===value):-1}]}));LANG=l;locale=l==='sv'?'sv-SE':'en-US';nf=new Intl.NumberFormat(locale);unknown=t('unknown');applyStatic();ALL=expand(DATA);populateFilters(keep);if(!keep)applyDefaultFilters();renderCoverage();renderGlossary();render();renderActivity();renderInsights();renderCacheSpend();renderSubscriptions();if(persist)store.set(l)}
 queryAll('button[data-lang]').forEach(b=>b.onclick=()=>setLang(b.dataset.lang,true));
 queryAll('[data-view]').forEach(button=>button.onclick=()=>setView(button.dataset.view));
 addEventListener('hashchange',()=>{const target=location.hash.slice(1);setView(target==='subscriptions'?'subscriptions':'overview',false);if(target!=='subscriptions')document.getElementById(target)?.scrollIntoView({block:'start'})});
 setInterval(()=>updateQuotaCountdowns(),1000);
 for(const key of ['from','to','search','account'])$(key).addEventListener('input',()=>{state.analyticsEnd=null;state.limit=10;state.zoom=null;render()});$('reset').onclick=reset;
 queryAll('[data-analytics-days]').forEach(button=>button.onclick=()=>{state.analyticsDays=Number(button.dataset.analyticsDays);state.analyticsEnd=null;render()});
+queryAll('[data-analytics-metric]').forEach(button=>button.onclick=()=>{state.analyticsMetric=button.dataset.analyticsMetric;renderAnalytics()});
+queryAll('[data-act-days]').forEach(button=>button.onclick=()=>{state.actDays=button.dataset.actDays;renderActivity()});
+queryAll('[data-act-mode]').forEach(button=>button.onclick=()=>{state.actMode=button.dataset.actMode;renderActivity()});
 function moveAnalyticsWindow(direction) {
   const end = $('analytics-period').dataset.end;
   if (!end) return;

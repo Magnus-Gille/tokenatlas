@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 from tokenatlas import __version__, progress, shared
-from tokenatlas import budget, cache_spend, credits as credit_rates, energy, insights, limits, pricing, prompts, quota_share, quota_status, usage_profiles
+from tokenatlas import activity as activity_mod, budget, cache_spend, credits as credit_rates, energy, insights, limits, pricing, prompts, quota_history, quota_share, quota_status, usage as usage_mod, usage_profiles
 from tokenatlas import harnesses
 from tokenatlas.history import ALL_FIELDS
 from tokenatlas.resume import resume_info
@@ -493,7 +493,7 @@ def _public_environment(value, redact):
 
 
 def build_report(records, source_status, timezone_name='Europe/Stockholm', redact=True, prompt_texts=None, table=None, lang='auto',
-                 prompt_context=None, prompt_inputs=None, now=None, credit_table=None, demo=False, limit_hits=None, universe=None, quota=True, all_hits=None, quota_events=None, claude_quota=None, budgets=None, assigned=None, whole_assigned=None, profile=None, view=None):
+                 prompt_context=None, prompt_inputs=None, now=None, credit_table=None, demo=False, limit_hits=None, universe=None, quota=True, all_hits=None, quota_events=None, claude_quota=None, budgets=None, assigned=None, whole_assigned=None, profile=None, view=None, local_sources=None, include_activity=True, activity_max_turns=120):
     """prompt_texts ({(harness, session, turn_id): text or None} from prompt_store) and prompt_context ({key: turn_context dict}) are for
     prompt_inputs ({key: input count or None}) are for private reports only (any of them with redact=True raises);
     credit_table is the ChatGPT credit rate card behind `credit_classes` and the credits fact (None = packaged credits.json); table is the price table behind the `price_classes` unit prices (None = packaged prices). `insights` holds the cost facts (insights.py) for the
@@ -745,6 +745,53 @@ def build_report(records, source_status, timezone_name='Europe/Stockholm', redac
             account_alias=lambda value: alias('limit', value),
             plan_alias=lambda value: value if value in _plan_public_names() else alias('plan', value),
         )
+        qh_raw = quota_history.build_window_history(
+            whole, quota_events or (), table=table, assigned=whole_assigned,
+            claude_sidecar=claude_quota, tz=zone, memo=memo, now=now,
+        )
+        if qh_raw.get('five_hour') or qh_raw.get('weekly'):
+            report['quota_history'] = quota_history.redact(
+                qh_raw, shared=redact,
+                account_alias=lambda value: alias('limit', value),
+                plan_alias=lambda value: value if value in _plan_public_names() else alias('plan', value),
+                project_alias=lambda value: alias('Projekt', value),
+                session_alias=lambda h, s: alias('Session', f'{h}:{s}'),
+            )
+    if records:
+        mt = usage_mod.messages_trend(records, assigned, table, by='day', tz=zone, memo=memo, now=now)
+        if mt.get('buckets'):
+            if redact:
+                def _clean_mt_models(items):
+                    out = []
+                    for item in items or ():
+                        row = dict(item)
+                        raw_p, raw_m, raw_h = row.get('provider'), row.get('model'), row.get('harness')
+                        row['harness'] = metadata('harness', raw_h, {'harness': raw_h})
+                        row['provider'] = metadata('provider', raw_p, {'provider': raw_p})
+                        row['model'] = display(raw_p, raw_m)
+                        out.append(row)
+                    return out
+                def _clean_mt_harnesses(items):
+                    return [dict(item, harness=metadata('harness', item.get('harness'), {'harness': item.get('harness')})) for item in (items or ())]
+                mt = dict(
+                    mt,
+                    totals=dict(mt['totals'], by_model=_clean_mt_models(mt['totals'].get('by_model')), by_harness=_clean_mt_harnesses(mt['totals'].get('by_harness'))),
+                    buckets=[dict(b, by_model=_clean_mt_models(b.get('by_model')), by_harness=_clean_mt_harnesses(b.get('by_harness'))) for b in mt['buckets']],
+                )
+            report['messages_trend'] = mt
+    ag_buckets = usage_mod.antigravity_buckets(whole, table, now=now, quota_events=quota_events or (), memo=memo)
+    if ag_buckets:
+        report['antigravity_buckets'] = ag_buckets
+    if not redact and include_activity and local_sources:
+        with progress.step('Tool, skill and LOC activity'):
+            act = activity_mod.build_activity(
+                records, assigned, table, local=local_sources,
+                universe=(whole, whole_assigned) if universe is not None else None,
+                by='day', tz=zone, max_turns=activity_max_turns, memo=memo,
+            )
+            totals_act = act.get('totals') or {}
+            if (act.get('coverage') or {}).get('turns_read') or totals_act.get('tool_calls') or totals_act.get('edits'):
+                report['activity'] = act
     if prompt_texts is not None:
         report['prompt_texts'] = {shown[tuple(k)]: t for k, t in prompt_texts.items() if t and tuple(k) in shown}
     if prompt_context is not None:

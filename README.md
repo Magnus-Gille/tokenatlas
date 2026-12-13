@@ -193,11 +193,12 @@ Stable section ids, in the default order:
 | `glance` | At a glance |
 | `glossary` | Terms (initially collapsed) |
 | `kpis` | Token KPIs |
-| `analytics` | Request analytics |
+| `analytics` | Request analytics (Tokens, Cost, and Messages/Turns over time) |
 | `efficiency` | Token efficiency |
 | `turns` | Costliest turns |
+| `activity` | Tools, skills & LOC (MCP/plugins, skills, tool calls, lines added/removed, tokens per LOC) |
 | `limits` | Limit hits and quota calibration |
-| `quota-windows` | Quota windows |
+| `quota-windows` | Quota windows (5-hour & weekly plan window history, Antigravity Gemini vs Third-Party) |
 | `subscriptions` | Subscriptions view |
 | `facts` | Cost facts |
 | `cache-spend` | Cache spend: full re-caches by cause, resume tax, TTL what-if |
@@ -523,8 +524,20 @@ limits display, then:
 tokenatlas quota calibrate --harness claude --window 7d --used 52% --resets "2026-10-09 21:00"
 tokenatlas quota set --harness claude --window 7d --budget-usd 900   # or a size you know yourself
 tokenatlas quota show                                                # the derived budget, its spread and the readings
+tokenatlas quota history --days 30                                   # historical 5-hour & weekly plan windows (by feature, surface, cost)
 tokenatlas quota forget --harness claude                             # delete
 ```
+
+### Usage, tools, skills, LOC and messages over time
+
+```bash
+tokenatlas usage --days 7                                            # meters, token mix, harness/model, top threads, Antigravity Gemini vs Third-Party
+tokenatlas usage --days 30 --activity --history --messages --json    # include MCP/plugin/skill/LOC activity, 5h/7d window history & turns over time
+tokenatlas activity --days 30 [--by day|week] [--harness H] [--json] # standalone Tool/MCP/Skill & observed lines-of-code breakdown (local logs only)
+tokenatlas report --html report.html --private [--no-activity]       # offline HTML report (skip local-log activity scan with --no-activity)
+```
+
+Activity and lines-of-code metrics scan local harness logs on demand (bounded by `--max-turns`, never storing prompt text, source code, or tool arguments/outputs) and cover Claude Code (`Edit`/`MultiEdit`/`Write`), Codex (`apply_patch`), Antigravity (`edit_file`/`write_file`/`replace_file_content`/`write_to_file`), OpenCode (`edit`/`write`/`apply_patch`), and Pi (`edit`/`write`), alongside MCP/plugin servers and skills across all five harnesses.
 
 A reading stores the used percentage with the list price tokenatlas saw for that harness's own provider (Anthropic, OpenAI) in the
 window. **Claude:** with `--resets` the window is reset minus the window length, up to the time you read it; without it, the trailing

@@ -82,7 +82,7 @@ def _scope(harness, quota, record=None):
 
 
 def _consider(found, *, harness, account, plan, minutes, used, resets, observed, inferred=None):
-    if harness not in ("claude", "codex") or minutes not in WINDOWS or observed is None:
+    if harness not in ("claude", "codex", "antigravity") or minutes not in WINDOWS or observed is None:
         return
     key = (harness, account, plan, minutes, inferred)
     candidate = dict(harness=harness, account=account, plan_type=plan, minutes=minutes,
@@ -103,22 +103,41 @@ def _record_readings(found, items, now, counters=None, excluded=frozenset()):
             continue
         harness = record.get("harness")
         quota = record.get("quota")
-        if harness not in ("claude", "codex") or not isinstance(quota, dict):
+        if harness not in ("claude", "codex", "antigravity") or not isinstance(quota, dict):
             continue
         account, plan = _scope(harness, quota, record)
+        if harness == "antigravity" and account is None:
+            provider = record.get("provider")
+            if provider == "google":
+                account = "gemini"
+            elif provider in ("anthropic", "openai"):
+                account = "third_party"
         windows = quota.get("windows")
-        if not isinstance(windows, (list, tuple)):
-            continue
-        for window in windows:
-            if not isinstance(window, dict):
-                continue
-            minutes = window.get("minutes")
-            if isinstance(minutes, bool) or not isinstance(minutes, int) or minutes not in WINDOWS:
-                continue
-            if (index, minutes) in excluded:continue
-            _consider(found, harness=harness, account=account, plan=plan, minutes=minutes,
-                      used=window.get("used_percent"), resets=window.get("resets_at"),
-                      observed=observed, inferred=(counters or {}).get((index, minutes)))
+        emitted = 0
+        if isinstance(windows, (list, tuple)):
+            for window in windows:
+                if not isinstance(window, dict):
+                    continue
+                minutes = window.get("minutes")
+                if isinstance(minutes, bool) or not isinstance(minutes, int) or minutes not in WINDOWS:
+                    continue
+                if (index, minutes) in excluded:continue
+                _consider(found, harness=harness, account=account, plan=plan, minutes=minutes,
+                          used=window.get("used_percent"), resets=window.get("resets_at"),
+                          observed=observed, inferred=(counters or {}).get((index, minutes)))
+                emitted += 1
+        if emitted == 0 and harness == "antigravity" and quota.get("status") == "rejected":
+            resets_raw = quota.get("resets_at")
+            resets_dt = _time(_utc_iso(resets_raw))
+            reached = str(quota.get("reached") or "").lower()
+            if reached in ("weekly", "seven_day") or (resets_dt is not None and (resets_dt - observed).total_seconds() > 6 * 3600):
+                minutes = 10080
+            else:
+                minutes = 300
+            if (index, minutes) not in excluded:
+                _consider(found, harness=harness, account=account, plan=plan, minutes=minutes,
+                          used=100.0, resets=resets_raw, observed=observed,
+                          inferred=(counters or {}).get((index, minutes)))
 
 
 def _sidecar_key(observed, session, minutes, used, resets):
