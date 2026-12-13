@@ -313,6 +313,26 @@ class CodexSkillReadTests(unittest.TestCase):
         self.assertEqual([u['name'] for u in codex['skill_uses']], ['ok'])
         self.assertIn('unidentified skill reads: 2', overhead.render(result))
 
+    def test_render_wording_for_antigravity_zero_tools_and_provenance(self):
+        # TOKEN-253: supported-but-none is not "unsupported"; 0-char tool rows are collapsed; one provenance word; legend above the table.
+        con = sqlite3.connect(':memory:')
+        overhead.save(con, 'antigravity', [sess('a', 100, 3, harness='antigravity', skills=[('s', 300)])])
+        result = overhead.summarize(con)
+        r = result['harnesses']['antigravity']
+        r['tool_context'] = [{'tool': 'view_file', 'calls': 2, 'total_chars': 400, 'estimated_tokens': 100, 'sessions': 1, 'label': 'estimate'},
+                             {'tool': 'edit_file', 'calls': 23, 'total_chars': 0, 'estimated_tokens': 0, 'sessions': 1, 'label': 'estimate'}]
+        text = overhead.render(result)
+        self.assertIn('supported, but none found', text)
+        self.assertIn('GEMINI.md', text)
+        self.assertNotIn('not supported', text)
+        self.assertNotIn('tool  edit_file', text)
+        self.assertIn('1 tools omitted', text)
+        self.assertIn('edit_file (23 calls)', text)
+        self.assertIn('tool  view_file', text)
+        self.assertNotIn('exact, estimate', text)
+        self.assertIn('tokens (exact)', text)
+        self.assertLess(text.index('floor/call is median'), text.index('fixed % of input'))
+
 
 class StoreTests(unittest.TestCase):
     def test_no_content_or_paths_stored_and_rescan_idempotent(self):

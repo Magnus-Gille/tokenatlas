@@ -161,7 +161,7 @@ class Fact(unittest.TestCase):
     def test_render_text_states_range_split_and_unweighted_count(self):
         text = insights.render_text(cost_facts(dataset(), TABLE))
         for needle in ('Energy estimate (order of magnitude)', 'mid estimate (order of magnitude, not a measurement): ~100 Wh', 'range (mid / 3 to mid x 3): ~20 Wh to ~200 Wh',
-                       'output: ', 'requests: 3; without model weighting (counted with multiplier 1): 1'):
+                       'output: ', '33% of requests (1 of 3) use the default Opus-level factor', 'requests: 3; without a model factor'):
             self.assertIn(needle, text)
 
     def test_public_form_keeps_the_keys_only(self):

@@ -788,7 +788,7 @@ The display snaps to order-of-magnitude steps (1, 2, 5, 10, 20, 50, ...) because
 
 ### The problem
 
-**No one outside Anthropic knows the actual energy per token for Claude models.** There are no published measurements. Rather than pretending to have precise numbers, TokenAtlas shows a range with ~10x total uncertainty.
+**No vendor publishes the actual energy per token for its models.** There are no published measurements. Rather than pretending to have precise numbers, TokenAtlas shows a range with ~10x total uncertainty.
 
 ### Mid estimates
 
