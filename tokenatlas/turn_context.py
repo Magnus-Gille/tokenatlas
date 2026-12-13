@@ -107,7 +107,8 @@ def _prs(commands: list[str], final: str | None) -> list[str]:
             found.append("created")
         found += ["#" + n for n in _PR_MERGE.findall(text)]
     found += ["#" + n for n in _PR_REF.findall(final or "")]
-    return list(dict.fromkeys(found))[:5]
+    found = list(dict.fromkeys(found))
+    return (["created"] if "created" in found else []) + [x for x in found if x != "created"][:5]
 
 
 def _stamp(value: object) -> str | None:
@@ -121,6 +122,25 @@ def _span(raw: dict, *stamps: object) -> None:
         raw["end"] = max(raw["end"] or found, found)
 
 
+def _nlines(text: object) -> int:
+    return len(text.splitlines()) if isinstance(text, str) else 0
+
+
+def _claude_edit_lines(name: object, tool_input: dict) -> tuple[int, int] | None:
+    """(added, removed) line counts of one Claude Edit/MultiEdit/Write call, numbers only (TOKEN-228): the lines of the text written and of the
+    text replaced, not a diff, so a rewritten line counts once on each side. NotebookEdit and unknown shapes give None (not counted, not zero)."""
+    if name == "Write":
+        return (_nlines(tool_input.get("content")), 0) if isinstance(tool_input.get("content"), str) else None
+    if name == "Edit":
+        old, new = tool_input.get("old_string"), tool_input.get("new_string")
+        return (_nlines(new), _nlines(old)) if isinstance(old, str) and isinstance(new, str) else None
+    if name == "MultiEdit" and isinstance(tool_input.get("edits"), list):
+        pairs = [(e.get("old_string"), e.get("new_string")) for e in tool_input["edits"] if isinstance(e, dict)]
+        if pairs and all(isinstance(o, str) and isinstance(n, str) for o, n in pairs):
+            return sum(_nlines(n) for _, n in pairs), sum(_nlines(o) for o, _ in pairs)
+    return None
+
+
 def _tools(raw: dict, harness: str, names_inputs: list[tuple[object, object]]) -> None:
     """Count tool calls per category; shell/Bash command text only feeds PR detection."""
     counts = {"shell": 0, "edits": 0, "web": 0, "subagents": 0}
@@ -132,6 +152,42 @@ def _tools(raw: dict, harness: str, names_inputs: list[tuple[object, object]]) -
         if category == "shell" and isinstance(command, str):
             raw["cmds"].append(command)
     raw["act"] = counts
+
+
+_ROW_CACHE = [False, None]  # [(path, mtime_ns, size), rows] for the file read last: callers that read many turns of one transcript parse it once
+
+
+def _rows(path) -> list:
+    """The decoded rows of a transcript. Within `reading_once()` the file read last is kept, never written anywhere."""
+    if _ROW_CACHE[0] is False:  # caching off
+        return list(_json_rows(path))
+    try:
+        st = os.stat(path)
+        key = (str(path), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return list(_json_rows(path))
+    if _ROW_CACHE[0] == key:
+        return _ROW_CACHE[1]
+    rows = list(_json_rows(path))
+    _ROW_CACHE[:] = [key, rows]
+    return rows
+
+
+class reading_once:
+    """`with reading_once():` turn_context calls reuse the decoded transcript of the file they read last (one file at a time, in memory only)."""
+    _depth = 0  # nested uses share the outer cache
+
+    def __enter__(self):
+        if reading_once._depth == 0:
+            _ROW_CACHE[:] = [(), None]
+        reading_once._depth += 1
+        return self
+
+    def __exit__(self, *exc):
+        reading_once._depth -= 1
+        if reading_once._depth == 0:
+            _ROW_CACHE[:] = [False, None]
+        return False
 
 
 def _first_file(sources: object, parent_only: bool = True):
@@ -148,7 +204,7 @@ def _blocks(message: dict, row: dict) -> list:
 
 def _claude(sources: object, session: str, turn_id: str) -> dict | None:
     for path in _first_file(sources):
-        rows = list(_json_rows(path))
+        rows = _rows(path)
         starts = [i for i, r in enumerate(rows) if _is_genuine_user_row(r) and _first_text(r, "uuid", "id") == turn_id]
         starts = starts or [i for i, r in enumerate(rows)
                             if _is_genuine_user_row(r) and _explicit_turn_id(r, _mapping(r.get("message"))) == turn_id]
@@ -159,16 +215,20 @@ def _claude(sources: object, session: str, turn_id: str) -> dict | None:
                     if _is_genuine_user_row(rows[i]) and not rows[i].get("isSidechain")), len(rows))
         head = rows[begin]
         titles = [r.get("customTitle") for r in rows if r.get("type") == "custom-title"]
-        raw["title"], raw["title_source"] = (titles[-1], "custom-title") if titles and titles[-1] else (None, None)
+        generated = [r.get("aiTitle") for r in rows if r.get("type") == "ai-title"]  # Claude Code's own generated title (TOKEN-227)
+        raw["title"], raw["title_source"] = (titles[-1], "custom-title") if titles and titles[-1] else (
+            (generated[-1], "ai-title") if generated and isinstance(generated[-1], str) and generated[-1] else (None, None))
         body = [r for r in rows[begin + 1:end] if not r.get("isSidechain")]
         message = _mapping(head.get("message"))
         raw["inputs"] = [_strip_claude_wrappers(_blocks_text(message.get("content", head.get("content"))))]
         raw["count"] = 1
-        calls = {}
+        calls, edit_lines, failed = {}, {}, set()
         for row in [head, *body]:
             raw["cwd"] = raw["cwd"] or _meta_text(row.get("cwd"), limit=4096)
             raw["branch"] = raw["branch"] or _meta_text(row.get("gitBranch"), limit=256)
             _span(raw, row.get("timestamp"))
+            if row.get("type") == "user":  # a failed edit (string not found, permission denied) changed nothing
+                failed.update(b.get("tool_use_id") for b in _blocks(_mapping(row.get("message")), row) if b.get("type") == "tool_result" and b.get("is_error"))
             if row.get("type") != "assistant":
                 continue
             for block in _blocks(_mapping(row.get("message")), row):
@@ -176,7 +236,13 @@ def _claude(sources: object, session: str, turn_id: str) -> dict | None:
                     raw["final"] = block["text"]
                 elif block.get("type") == "tool_use":
                     calls[block.get("id") or id(block)] = (block.get("name"), _mapping(block.get("input")).get("command"))
+                    lines = _claude_edit_lines(block.get("name"), _mapping(block.get("input")))
+                    if lines is not None:
+                        edit_lines[block.get("id") or id(block)] = lines
         _tools(raw, "claude", list(calls.values()))
+        edited = [sum(v[i] for k, v in edit_lines.items() if k not in failed) for i in (0, 1)]
+        if any(edited):
+            raw["act"]["lines_added"], raw["act"]["lines_removed"] = edited
         return raw
     return None
 
@@ -260,7 +326,7 @@ def _codex_title(index: Path, session: str) -> str | None:
 def _codex(sources: object, session: str, turn_id: str, index: Path) -> dict | None:
     candidates = []
     for path in _first_file(sources):
-        rows = list(_json_rows(path))
+        rows = _rows(path)
         meta = next((_mapping(r.get("payload")) for r in rows if r.get("type") == "session_meta"), {})
         found = _codex_replay(rows, turn_id) or _codex_legacy(rows, turn_id)
         if found:
@@ -405,7 +471,7 @@ def _opencode(sources: object, session: str, turn_id: str) -> dict | None:
 
 def _pi(sources: object, session: str, turn_id: str) -> dict | None:
     for path in _first_file(sources):
-        rows = list(_json_rows(path))
+        rows = _rows(path)
         begin = next((i for i, r in enumerate(rows) if r.get("id") == turn_id and r.get("type", "message") == "message"
                       and _mapping(r.get("message")).get("role") == "user"), None)
         if begin is None:

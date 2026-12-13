@@ -64,6 +64,8 @@ EXAMPLES = {
     '': 'tokenatlas refresh --all --json\n  tokenatlas top -n 1 --json',
     'refresh': 'tokenatlas refresh --all --json\n  tokenatlas refresh --harness codex --root /tmp/demo/codex --json',
     'sync-cloud': 'tokenatlas sync-cloud --json\n  tokenatlas refresh --all --cloud --json',
+    'plan price': 'tokenatlas plan price set --harness claude 100\n  tokenatlas usage --days 30',
+    'plan credits': 'tokenatlas plan credits set --harness codex 250\n  tokenatlas usage',
     'open': 'tokenatlas open --no-browser\n  tokenatlas open --no-refresh --json',
     'show': 'tokenatlas show --print-path\n  tokenatlas show --json',
     'snapshot': 'tokenatlas snapshot /tmp/history.sqlite3 --json',

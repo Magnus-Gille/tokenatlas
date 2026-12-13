@@ -1,3 +1,4 @@
+import os
 import unittest
 from datetime import datetime, timezone
 
@@ -166,5 +167,252 @@ class ThreadsAndWindowTests(unittest.TestCase):
         self.assertIn('several counters', skipped[0]['reason'])
 
 
+XJ, LJ = os.path.abspath('/x.jsonl'), os.path.abspath('/local.jsonl')  # absolute on Windows too, where '/x' has no drive
+
+
+class TitlesTests(unittest.TestCase):
+    def thread(self, local=(XJ,), sources=(XJ,), max_turns=15, ctx=None):
+        from unittest import mock
+        a = rec(fresh_input=100, i=1); a.update(session='s1', turn_id='t1', sources=list(sources))
+        b = rec(fresh_input=10, i=2); b.update(session='s1', turn_id='t2', sources=list(sources))
+        sub = rec(fresh_input=5000, i=3); sub.update(session='s1', turn_id='t2', thread_kind='subagent', sources=[XJ + '/subagents/a.jsonl'])
+        rs = [a, b, sub]
+        assigned = [('claude', 's1', 't1', 'own'), ('claude', 's1', 't2', 'own'), ('claude', 's1', 't2', 'own_subagent')]
+        calls = []
+
+        def fake(harness, sources, session, turn_id, start=None, end=None, **kw):
+            calls.append((turn_id, tuple(sources)))
+            if ctx is not None:
+                return ctx(turn_id)
+            return {'title': 'Fix the bug' if turn_id == 't1' else None, 'outcomes': {'prs': ['created', '240'] if turn_id == 't2' else [], 'commits': ['abc', 'abc2']},
+                    'activity': {'edits': 3, 'subagents': 1}, 'inputs': {'count': 1}}
+        view = usage.build(rs, pricing.load_prices(), now=NOW, assigned=assigned)['threads']
+        with mock.patch('tokenatlas.turn_context.turn_context', fake):
+            usage.enrich_threads(view, rs, assigned, frozenset(local), max_turns)
+        return view, calls
+
+    def render(self, view):
+        return usage.render_text(dict(window=dict(start=None, end=None, now=NOW.isoformat()), meters=[], totals=usage.build([rec(fresh_input=1)], pricing.load_prices(), now=NOW)['totals'],
+                                      harnesses=[], models=[], notes=[], threads=view), timezone.utc)
+
+    def test_title_and_sampled_outcomes_are_labelled_as_references(self):
+        view, calls = self.thread()
+        row = view['rows'][0]
+        self.assertEqual(row['title'], 'Fix the bug')
+        self.assertEqual(row['made'], dict(pr_refs=['240'], pr_create_commands=1, commit_subjects=2, edits=6, edits_partial=False, subagents=2, lines_added=None, lines_removed=None, lines_partial=True))
+        self.assertEqual(sorted(c[0] for c in calls), ['t1', 't2'])
+        text = self.render(view)
+        self.assertIn('Fix the bug', text)
+        self.assertIn('PR refs #240', text)
+        self.assertIn('gh pr create run in 1 turn', text)
+        self.assertIn('2 commit subjects', text)
+        self.assertNotIn('made: PR', text)
+
+    def test_a_source_the_history_did_not_collect_locally_is_never_read(self):
+        view, calls = self.thread(local=())
+        self.assertEqual(calls, [])
+        self.assertIsNone(view['rows'][0]['made'])
+        self.assertIn('no readable local log', self.render(view))
+
+    def test_rolled_up_subagent_tokens_rank_the_parent_turn(self):
+        view, calls = self.thread(max_turns=1)
+        self.assertEqual([c[0] for c in calls], ['t2'], 't2 carries 5010 tokens through its subagent, t1 only 100')
+        self.assertEqual(view['rows'][0]['context_turns'], dict(read=1, sampled=1, of=2))
+        self.assertIn('in 1 of the 2 turns (the largest)', self.render(view))
+
+    def test_sources_are_collected_from_every_parent_request_of_a_turn(self):
+        from unittest import mock
+        a = rec(fresh_input=1, i=1); a.update(session='s', turn_id='t', sources=['m-' + '0' * 32 + ':/remote.jsonl'])
+        b = rec(fresh_input=1, i=2); b.update(session='s', turn_id='t', sources=[LJ])
+        view = usage.build([a, b], pricing.load_prices(), now=NOW, assigned=[('claude', 's', 't', 'own')] * 2)['threads']
+        seen = []
+        with mock.patch('tokenatlas.turn_context.turn_context', lambda h, src, *a, **k: seen.append(list(src)) or {'title': 'T', 'outcomes': {'prs': [], 'commits': []}, 'activity': {}, 'inputs': {'count': 1}}):
+            usage.enrich_threads(view, [a, b], [('claude', 's', 't', 'own')] * 2, frozenset({LJ, '/remote.jsonl'}))
+        self.assertEqual(seen, [[LJ]])
+
+    def test_an_empty_context_is_unreadable_not_zero_activity(self):
+        empty = {'title': None, 'outcomes': {'prs': [], 'commits': []}, 'activity': {'shell': None, 'edits': None, 'web': None, 'subagents': None},
+                 'inputs': {'count': None, 'first': None, 'followups': []}, 'final': None}
+        view, _ = self.thread(ctx=lambda t: empty)
+        self.assertIsNone(view['rows'][0]['made'])
+        self.assertEqual(view['rows'][0]['context_turns']['read'], 0)
+
+    def test_partial_edit_counts_are_marked(self):
+        def ctx(t):
+            return {'title': None, 'outcomes': {'prs': [], 'commits': []}, 'inputs': {'count': 1},
+                    'activity': {'edits': 4 if t == 't1' else None, 'subagents': None}}
+        view, _ = self.thread(ctx=ctx)
+        self.assertTrue(view['rows'][0]['made']['edits_partial'])
+        self.assertIn('≥4 edits', self.render(view))
+
+    def test_window_threads_are_enriched_too(self):
+        from unittest import mock
+        row = dict(harness='claude', account=None, plan_type=None, minutes=300, used_percent=10.0,
+                   resets_at='2026-12-08T14:00:00+00:00', observed_at='2026-12-08T11:58:00+00:00')
+        r = rec(fresh_input=7, i=1); r.update(session='w', turn_id='t')
+        seen = []
+        out, _ = usage.scoped_windows([r], [row], pricing.load_prices(), '5h', NOW, lambda rs: [('claude', 'w', 't', 'own')] * len(rs),
+                                      enrich=lambda view, rs: seen.append((view['rows'][0]['session'], len(rs))))
+        self.assertEqual(seen, [('w', 1)])
+
+    def test_parent_sources_come_from_the_whole_history_and_turns_are_read_once(self):
+        from unittest import mock
+        parent = rec(fresh_input=1, i=1); parent.update(session='s', turn_id='t', sources=[LJ])
+        child = rec(fresh_input=9, i=2); child.update(session='s', turn_id='t', thread_kind='subagent', sources=[LJ + '/subagents/a.jsonl'])
+        a_all = [('claude', 's', 't', 'own'), ('claude', 's', 't', 'own_subagent')]
+        view = usage.build([child], pricing.load_prices(), now=NOW, assigned=a_all[1:])['threads']
+        seen, memo = [], {}
+        fake = lambda h, src, *a, **k: seen.append(list(src)) or {'title': 'T', 'outcomes': {'prs': [], 'commits': []}, 'activity': {}, 'inputs': {'count': 1}}
+        with mock.patch('tokenatlas.turn_context.turn_context', fake):
+            for _ in range(2):  # the main table, then a window sampling the same turn
+                usage.enrich_threads(view, [child], a_all[1:], frozenset({LJ}), universe=([parent, child], a_all), memo=memo)
+        self.assertEqual(seen, [[LJ]])
+
+    def test_label_names_unreadable_turns_among_the_sampled(self):
+        view, _ = self.thread(ctx=lambda t: {'title': None, 'outcomes': {'prs': ['1'], 'commits': []}, 'inputs': {'count': 1}, 'activity': {}} if t == 't1' else
+                              {'title': None, 'outcomes': {'prs': [], 'commits': []}, 'activity': {'shell': None, 'edits': None, 'web': None, 'subagents': None}, 'inputs': {'count': None}})
+        self.assertIn('in 1 readable of the 2 largest turns sampled, of 2', self.render(view))
+
+    def test_unassigned_row_is_left_alone(self):
+        view = usage.build([rec(fresh_input=1, i=1)], pricing.load_prices(), now=NOW, assigned=[None])['threads']
+        usage.enrich_threads(view, [rec(fresh_input=1, i=1)], [None])
+        self.assertNotIn('title', view['rows'][0])
+
+
 if __name__ == '__main__':
     unittest.main()
+
+
+def at(day, hour=10, **kw):
+    r = rec(**kw)
+    r['ts'] = f'{day}T{hour:02d}:00:00+00:00'
+    return r
+
+
+class TrendTests(unittest.TestCase):
+    def test_day_buckets_split_by_local_day_and_show_cache_share(self):
+        records = [at('2026-12-01', fresh_input=100, cache_read=300, i=1), at('2026-12-01', 12, output=100, i=2), at('2026-12-03', cache_read=50, i=3)]
+        view = usage.trend(records, pricing.load_prices(), 'day', timezone.utc)
+        self.assertEqual([b['bucket'] for b in view['buckets']], ['2026-12-01', '2026-12-03'])
+        first = view['buckets'][0]
+        self.assertEqual(first['total_tokens'], 500)
+        self.assertAlmostEqual(first['cache_read_share'], 0.6)
+        self.assertEqual(first['harnesses'][0]['models'][0]['model'], 'claude-sonnet-5-5')
+
+    def test_local_zone_moves_a_late_request_to_the_next_day(self):
+        from zoneinfo import ZoneInfo
+        view = usage.trend([at('2026-12-01', 23, fresh_input=1)], pricing.load_prices(), 'day', ZoneInfo('Europe/Stockholm'))
+        self.assertEqual(view['buckets'][0]['bucket'], '2026-12-02')
+
+    def test_week_bucket_is_monday(self):
+        view = usage.trend([at('2026-12-03', fresh_input=1), at('2026-12-06', fresh_input=1)], pricing.load_prices(), 'week', timezone.utc)
+        self.assertEqual([b['bucket'] for b in view['buckets']], ['2026-11-30'])
+
+    def test_unpriced_is_lower_bound_and_synthetic_is_left_out(self):
+        s = at('2026-12-01', fresh_input=999, i=9)
+        s['id_synthetic'] = True
+        view = usage.trend([at('2026-12-01', model='no-such-model-xyz', fresh_input=10, i=1), s], pricing.load_prices(), 'day', timezone.utc)
+        b = view['buckets'][0]
+        self.assertEqual(b['total_tokens'], 10)
+        self.assertIsNone(b['cost'])
+        self.assertEqual(view['synthetic_identity_requests'], 1)
+        self.assertIn('n/a', '\n'.join(usage.render_trend(view)))
+
+    def test_empty_and_bad_by(self):
+        self.assertIn('no requests', usage.render_trend(usage.trend([], pricing.load_prices(), 'day', timezone.utc))[-1])
+        with self.assertRaises(ValueError):
+            usage.trend([], pricing.load_prices(), 'month', timezone.utc)
+
+
+class PlanValueTests(unittest.TestCase):
+    def test_value_versus_price_break_even_and_partial_month(self):
+        table = pricing.load_prices()
+        records = [at('2026-11-01', 0, output=1_000_000, i=1), at('2026-12-02', output=1_000_000, i=2)]
+        view = usage.plan_value(records, table, {'claude': 1.0}, timezone.utc, None, NOW)
+        nov, dec = view['rows']
+        self.assertEqual((nov['month'], dec['month']), ('2026-11', '2026-12'))
+        self.assertFalse(nov['partial'])
+        self.assertTrue(dec['partial'])  # December is still running at NOW
+        self.assertTrue(nov['break_even_reached'])
+        self.assertEqual(nov['to_break_even'], 0.0)
+        self.assertGreater(nov['multiple'], 1)
+        big = usage.plan_value(records, table, {'claude': 1e5}, timezone.utc, None, NOW)
+        self.assertFalse(big['rows'][0]['break_even_reached'])
+        self.assertGreater(big['rows'][0]['to_break_even'], 0)
+        self.assertIn('not what you paid', '\n'.join(usage.render_plan_value(view)))
+
+    def test_only_harnesses_with_a_price_and_unpriced_value_is_none(self):
+        table = pricing.load_prices()
+        view = usage.plan_value([at('2026-12-02', harness='codex', model='gpt-6-sol', provider='openai', output=5), at('2026-12-02', model='no-such-model-xyz', output=5, i=2)],
+                                table, {'claude': 20.0}, timezone.utc, None, NOW)
+        self.assertEqual([r['harness'] for r in view['rows']], ['claude'])
+        self.assertIsNone(view['rows'][0]['value'])
+        self.assertIsNone(view['rows'][0]['break_even_reached'])
+        self.assertIn('n/a', '\n'.join(usage.render_plan_value(view)))
+
+    def test_no_prices_no_section(self):
+        self.assertEqual(usage.render_plan_value(usage.plan_value([at('2026-12-02', output=5)], pricing.load_prices(), {}, timezone.utc)), [])
+
+
+class PerModelMeterTests(unittest.TestCase):
+    def test_codex_per_model_limit_is_its_own_meter(self):
+        base = dict(harness='codex', plan_type='pro', minutes=300, used_percent=10.0, resets_at='2026-12-08T15:00:00+00:00', observed_at='2026-12-08T11:55:00+00:00')
+        rows = [dict(base, account=None), dict(base, account='codex_bengalfox', used_percent=70.0)]
+        out = usage.build([rec('codex', 'gpt-6-sol', 'openai', fresh_input=1)], pricing.load_prices(), rows, now=NOW)
+        self.assertEqual([m['used_percent'] for m in out['meters']], [10.0, 70.0])
+        text = usage.render_text(out, timezone.utc)
+        self.assertIn('codex_bengalfox 5h', text)
+        self.assertIn(' 70%', text)
+
+
+class ReviewFixTests(unittest.TestCase):
+    def test_lower_bound_below_price_is_unknown_and_an_upper_bound(self):
+        view = usage.plan_value([at('2026-11-10', model='no-such-model-xyz', output=5, i=1), at('2026-11-11', output=10, i=2)], pricing.load_prices(), {'claude': 100.0}, timezone.utc, None, NOW)
+        r = view['rows'][0]
+        self.assertIsNone(r['break_even_reached'])
+        self.assertTrue(r['to_break_even_upper_bound'])
+        text = '\n'.join(usage.render_plan_value(view))
+        self.assertIn('at most', text)
+        self.assertNotIn('at least', text)
+
+    def test_other_providers_are_not_counted_against_the_plan(self):
+        view = usage.plan_value([at('2026-11-10', output=1_000_000, i=1), at('2026-11-10', provider='amazon-bedrock', output=1_000_000, i=2)], pricing.load_prices(), {'claude': 1.0}, timezone.utc, None, NOW)
+        self.assertEqual(view['excluded_requests'], 1)
+        self.assertEqual(view['rows'][0]['requests'], 1)
+
+    def test_first_month_of_collection_is_partial_and_months_filter(self):
+        records = [at('2026-10-20', output=5, i=1), at('2026-11-02', output=5, i=2)]
+        view = usage.plan_value(records, pricing.load_prices(), {'claude': 5.0}, timezone.utc, None, NOW, months=('2026-11', '2026-11'))
+        self.assertEqual([(r['month'], r['partial']) for r in view['rows']], [('2026-11', False)])
+        view = usage.plan_value(records, pricing.load_prices(), {'claude': 5.0}, timezone.utc, None, NOW)
+        self.assertTrue(view['rows'][0]['partial'])
+
+    @unittest.skipUnless(hasattr(__import__('time'), 'tzset'), 'needs POSIX tzset')
+    def test_no_zone_uses_platform_rules_per_date(self):
+        import os, time
+        old = os.environ.get('TZ')
+        os.environ['TZ'] = 'Europe/Stockholm'
+        time.tzset()
+        try:
+            view = usage.trend([at('2026-07-01', 22, fresh_input=1)], pricing.load_prices(), 'day', None)
+            self.assertEqual(view['buckets'][0]['bucket'], '2026-07-02')  # CEST, not December's +01:00
+        finally:
+            if old is None:
+                del os.environ['TZ']
+            else:
+                os.environ['TZ'] = old
+            time.tzset()
+
+    def test_trend_marks_cut_buckets_and_bar_never_exceeds_width(self):
+        records = [at('2026-12-06', fresh_input=1, cache_write=1, cache_read=13, output=1, i=1), at('2026-12-08', fresh_input=1, i=2)]
+        start = datetime(2026, 12, 6, 12, tzinfo=timezone.utc)
+        view = usage.trend(records, pricing.load_prices(), 'day', timezone.utc, None, start, None, NOW)
+        self.assertEqual([b['partial'] for b in view['buckets']], [True, True])  # cut by the range start, and today
+        for line in usage.render_trend(view):
+            if 'cache read' in line:
+                self.assertLessEqual(len(line.split('  ')[-1].split(' cache read')[0]), 24 + 1)
+
+    def test_credits_note_follows_harness_and_keeps_decimals(self):
+        c = {'codex': {'balance': 250.75, 'entered_at': '2026-12-01T00:00:00+00:00'}}
+        self.assertIn('250.75', '\n'.join(usage.render_credits(c, NOW, timezone.utc)))
+        self.assertEqual(usage.render_credits(c, NOW, timezone.utc, 'claude'), [])
