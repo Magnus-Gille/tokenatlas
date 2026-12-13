@@ -108,8 +108,8 @@ PATTERNS = {
         (r'^source_status\..+$', 'logged'),
     ],
     'cache': [
-        (r'(?:^|\.|\])(?:requests|priced_requests|unpriced_requests|write_tokens|lost_tokens|recache_requests|recaches|excluded_ambiguous_requests|not_applicable_requests_with_cache_writes)$', 'logged'),
-        (r'(?:cost_usd|cost_[a-z0-9]+_usd|share_of_write_cost|share_of_penalty_cost|cache_write_share|saving_1h_vs_5m_usd|longest_gap_hours|longest_gap_minutes)$', 'derived'),
+        (r'(?:^|\.|\])(?:requests|priced_requests|unpriced_requests|write_tokens|lost_tokens|recache_requests|cache_read_tokens|cache_write_tokens|recaches|excluded_ambiguous_requests|not_applicable_requests_with_cache_writes)$', 'logged'),
+        (r'(?:cost_usd|cost_[a-z0-9]+_usd|share_of_write_cost|share_of_cost|share_of_penalty_cost|cache_write_share|saving_1h_vs_5m_usd|longest_gap_hours|longest_gap_minutes)$', 'derived'),
         (r'(?:^|\.)by_model\[\]\.causes\.[a-z0-9_]+$', 'derived'),
     ],
     'overhead': [  # fixed context is measured in characters and converted at chars_per_token: everything but plain counts is an estimate
