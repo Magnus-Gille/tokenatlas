@@ -749,6 +749,10 @@ class AllHarnessLocPluginsSkillsTests(TmpCase):
         self.assertEqual(tc._skills_from_tool("exec_command", {"command": "bash -lc \"apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: /Users/u/.codex/skills/foo/SKILL.md\n+# hi\n*** End Patch\nEOF\""}), [])
         self.assertEqual(tc._skills_from_tool("shell", {"command": ["apply_patch", "*** Begin Patch\n*** Update File: /u/skills/bar/SKILL.md\n+hi\n*** End Patch"]}), [])
         self.assertEqual(tc._skills_from_tool("Bash", {"command": "cat >/u/skills/baz/SKILL.md"}), [])
+        self.assertEqual(tc._skills_from_tool("Bash", {"command": "sed -i 's/a/b/' /u/.codex/skills/deploy/SKILL.md"}), [])
+        # Real shell reads (even with earlier redirects or the word apply_patch) must still count
+        self.assertEqual(tc._skills_from_tool("Bash", {"command": "ls 2>/dev/null; cat /u/.codex/skills/deploy/SKILL.md"}), ["deploy"])
+        self.assertEqual(tc._skills_from_tool("Bash", {"command": "rg -n apply_patch /u/.codex/skills/deploy/SKILL.md"}), ["deploy"])
 
         cid = "ag-skill-author"
         logs = self.tmp / "antigravity" / "brain" / cid / ".system_generated" / "logs"

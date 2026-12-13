@@ -44,7 +44,13 @@ _SKILL_PATH = re.compile(r"""(?:~|/)[^\s'"`]*?/skills/(?P<name>[A-Za-z0-9][A-Za-
 _SKILL_TOOLS = frozenset({"Skill", "skill", "use_skill", "load_skill"})
 _SKILL_READ_TOOLS = frozenset({"Read", "read_file", "view_file", "read"})
 _SKILL_SHELL_TOOLS = frozenset({"Bash", "bash", "exec", "exec_command", "shell", "shell_command", "local_shell", "run_command"})
-_SHELL_WRITE_RE = re.compile(r"(?:>>?\s*|\b(?:tee|cp|mv)\s+)[^\n]*SKILL\.md|\*\*\*\s*(?:Add|Update|Delete)\s+File:[^\n]*SKILL\.md")
+_SHELL_WRITE_RE = re.compile(
+    r">>\s*[^\s;&|]*SKILL\.md"
+    r"|>\s*[^\s;&|]*SKILL\.md"
+    r"|\b(?:tee|cp|mv|install)\b[^;\n&|]*SKILL\.md"
+    r"|\bsed\b[^;\n&|]*\s-i(?:\S*)?\b[^;\n&|]*SKILL\.md"
+    r"|\*\*\*\s*(?:Add|Update|Delete)\s+File:[^\n]*SKILL\.md"
+)
 _CODEX_EXIT_NONZERO = re.compile(r"(?i)(?:process exited with code|exit code[:\s]+)\s*([1-9]\d*)")
 _AG_ERROR_STATUS = frozenset({"ERROR", "FAILED", "CANCELLED", "CANCELED"})
 _NON_PLUGIN_NS = frozenset({"default_api", "http", "https", "file", "data", "mailto"})
@@ -456,7 +462,7 @@ def _skills_from_tool(name: object, args: dict | None = None, raw_text: str | No
         if not shell_texts and isinstance(raw_text, str) and "SKILL.md" in raw_text:
             shell_texts.append(raw_text)
         for txt in shell_texts:
-            if not _SHELL_WRITE_RE.search(txt) and not _codex_has_apply_patch(args or {}, txt):
+            if not _SHELL_WRITE_RE.search(txt):
                 candidates.append(txt)
     for text in candidates:
         for m in _SKILL_PATH.finditer(text):
