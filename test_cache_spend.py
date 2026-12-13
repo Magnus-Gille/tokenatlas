@@ -239,10 +239,6 @@ class ReviewFindingTests(unittest.TestCase):
         self.assertIn('session_id', cache_spend.analyze(records, TABLE, keep_ids=True)['resume_tax'][0])
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 class ByHarnessTests(unittest.TestCase):
     def test_by_harness_lists_every_harness_with_status_and_labels(self):
         result = cache_spend.analyze([req(0, 0, 0, 60000)], TABLE)
@@ -255,6 +251,19 @@ class ByHarnessTests(unittest.TestCase):
         self.assertIsNone(rows['claude']['reason'])
         self.assertEqual(rows['claude']['requests'], 1)
 
+    def test_by_harness_skips_synthetic_ids_like_applicable(self):
+        records = [req(0, 0, 0, 60000), dict(req(1, 10, 0, 60000), id_synthetic=True)]
+        result = cache_spend.analyze(records, TABLE)
+        claude = {h['harness']: h for h in result['by_harness']}['claude']
+        self.assertEqual(claude['requests'], result['applicable']['requests'])
+        self.assertEqual(claude['excluded_ambiguous_requests'], 1)
+        self.assertEqual(claude['cache_write_tokens'], 60000)
+
+    def test_text_uses_human_cache_model_labels(self):
+        text = cache_spend.render_text(cache_spend.analyze([req(0, 0, 0, 60000)], TABLE))
+        self.assertIn('explicit 5m/1h cache', text)
+        self.assertNotIn('explicit_ttl', text)
+
     def test_cause_labels_and_consistent_keys(self):
         result = cache_spend.analyze([req(0, 0, 0, 60000)], TABLE)
         labels = {c['cause']: c['label'] for c in result['causes']}
@@ -264,3 +273,7 @@ class ByHarnessTests(unittest.TestCase):
             self.assertIn('recache_cost_usd', block)
             for c in block['causes']:
                 self.assertTrue({'cause', 'label', 'requests', 'cost_usd', 'share_of_cost'} <= set(c))
+
+
+if __name__ == '__main__':
+    unittest.main()

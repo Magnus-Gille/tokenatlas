@@ -51,18 +51,22 @@ def cause_label(cause):
     return CAUSE_LABELS.get(cause, cause.replace('_', ' '))
 
 
+CACHE_MODEL_LABEL = {'explicit_ttl': 'explicit 5m/1h cache', 'implicit': 'implicit cache', 'none': 'no cache counters'}
+
+
 def _by_harness(records, inside, causes_by_harness):
     """One entry per harness: its cache model (from the capability registry), whether `cache` analysed it and why not, and what it logged
     in the window. `analysed` harnesses carry the requests and re-caches counted; the others only their request and cache counters."""
     out = []
     for name in harnesses.NAMES:
         model = harnesses.HARNESSES[name]['cache_model']
-        mine = [r for r in records if r['harness'] == name and inside(r)]
+        mine = [r for r in records if r['harness'] == name and inside(r) and not r.get('id_synthetic')]  # as in `applicable`: ambiguous identities are left out
+        excluded = sum(1 for r in records if r['harness'] == name and inside(r) and r.get('id_synthetic'))
         analysed = model in ('explicit_ttl', 'implicit')
         entry = dict(harness=name, label=harnesses.HARNESSES[name]['label'], cache_model=model,
                      status='analysed' if analysed else 'not_applicable',
                      reason=None if analysed else NOT_APPLICABLE_REASON['none'],
-                     requests=len(mine),
+                     requests=len(mine), excluded_ambiguous_requests=excluded,
                      cache_read_tokens=sum(_int((r.get('tokens') or {}).get('cache_read')) for r in mine),
                      cache_write_tokens=sum(_int((r.get('tokens') or {}).get('cache_write')) for r in mine))
         if analysed:
@@ -504,7 +508,7 @@ def _render_harnesses(result):
     lines = ['', 'Cache model by harness']
     for h in rows:
         what = 'analysed' if h['status'] == 'analysed' else 'not applicable: ' + h['reason']
-        lines.append(f"  {h['label']:<12} {h['cache_model']:<12} {h['requests']:>8,} requests  cache read {h['cache_read_tokens']:,} / write {h['cache_write_tokens']:,} tokens  {what}")
+        lines.append(f"  {h['label']:<12} {CACHE_MODEL_LABEL.get(h['cache_model'], h['cache_model']):<22} {h['requests']:>8,} requests  cache read {h['cache_read_tokens']:,} / write {h['cache_write_tokens']:,} tokens  {what}")
     return lines
 
 

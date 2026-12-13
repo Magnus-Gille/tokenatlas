@@ -40,7 +40,7 @@ METER_NOTES = {
     'codex': 'no readings yet (Codex writes them in every rollout)',
     'pi': _NO_VENDOR_METER,
     'opencode': _NO_VENDOR_METER,
-    'antigravity': _NO_VENDOR_METER,
+    'antigravity': 'no continuous vendor meter; a meter row appears after a logged 429 rejection',
 }
 
 NAMES = tuple(HARNESSES)

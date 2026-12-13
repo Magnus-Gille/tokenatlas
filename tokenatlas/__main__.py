@@ -191,9 +191,18 @@ def _long_span_note(p):
     return f" · spans {duration/86400:.1f} days, includes {_plural(subs,'child request')} from {_plural(p.get('rolled_up_subagents') or 0,'subagent')}"
 
 
-def _no_data(first,last,zone,hint=None):
-    """NoData for an empty range: when the history has data elsewhere, say where it is (TOKEN-251) and carry first/last_event in JSON error.details."""
-    if not last:return NoData()
+def _scope_bounds(everything,harness=None,project=None):
+    """(first_event, last_event) over the records of the --harness/--project scope (the whole history without them)."""
+    return window_mod.event_bounds(_select_records(everything,None,None,harness,project) if (harness or project) else everything)
+
+
+def _no_data(first,last,zone,hint=None,scope=None):
+    """NoData for an empty range: when the history (within `scope`, a {'harness':..,'project':..} filter) has data elsewhere, say where it is
+    (TOKEN-251) and carry first/last_event in JSON error.details; when the filter itself matches nothing, say so."""
+    if not last:
+        named={k:v for k,v in (scope or {}).items() if v}
+        if named:return NoData('No data for this filter at all ('+', '.join(f'{k} {v}' for k,v in named.items())+').','Remove --harness/--project or check the name.',{'first_event':None,'last_event':None,'filter_matches_nothing':True})
+        return NoData()
     return NoData(window_mod.empty_message(first,last,zone),hint or 'Pass --start/--end around the dates above, or remove filters.',{'first_event':first,'last_event':last})
 
 
@@ -947,8 +956,8 @@ def _main(argv=None):
                         r['plan_source']='observed' if r.get('plan_type') else ('manual' if manual else 'n/a' if r['harness'] in subscriptions.NO_PLAN_HARNESSES else 'none')
                         if r['plan_source']=='manual':r['plan_type']=manual
                 zone=ZoneInfo(args.timezone) if args.timezone else _usage.local_zone()  # None: the platform's rules for each date
-                first_event,last_event=window_mod.event_bounds(everything)
-                if not selected and not rows:raise _no_data(first_event,last_event,zone)  # meters are account-wide: with readings, an empty range still shows them
+                first_event,last_event=_scope_bounds(everything,args.harness,args.project)
+                if not selected and not rows:raise _no_data(first_event,last_event,zone,scope={'harness':args.harness,'project':args.project})  # meters are account-wide: with readings, an empty range still shows them
                 local=frozenset(history.local_source_paths()) if (args.titles or args.activity) else frozenset()
                 titles_memo={}
                 owner={id(r):a for r,a in zip(everything,assigned)}
@@ -1132,8 +1141,8 @@ def _main(argv=None):
                     global_ranked=shared.call(prompts.top_prompts,everything,table,args.limit,args.by,assigned=assigned)
                     result=global_ranked if not filtered else prompts.top_prompts(everything,table,args.limit,args.by,keep,assigned=assigned)
                 kept=prompt_store.update(store,everything,table,history.machine,args.limit,args.by,local=history.local_source_paths(),ranked=global_ranked,assigned=assigned,revision=history.revision,history_token=history.revision_token,prices=budget.table_id(table)) if args.keep_text else None
-                first_event,last_event=window_mod.event_bounds(everything)
-                if not selected:raise _no_data(first_event,last_event,ZoneInfo('UTC'))  # after the store refresh: the stored text follows the global ranking, not the filters
+                first_event,last_event=_scope_bounds(everything,args.harness,args.project)
+                if not selected:raise _no_data(first_event,last_event,ZoneInfo('UTC'),scope={'harness':args.harness,'project':args.project})  # after the store refresh: the stored text follows the global ranking, not the filters
                 with progress.step('Limit hits'):hits=shared.call(limits.limit_hits,everything,events,table,assigned=assigned)  # windows come from the whole history; the CLI filters then pick the hits
                 all_hits=hits
                 if filtered:hits=limits.scope_hits(hits,selected,args.harness,start,end,args.project,universe=everything,assigned=assigned)

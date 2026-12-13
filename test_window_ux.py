@@ -44,8 +44,9 @@ class UsageRender(unittest.TestCase):
         out = self.view([rec('antigravity', i=1), rec('pi', i=2), rec('opencode', i=3)])
         self.assertEqual([n['harness'] for n in out['meter_notes']], ['pi', 'opencode', 'antigravity'])
         text = usage.render_text(out, timezone.utc)
-        for h in ('antigravity', 'pi', 'opencode'):
+        for h in ('pi', 'opencode'):
             self.assertIn(f'  {h}: no vendor meter in local logs; 429 rejections count under limit hits', text)
+        self.assertIn('  antigravity: no continuous vendor meter; a meter row appears after a logged 429 rejection', text)
         self.assertNotIn('no readings yet', text)
 
     def test_claude_without_reading_keeps_its_own_hint(self):
@@ -66,8 +67,12 @@ class UsageRender(unittest.TestCase):
         for h in harnesses.NAMES:
             self.assertTrue(harnesses.meter_note(h))
         for h in harnesses.NAMES:
-            if not harnesses.HARNESSES[h].get('plan_meter'):
-                self.assertIn('no vendor meter', harnesses.meter_note(h))
+            note = harnesses.meter_note(h)
+            if harnesses.HARNESSES[h].get('plan_meter'):  # a harness with a plan meter never claims there is none
+                self.assertNotIn('no vendor meter', note)
+                self.assertTrue('no readings yet' in note or 'a meter row appears' in note, h)
+            else:
+                self.assertIn('no vendor meter', note)
 
 
 class Cli(unittest.TestCase):
@@ -83,6 +88,18 @@ class Cli(unittest.TestCase):
         details = json.loads(err)['error']['details']
         self.assertEqual(details['last_event'], '2026-09-03T10:00:00+00:00')
         self.assertEqual(details['first_event'], details['last_event'])
+
+    def test_empty_range_hint_follows_harness_filter(self):
+        code, out, err = self.run_cli('usage', '--harness', 'pi', '--start', '2027-01-01', '--timezone', 'UTC')
+        self.assertEqual(code, 4)
+        self.assertIn('No data for this filter at all', err)
+        self.assertNotIn('Last data', err)
+        code, out, err = self.run_cli('usage', '--harness', 'pi', '--start', '2027-01-01', '--timezone', 'UTC', '--json')
+        details = json.loads(err)['error']['details']
+        self.assertEqual((details['first_event'], details['last_event']), (None, None))
+        code, out, err = self.run_cli('top', '--harness', 'pi')
+        self.assertEqual(code, 4)
+        self.assertIn('No data for this filter at all', err)
 
     def test_usage_header_has_zone_and_window_json(self):
         code, out, err = self.run_cli('usage', '--start', '2026-09-01', '--end', '2026-10-01', '--timezone', 'UTC')

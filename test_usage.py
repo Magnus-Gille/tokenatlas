@@ -55,6 +55,37 @@ class UsageBuildTests(unittest.TestCase):
         self.assertIn('free', text)
         self.assertIn('local', text)
 
+    def test_cost_by_class_incomplete_when_a_request_is_incomplete(self):
+        recs = [rec(fresh_input=1000, i=1), dict(rec(fresh_input=1000, i=2), complete=False)]
+        out = usage.build(recs, pricing.load_prices(), now=NOW)
+        self.assertFalse(out['totals']['cost_complete'])
+        self.assertFalse(out['totals']['cost_by_class']['complete'])
+        self.assertFalse(out['models'][0]['cost_by_class']['complete'])
+        self.assertIn('priced part only', usage.render_text(out))
+
+    def test_group_status_without_priced_kinds_is_not_partial(self):
+        self.assertEqual(usage._group_status({'free': 1, 'missing': 1}), 'missing')
+        self.assertEqual(usage._group_status({'free': 1, 'local': 1}), 'local')
+        self.assertEqual(usage._group_status({'local': 1, 'missing': 2}), 'missing')
+        self.assertEqual(usage._group_status({'priced': 1, 'missing': 1}), 'partial')
+        self.assertEqual(usage._group_status({'priced': 1, 'free': 1}), 'priced')
+
+    def test_free_in_another_currency_is_not_free(self):
+        self.assertEqual(usage._request_status({'status': 'free'}, None), 'missing')
+        self.assertEqual(usage._request_status({'status': 'free'}, 0.0), 'free')
+
+    def test_harness_and_totals_rows_use_the_status_wording(self):
+        out = usage.build([rec('opencode', 'big-pickle', 'opencode', i=1, fresh_input=500)], pricing.load_prices(), now=NOW)
+        self.assertEqual(out['harnesses'][0]['price_status'], 'free')
+        self.assertEqual(out['totals']['price_status'], 'free')
+        text = usage.render_text(out)
+        self.assertNotIn('≥$0.00', text)
+        self.assertIn('list price $0.00 (free ($0 list price))', text)
+        out = usage.build([rec('opencode', 'qwen3:8b', 'ollama', i=1, fresh_input=500)], pricing.load_prices(), now=NOW)
+        text = usage.render_text(out)
+        self.assertNotIn('$0.00', text)
+        self.assertIn('list price local (local model, no list price)', text)
+
     def test_partly_unpriced_model_is_partial(self):
         recs = [rec(fresh_input=10, i=1), rec(model='claude-sonnet-5-5', i=2, fresh_input=10)]
         recs[1]['tariff'] = {'speed': 'bogus'}  # an unknown speed has no price
