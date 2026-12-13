@@ -1812,7 +1812,11 @@ _AG_RESET_REL_RE = re.compile(
 )
 _AG_FIVE_HOUR_RE = re.compile(r"\b(?:5|five)[- ]hour\b", re.I)
 _AG_WEEKLY_RE = re.compile(r"\b(?:weekly|7[- ]day)\b", re.I)
-_AG_GEMINI_LIMIT_RE = re.compile(r"\bgemini\b(?:\s+\w+){0,2}\s+(?:quota|usage|limit)\b", re.I)
+_AG_GEMINI_LIMIT_RE = re.compile(
+    r"\bgemini(?:[\s\-]+(?:\d+(?:\.\d+)*|[a-z0-9_]+)){0,3}\s+(?:quota|usage|limit)\b"
+    r"|\b(?:quota|usage|limit)\b(?:\s+(?:exceeded|reached|exhausted|for|on|of|in|by|the|your|our|all|models?))+\s+gemini\b",
+    re.I,
+)
 _AG_TRAJ_SOURCE_INT = {
     1: "antigravity-app",   # CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT
     17: "antigravity-cli",  # CORTEX_TRAJECTORY_SOURCE_CLI
@@ -1854,33 +1858,78 @@ def _open_sqlite_readonly(path: Path):
     """
     resolved = Path(path).expanduser().resolve()
     wal = Path(str(resolved) + "-wal")
+    shm = Path(str(resolved) + "-shm")
     has_wal = False
+    has_shm = False
     is_wal_db = False
     try:
         has_wal = wal.is_file() and wal.stat().st_size > 0
+        has_shm = shm.is_file()
         with resolved.open("rb") as fh:
             hdr = fh.read(20)
             is_wal_db = len(hdr) >= 20 and hdr[:16] == b"SQLite format 3\x00" and hdr[18:20] == b"\x02\x02"
     except OSError:
         pass
-    if is_wal_db and not has_wal:
-        # Settled WAL database (no non-empty -wal sidecar): open directly with mode=ro&immutable=1
-        # so SQLite never creates or deletes -wal/-shm sidecars. If an active writer races and causes
-        # a DatabaseError during the probe, fall through to the locked mode=ro / temp-copy path.
+    def _open_immutable() -> sqlite3.Connection | None:
         imm_con = None
         try:
             imm_con = sqlite3.connect(resolved.as_uri() + "?mode=ro&immutable=1", uri=True, isolation_level=None)
             imm_con.execute("PRAGMA query_only=ON")
             imm_con.execute("SELECT 1 FROM sqlite_master LIMIT 1")
+            return imm_con
         except sqlite3.DatabaseError:
             if imm_con is not None:
                 imm_con.close()
-                imm_con = None
-        else:
+            return None
+
+    if is_wal_db and not has_wal:
+        # Settled WAL database (no non-empty -wal sidecar): open directly with mode=ro&immutable=1
+        # so SQLite never creates or deletes -wal/-shm sidecars. The probe catches immediate
+        # header/schema errors, while History.fingerprint() detects concurrent writes.
+        imm_con = _open_immutable()
+        if imm_con is not None:
             try:
                 yield imm_con
             finally:
                 imm_con.close()
+            return
+    if is_wal_db and has_wal and not has_shm:
+        # Active WAL without an existing -shm sidecar: opening in-place with mode=ro would create
+        # -shm in the source directory (especially on Windows where chmod does not block writes).
+        # Copy -wal BEFORE .db so a concurrent checkpoint leaves .db with the newer frames rather
+        # than pairing an old .db with a truncated -wal; if -wal disappears (writer closed), open
+        # as a settled immutable WAL instead of creating -shm via mode=ro.
+        tmpdir = tempfile.TemporaryDirectory(prefix="tokenatlas-ag-")
+        tmp_db = Path(tmpdir.name) / resolved.name
+        copied = False
+        try:
+            shutil.copy2(wal, Path(str(tmp_db) + "-wal"))
+            shutil.copy2(resolved, tmp_db)
+            copied = True
+        except OSError:
+            tmpdir.cleanup()
+            try:
+                wal_still_present = wal.is_file() and wal.stat().st_size > 0
+            except OSError:
+                wal_still_present = False
+            if not wal_still_present:
+                imm_con = _open_immutable()
+                if imm_con is not None:
+                    try:
+                        yield imm_con
+                    finally:
+                        imm_con.close()
+                    return
+        if copied:
+            tmp_con = None
+            try:
+                tmp_con = sqlite3.connect(str(tmp_db), isolation_level=None)
+                tmp_con.execute("PRAGMA query_only=ON")
+                yield tmp_con
+            finally:
+                if tmp_con is not None:
+                    tmp_con.close()
+                tmpdir.cleanup()
             return
     con = None
     try:
@@ -1913,8 +1962,8 @@ def _open_sqlite_readonly(path: Path):
         if has_wal:
             with tempfile.TemporaryDirectory(prefix="tokenatlas-ag-") as tmpdir:
                 tmp_db = Path(tmpdir) / resolved.name
-                shutil.copy2(resolved, tmp_db)
                 shutil.copy2(wal, Path(str(tmp_db) + "-wal"))
+                shutil.copy2(resolved, tmp_db)
                 con = sqlite3.connect(str(tmp_db), isolation_level=None)
                 try:
                     con.execute("PRAGMA query_only=ON")
@@ -2305,12 +2354,12 @@ def _antigravity_limit_quota(text: str, event_ts: datetime | None = None) -> dic
         reached = "five_hour"
         window_minutes = 300
         window_slot = "five_hour"
-    elif "individual quota" in low:
-        reached = "individual_quota"
     elif _AG_WEEKLY_RE.search(low):
         reached = "weekly"
         window_minutes = 10080
         window_slot = "seven_day"
+    elif "individual quota" in low:
+        reached = "individual_quota"
     elif "daily" in low:
         reached = "daily"
     if "third-party" in low or "third party" in low:

@@ -2258,6 +2258,23 @@ class AntigravityReviewRound2Tests(unittest.TestCase):
         self.assertFalse(Path(str(db) + "-wal").exists())
         self.assertFalse(Path(str(db) + "-shm").exists())
 
+        # Verify Gemini limit_id patterns and weekly/individual precedence
+        for msg in (
+            "Gemini 3.5 Flash quota exceeded",
+            "gemini-4-neon quota exceeded",
+            "quota exceeded for Gemini models",
+            "Gemini Pro quota exceeded",
+        ):
+            q = why._antigravity_limit_quota(msg)
+            self.assertIsNotNone(q, msg)
+            self.assertEqual(q["limit_id"], "gemini", msg)
+        q_sw = why._antigravity_limit_quota("5-hour usage limit reached. Switch to Gemini models.")
+        self.assertEqual(q_sw["reached"], "five_hour")
+        self.assertIsNone(q_sw["limit_id"])
+        q_ind_wk = why._antigravity_limit_quota("individual weekly quota reached")
+        self.assertEqual(q_ind_wk["reached"], "weekly")
+        self.assertEqual(q_ind_wk["windows"][0]["minutes"], 10080)
+
 
 if __name__ == "__main__":
     unittest.main()
