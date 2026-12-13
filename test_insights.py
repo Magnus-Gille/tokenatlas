@@ -747,6 +747,13 @@ class InterruptedTurnsFact(unittest.TestCase):
         self.assertIn('turns interrupted by the user: 1', text)
         self.assertNotIn('wasted', text.lower())
 
+    def test_an_imported_harness_name_never_reaches_the_not_logged_list(self):
+        rows = self.rows() + [ob('x1', '2026-09-03T11:00:00+00:00', model='gpt-a', fresh=1000, session='x', turn='tx', harness='acme-internal-agent')]
+        v = by_id(cost_facts(rows, TABLE))['interrupted_turns']['values']
+        self.assertEqual(v['interrupt_not_logged'], [])
+        self.assertNotIn('acme-internal-agent', json.dumps(by_id(cost_facts(rows, TABLE))['interrupted_turns']))
+        self.assertNotIn('acme-internal-agent', insights.render_text(cost_facts(rows, TABLE)))
+
     def test_omitted_when_nothing_was_interrupted(self):
         self.assertNotIn('interrupted_turns', by_id(cost_facts(self.rows(False), TABLE)))
 

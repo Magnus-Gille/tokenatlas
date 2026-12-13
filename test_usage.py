@@ -120,6 +120,14 @@ class ThreadsAndWindowTests(unittest.TestCase):
     def assigned(self, rs):
         return [(r['harness'], r['session'], r['turn_id'], 'own') if r.get('turn_id') else None for r in rs]
 
+    def test_thread_label_column_fits_the_longest_label(self):
+        view = {'rows': [dict(unassigned=False, title=None, project='app', harness='claude', session='s-' + 'x' * 70, first_ts='2026-12-01T10:00:00+00:00',
+                              total_tokens=5, token_share=0.5, cost=1.0, cost_complete=True, requests=1),
+                         dict(unassigned=False, title='short', project='app', harness='claude', session='s2', first_ts='2026-12-01T10:00:00+00:00',
+                              total_tokens=5, token_share=0.5, cost=1.0, cost_complete=True, requests=1)], 'hidden': 0, 'hidden_tokens': 0}
+        lines = [l for l in usage._threads_text(view, timezone.utc) if l.startswith('  ')]
+        self.assertEqual(len({len(l) for l in lines}), 1)  # every row is the same width: the numbers line up
+
     def test_thread_shares_add_up_with_unassigned_row(self):
         rs = self.recs()[:3]
         out = usage.build(rs, self.table, now=NOW, assigned=self.assigned(rs), top_threads=2)
@@ -277,6 +285,18 @@ class TitlesTests(unittest.TestCase):
         view = usage.build([rec(fresh_input=1, i=1)], pricing.load_prices(), now=NOW, assigned=[None])['threads']
         usage.enrich_threads(view, [rec(fresh_input=1, i=1)], [None])
         self.assertNotIn('title', view['rows'][0])
+
+
+
+class MadeTextWording(unittest.TestCase):
+    def test_singular_plural_and_made_wording(self):
+        from tokenatlas.usage import _made_text
+        made = dict(pr_refs=[], pr_create_commands=0, commit_subjects=1, edits=2, edits_partial=False, lines_added=None)
+        one = _made_text(dict(made=made, context_turns=dict(read=1, sampled=1, of=1)), '')[0]
+        many = _made_text(dict(made=made, context_turns=dict(read=3, sampled=3, of=3)), '')[0]
+        self.assertIn('made in all 1 turn:', one)
+        self.assertIn('made in all 3 turns:', many)
+        self.assertNotIn('seen', one + many)
 
 
 if __name__ == '__main__':

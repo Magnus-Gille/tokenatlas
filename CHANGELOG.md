@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file. The project fol
 
 ## [Unreleased]
 
+### Added
+
+- Central harness registry (`tokenatlas/harnesses.py`, TOKEN-248) with per-harness capabilities, replacing the hardcoded harness tuples across the CLI, history, limits, overhead, insights, report and resume code. `usage`, `top`, `overhead`, `cache` and `doctor` JSON, and the report data, carry a top-level `capabilities` map (additive; schema versions unchanged). An unsupported capability is `null` / `"n/a"` / `"not_applicable"`, never `false` or `0`.
+
+### Changed
+
+- `top --json` `interrupted` is `null` (not `false`) for Antigravity, whose logs never record a user stop; the interrupted-turns insight wording now says so. `overhead --json` `components_available` is `null` where the harness records no components (Pi, OpenCode) and `false` where it does but none were found; new `components_supported`.
+- `top --json` rows carry `inputs`, `activity` (shell, edits, web, subagents; null where the harness cannot be read) and `context_source` (TOKEN-249), matching what the text view shows, which now prints the same activity counts. Without `--keep-text` they are read now from local logs (never stored), for the first 50 rows only, with one transcript parse per file. `title` and `final` are text, so they stay behind `--with-text` as before (`final` needs `--keep-text`). `interrupted` and `stopped_request_at` are null for harnesses that do not log a stop; `plan_source` is `n/a` for Pi and OpenCode and null when no row carries it; `usage` meters only take a manual plan for Claude and Antigravity, in the canonical form `plan set` stores.
+
 ## [1.35.0] - 2026-12-13
 
 ### Added
@@ -12,6 +21,7 @@ All notable changes to this project are documented in this file. The project fol
 - Historical 5-hour and weekly plan quota windows (TOKEN-242): reconstructs distinct 5h (`300m`) and weekly (`10080m`) quota windows across Codex rollouts, Claude statusline/429 records, and Antigravity 429 windows with feature (`main`, `subagents`, `code_review`), surface, token/cache-read, and list-price USD breakdowns. Exposed via `tokenatlas quota history [--days N] [--harness H] [--json]` (`tokenatlas.quota_history/1`), `tokenatlas usage --history`, and side-by-side 5-hour and weekly tables in the HTML report.
 - Messages and turns over time plus enriched thread & project attribution (TOKEN-243): `tokenatlas usage --messages` and the HTML report analytics toggle (`Tokens` | `Cost` | `Messages/Turns`, groupable by model, surface, or harness) track user turns, API requests, tokens per turn, and list-price cost per turn; `usage` threads add `model_mix`, `efforts`, `service_tiers`, `surfaces`, and optional `quota_share_5h`/`quota_share_7d`, plus `by_project` per-project thread shares.
 - Antigravity quota meters and Gemini vs Third-Party 5h/7d buckets (TOKEN-244): surfaces Antigravity 429 `ResourceExhausted` quota windows in `quota_status` / `usage` alongside Claude and Codex, splits Antigravity 5h/7d activity into Gemini (`google`) vs Third-Party (`anthropic`/`openai`) in `usage` and the HTML report, and prints an explicit notice when recent Claude usage has no active statusline readings (Claude Desktop, Cowork, `claude -p`).
+
 
 ## [1.34.0] - 2026-12-13
 

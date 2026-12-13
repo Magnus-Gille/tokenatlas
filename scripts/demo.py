@@ -357,6 +357,10 @@ def codex_rollout(w, rng, name, key, t0, n, models, *, kind='tui', parent=None, 
         if rng.random() < .5:
             rows.append(row(t, 'response_item', {'type': 'function_call', 'name': 'exec_command', 'call_id': 'call_' + hexid(rng, 8),
                                                  'arguments': json.dumps({'cmd': 'python -m pytest -q'})}))
+        if rng.random() < .4:  # an edit: apply_patch inside an exec call is what turn_context counts as an edit
+            patch = f'*** Begin Patch\n*** Update File: {cwd}/src/app.py\n@@\n-old\n+new\n*** End Patch'
+            rows.append(row(t, 'response_item', {'type': 'function_call', 'name': 'exec_command', 'call_id': 'call_' + hexid(rng, 8),
+                                                 'arguments': json.dumps({'cmd': f"apply_patch <<'EOF'\n{patch}\nEOF"})}))
         delta = rng.randint(12500, 16000) if i == 0 else rng.randint(300, 6000) if rng.random() > .2 else rng.randint(8000, 15000)
         prev, ctx = ctx, ctx + delta
         out = rng.randint(250, 2400)
@@ -380,6 +384,16 @@ def codex_rollout(w, rng, name, key, t0, n, models, *, kind='tui', parent=None, 
 
 
 # ----- Pi and OpenCode -------------------------------------------------------------------------------------
+
+def pi_tool_calls(rng, cwd, i):
+    """Pi toolCall blocks as turn_context reads them: bash with arguments.command (shell), edit with a path (edits)."""
+    blocks = []
+    if rng.random() < .5:
+        blocks.append({'type': 'toolCall', 'id': f'tc_{i}_b', 'name': 'bash', 'arguments': {'command': 'python -m pytest -q'}})
+    if rng.random() < .4:
+        blocks.append({'type': 'toolCall', 'id': f'tc_{i}_e', 'name': 'edit', 'arguments': {'path': f'{cwd}/src/app.py', 'oldText': 'old', 'newText': 'new'}})
+    return blocks
+
 
 def pi_session(w, rng, sid, key, t0, n, provider, model, turn_len=6):
     cwd = PROJECTS[key]
@@ -408,7 +422,7 @@ def pi_session(w, rng, sid, key, t0, n, provider, model, turn_len=6):
                             'arguments': {'number': 42}})
         rows.append({'type': 'message', 'id': f'{sid}-{i}', 'timestamp': iso(t),
                      'message': {'role': 'assistant', 'provider': provider, 'model': model, 'responseId': f'resp_{sid}_{i}',
-                                 'usage': usage, 'content': content}})
+                                 'usage': usage, 'content': content + pi_tool_calls(rng, cwd, i)}})
         ctx += out
     write_jsonl(w['pi'] / f'{t0:%Y-%m-%dT%H-%M-%S}_{sid}.jsonl', rows)
 
@@ -457,6 +471,10 @@ def opencode_db(path, rng, script):
             con.execute('INSERT INTO message VALUES (?,?,?,?,?)', (f'{sid}-m{i}', sid, created, created + 4000, json.dumps(data)))
             text = {'type': 'text', 'text': script.final() if i % turn_len == turn_len - 1 or i == n - 1 else script.progress()}
             con.execute('INSERT INTO part VALUES (?,?,?,?,?,?)', (f'{sid}-m{i}-t', f'{sid}-m{i}', sid, created + 3000, created + 3000, json.dumps(text)))
+            for kind, tool, tinput in (('b', 'bash', {'command': 'python -m pytest -q'}), ('e', 'edit', {'filePath': f'{cwd}/src/app.py', 'oldString': 'old', 'newString': 'new'})):
+                if rng.random() < (.5 if kind == 'b' else .4):  # tool parts as turn_context reads them: state.input.command (shell), tool name (edits)
+                    part = {'type': 'tool', 'tool': tool, 'callID': f'{sid}-m{i}-{kind}', 'state': {'status': 'completed', 'input': tinput, 'output': ''}}
+                    con.execute('INSERT INTO part VALUES (?,?,?,?,?,?)', (f'{sid}-m{i}-{kind}', f'{sid}-m{i}', sid, created + 2000, created + 2000, json.dumps(part)))
             ctx += out
         if n >= 3:
             edit_part = {'type': 'tool', 'tool': 'edit', 'state': {'input': {'filePath': f'{cwd}/src/index.ts',

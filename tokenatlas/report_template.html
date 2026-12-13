@@ -194,10 +194,11 @@ const quotaPercent=value=>Number.isInteger(value)?dec(value,0):dec(value,1);
 const quotaLimitLabel=value=>{const text=loc(value);return typeof text==='string'&&text.charCodeAt(0)===1?text.slice(1):text};
 const quotaValidIso=iso=>iso==null||((typeof iso==='string')&&Number.isFinite(Date.parse(iso)));
 const quotaValidPercent=value=>value==null||(typeof value==='number'&&Number.isFinite(value)&&value>=0);
+function quotaHarnesses(){const c=DATA.capabilities;return c?Object.keys(c).filter(h=>c[h]&&c[h].plan_meter):['codex','claude']}  // from the harness registry (TOKEN-248); old reports lack it
 function quotaRows(){
   const rows=Array.isArray(DATA.quota_status)?DATA.quota_status:[],latest=new Map();
   for(const input of rows){
-    if(!input||!['codex','claude','antigravity'].includes(input.harness)||!QUOTA_MINUTES.includes(input.minutes)||
+    if(!input||!quotaHarnesses().includes(input.harness)||!QUOTA_MINUTES.includes(input.minutes)||
        !(input.account===null||typeof input.account==='string')||!(input.plan_type===null||typeof input.plan_type==='string')||
        !quotaValidPercent(input.used_percent)||!quotaValidIso(input.resets_at)||!quotaValidIso(input.observed_at))continue;
     const row={harness:input.harness,account:input.account,plan_type:input.plan_type,minutes:input.minutes,

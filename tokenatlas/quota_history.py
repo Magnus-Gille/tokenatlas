@@ -16,7 +16,7 @@ import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from tokenatlas import insights, plan_metadata, prompts, quota_status, usage_profiles
+from tokenatlas import harnesses, insights, plan_metadata, prompts, quota_status, usage_profiles
 from tokenatlas.terminal import terminal_safe
 
 KINDS = ('fresh_input', 'cache_write', 'cache_read', 'output')
@@ -83,7 +83,7 @@ def _extract_readings(records, quota_events, claude_sidecar, now: datetime):
             if not isinstance(item, dict):
                 continue
             harness = item.get('harness')
-            if harness not in ('claude', 'codex', 'antigravity'):
+            if harness not in harnesses.plan_meter_names():
                 continue
             observed = _time(item.get('ts'))
             if observed is None or observed > now:

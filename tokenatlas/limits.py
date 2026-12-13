@@ -6,7 +6,7 @@ list prices in USD; a request without a complete USD price is counted as unprice
 from bisect import bisect_left, bisect_right
 from datetime import datetime, timedelta, timezone
 
-from tokenatlas import plan_metadata, prompts, why
+from tokenatlas import harnesses, plan_metadata, prompts, why
 
 PROVIDER = {'claude': 'anthropic', 'codex': 'openai'}
 TOP = 3
@@ -366,7 +366,7 @@ def scope_hits(hits, records, harness=None, start=None, end=None, project=None, 
     prefix = None
     if isinstance(session, str):
         head, separator, rest = session.partition(':')
-        if separator and head in ('claude', 'codex', 'pi', 'opencode', 'antigravity'):
+        if separator and head in harnesses.NAMES:
             prefix, session = head, rest
     if prefix is not None and harness is not None and prefix != harness:
         return []  # as History.records: a session prefix that contradicts the harness filter selects nothing

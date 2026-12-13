@@ -152,6 +152,7 @@ class Doctor(Base):
         self.assertEqual(roots['codex'], {'path': str(codex / 'sessions'), 'source': 'CODEX_HOME'})
         self.assertEqual(roots['pi'], {'path': str(self.home / '.pi/agent/sessions'), 'source': 'default'})
         self.assertEqual(set(roots), set(LAYOUT))
+        self.assertEqual(roots['antigravity']['paths'], [str(self.home / '.gemini' / d) for d in ('antigravity', 'antigravity-cli', 'antigravity-ide')])  # every surface refresh reads
 
 
 if __name__ == '__main__':

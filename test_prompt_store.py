@@ -78,6 +78,16 @@ class StoreUnit(unittest.TestCase):
     def test_store_path(self):
         self.assertEqual(prompt_store.store_path(Path('/x/y/history.sqlite3')), Path('/x/y/top-prompts.json'))
 
+    def test_live_contexts_are_capped_and_read_once_per_turn(self):
+        recs = rows(*[(i, 1000000 + i) for i in range(1, 8)])
+        top = prompt_store.prompts.top_prompts(recs, TABLE, 10)['prompts']
+        local = {s for r in recs for s in r['sources']}
+        found = prompt_store.live_contexts(top, recs, 'm1', local, context=fakectx(self.ctx_calls), limit=3)
+        self.assertEqual(sorted(k[2] for k in found), sorted(p['turn_id'] for p in top[:3]))  # rows past the cap get nothing
+        self.assertEqual(len(self.ctx_calls), 3)
+        self.assertTrue(all(c['final'] is None for c in found.values()))
+        self.assertEqual(prompt_store.LIVE_LIMIT, 50)
+
     def test_missing_file_is_empty(self):
         self.assertEqual(prompt_store.load(self.path), {})
 
@@ -522,12 +532,45 @@ class Cli(Base):
         i = max(n for n, l in enumerate(lines) if l.strip() == 'TITLE-TOKEN')  # u3 (rank 1) has the title too, no branch or final
         self.assertEqual(lines[i:i + 4], ['    TITLE-TOKEN', '    feat/x · app', '    1 input', '    final: FINAL-ANSWER shipped'])
         plain = self.top('--json')[1]
-        self.assertNotIn('TITLE-TOKEN', plain)
-        self.assertTrue(all('context' not in p for p in json.loads(plain)['prompts']))
+        self.assertNotIn('TITLE-TOKEN', plain)  # title and final are text: opt-in
+        self.assertTrue(all('title' not in p and 'final' not in p for p in json.loads(plain)['prompts']))
+        self.assertTrue(all('context' not in p and 'text' not in p for p in json.loads(plain)['prompts']))  # the raw context and text stay behind --with-text
         withtext = json.loads(self.top('--json', '--with-text')[1])['prompts']
         by = {p['turn_id']: p.get('context') for p in withtext}
         self.assertEqual(by['u2']['title'], 'TITLE-TOKEN')
         self.assertEqual((by['u2']['branch'], by['u2']['inputs']['count'], by['u2']['final']), ('feat/x', 1, 'FINAL-ANSWER shipped'))
+
+    def test_top_json_rows_carry_inputs_and_activity_and_title_final_only_with_text(self):
+        self.rich_log()
+        rows = {p['turn_id']: p for p in json.loads(self.top('--json')[1])['prompts']}  # no store yet: read from the local logs
+        u2 = rows['u2']
+        self.assertEqual((u2['inputs'], u2['context_source']), (1, 'logs'))
+        self.assertNotIn('title', u2)
+        self.assertNotIn('final', u2)
+        rows = {p['turn_id']: p for p in json.loads(self.top('--json', '--with-text')[1])['prompts']}
+        u2 = rows['u2']
+        self.assertEqual((u2['title'], u2['inputs'], u2['context_source']), ('TITLE-TOKEN', 1, 'logs'))
+        self.assertEqual(u2['activity'], {'shell': 0, 'edits': 0, 'web': 0, 'subagents': 0})
+        self.assertIsNone(u2['final'])  # the final message is text: never without --keep-text
+        self.assertFalse(self.store.exists())  # reading live stores nothing
+        self.keep_rich()
+        rows = {p['turn_id']: p for p in json.loads(self.top('--json', '--with-text')[1])['prompts']}
+        self.assertEqual((rows['u2']['context_source'], rows['u2']['final']), ('stored', 'FINAL-ANSWER shipped'))
+        self.assertEqual(rows['u2']['title'], 'TITLE-TOKEN')
+
+    def test_text_view_shows_counts_but_no_title_for_live_read_turns(self):
+        self.rich_log()
+        code, out, err = self.top()
+        self.assertEqual(code, 0, err)
+        self.assertNotIn('TITLE-TOKEN', out)
+        self.assertIn('1 input', out)  # the same counts the JSON rows carry
+
+    def test_top_json_unreadable_log_gives_nulls(self):
+        self.rich_log()
+        for f in list(why.CLAUDE_PROJECTS.rglob('*.jsonl')):f.unlink()
+        for p in json.loads(self.top('--json', '--with-text')[1])['prompts']:
+            self.assertEqual((p['title'], p['inputs'], p['final'], p['context_source']), (None, None, None, None))
+            self.assertEqual(p['activity'], {'shell': None, 'edits': None, 'web': None, 'subagents': None})
 
     def test_malformed_stored_context_is_normalized_not_fatal(self):
         self.keep_rich()

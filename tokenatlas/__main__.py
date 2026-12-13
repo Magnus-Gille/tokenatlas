@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from tokenatlas.cli_contract import LOCAL as _LocalZone, EXAMPLES, Parser, CLIError, NotFound, NoData, configure_json, emit, error, iso_date
 from tokenatlas import __version__
-from tokenatlas import cloud_sync, progress, shared, statusline, usage_profiles
+from tokenatlas import harnesses, cloud_sync, progress, shared, statusline, usage_profiles
 from tokenatlas.terminal import terminal_safe
 from tokenatlas.resume import resume_command,shell_command as _shell_command
 # The heavy modules (history, report, insights, pricing, why, ...) are imported where they are used, so `tokenatlas statusline`, which Claude Code
@@ -129,7 +129,7 @@ def _sync_cloud(history,db):
 def refresh_all(history):
     """Refresh every harness from its default roots; absent ones are reported, an OSError only fails its own harness. Then rewrites the statusline cache."""
     from tokenatlas import why
-    roots={h:why.harness_root(h)[0] for h in ('claude','codex','pi','opencode','antigravity')}
+    roots={h:why.harness_root(h)[0] for h in harnesses.NAMES}
     order=('ok','partial','missing','error')
     rank=lambda s:order.index(s) if s in order else len(order)
     entries,worst=[],'ok'
@@ -199,14 +199,15 @@ def render_top(result,texts=None,contexts=None):
         cost='n/a' if p['cost'] is None else ('' if p['cost_complete'] else '≥')+f"${p['cost']:.2f}"
         if p.get('credits') is not None:cost+=f" ({'≥' if p['credits_lower_bound'] else '≈'} {credit_rates.fmt(p['credits'])} credits)"
         when=datetime.fromisoformat(p['first_ts']).astimezone(zone).strftime('%Y-%m-%d %H:%M')
-        rows.append((str(i),when,p['harness'],p['project_label'] or '-',subscriptions.label(p.get('plan')),
+        rows.append((str(i),when,p['harness'],p['project_label'] or '-','–' if p['harness'] in subscriptions.NO_PLAN_HARNESSES and p.get('plan')=='unknown' else subscriptions.label(p.get('plan')),
                      ','.join(p['models']) or '-',str(p['requests']),
                      str(p['subagents']),f"{p['total_tokens']/1e6:.2f}",cost))
     widths=[max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
     lines=['  '.join(c.ljust(w) for c,w in zip(r,widths)).rstrip() for r in rows]
     shown=[]
     for line,p in zip(lines[1:],result['prompts']):
-        key=(p['harness'],p['session'],p['turn_id']);shown.append(line+(' · interrupted' if p.get('interrupted') else '')+_long_span_note(p)+('  ['+limits.badge(p['limit_hit'])+']' if p.get('limit_hit') else '')+(' · '+quota_share.line(p['quota_share'],p['harness']) if p.get('quota_share') else ''))
+        key=(p['harness'],p['session'],p['turn_id']);shown.append(line+(' · interrupted' if p.get('interrupted') else '')+_long_span_note(p)+('  ['+limits.badge(p['limit_hit'])+']' if p.get('limit_hit') else ''))
+        if p.get('quota_share'):shown.append('    quota: '+quota_share.line(p['quota_share'],p['harness']))  # own line: the table columns stay aligned whatever the suffix length
         text=(texts or {}).get(key)
         if (contexts or {}).get(key):shown+=context_lines(contexts[key],text)
         elif text:shown.append('    '+text)
@@ -214,6 +215,7 @@ def render_top(result,texts=None,contexts=None):
         command=p.get('resume') or resume_command(p['harness'],p['session'],((contexts or {}).get(key) or {}).get('cwd'))
         if command:shown.append('    resume: '+command)
     lines=[lines[0],*shown]
+    if any(p.get('quota_share') or not p.get('cost_complete') or p.get('credits') is not None for p in result['prompts']):lines.append('legend: ≥ lower bound (some requests unpriced or the share is a floor) · ~ observed from a limit reading · ≈ estimate')
     if len(result['prompts'])<result['total_prompts']:lines.append(f"showing {len(result['prompts'])} of {result['total_prompts']} turns")
     return '\n'.join(lines)
 
@@ -288,7 +290,7 @@ def _select_records(records, start=None, end=None, harness=None, project=None, s
     session_harness, raw_session = None, session
     if isinstance(session, str):
         prefix, separator, candidate = session.partition(':')
-        if separator and prefix in ('claude', 'codex', 'pi', 'opencode', 'antigravity'):
+        if separator and prefix in harnesses.NAMES:
             session_harness, raw_session = prefix, candidate
     if harness is not None and session_harness is not None and harness != session_harness:
         return []
@@ -322,11 +324,13 @@ def _plan_history(history):
     history is loaded once: collect's top and report steps read the same records. Callers treat them as read-only."""
     from tokenatlas import projects, subscriptions
     row=history.connection.execute('SELECT value FROM meta WHERE key=?',(projects.META_KEY,)).fetchone()
-    key=(str(history.path),history.revision,history.revision_token,row[0] if row else None)
+    key=(str(history.path),history.revision,history.revision_token,row[0] if row else None,json.dumps(usage_profiles.load(history.path).get('plans'),sort_keys=True))
     def load():
         records=_resolved(history,history.records())
         records.sort(key=lambda r:(r['ts'],r['harness'],r['id']))  # the report's row order (build_report), so the report can reuse what top derived from this list
-        return (*subscriptions.annotate_with_events(records,history.limit_events()),history.project_resolver)
+        annotated,events=subscriptions.annotate_with_events(records,history.limit_events())
+        subscriptions.apply_profile(annotated,usage_profiles.load(history.path))  # configured plans, like the report (TOKEN-250)
+        return annotated,events,history.project_resolver
     records,events,resolver=shared.history(key,load)
     history.project_resolver=resolver
     return records,events
@@ -489,7 +493,7 @@ def _main(argv=None):
     view.add_parser(commands)
     refresh=commands.add_parser('refresh',help='Import changed files; preserve retained observations.')
     which=refresh.add_mutually_exclusive_group(required=True)
-    which.add_argument('--harness',choices=('claude','codex','pi','opencode','antigravity'),help='Harness to import; required unless --all is given.')
+    which.add_argument('--harness',choices=harnesses.NAMES,help='Harness to import; required unless --all is given.')
     which.add_argument('--all',action='store_true',help='Refresh every harness from its default roots; missing ones are reported as absent.')
     refresh.add_argument('--root',type=Path,help='Override the harness session directory (with --harness); default the harness configured root.')
     refresh.add_argument('--cloud',action='store_true',help='With --all: also pull cloud-session usage after the refresh (sync-cloud). An unreachable service is reported, never fatal.')
@@ -517,7 +521,7 @@ def _main(argv=None):
     report.add_argument('--end',help='Exclusive ISO 8601 date/time; no offset uses the command timezone (UTC for top/insights).')
     report.add_argument('--granularity',choices=('day','hour','minute'),default='day')
     report.add_argument('--timezone',default=DEFAULT_TIMEZONE)
-    report.add_argument('--harness',choices=('claude','codex','pi','opencode','antigravity'))
+    report.add_argument('--harness',choices=harnesses.NAMES)
     report.add_argument('--project',help='A project: its id, a saved directory or its label (worktrees and subdirectories roll up to their repository).')
     report.add_argument('--session')
     report.add_argument('--turn')
@@ -549,7 +553,7 @@ def _main(argv=None):
     top.add_argument('--by',choices=('cost','tokens'),default='cost')
     top.add_argument('--start',help='Inclusive ISO 8601 date/time; no offset uses the command timezone (UTC for top/insights).')
     top.add_argument('--end',help='Exclusive ISO 8601 date/time; no offset uses the command timezone (UTC for top/insights).')
-    top.add_argument('--harness',choices=('claude','codex','pi','opencode','antigravity'))
+    top.add_argument('--harness',choices=harnesses.NAMES)
     top.add_argument('--project',help='A project: its id, a saved directory or its label (worktrees and subdirectories roll up to their repository).')
     top.add_argument('--plan',help='Canonical subscription plan label to include (case-insensitive; use unknown for missing metadata).')
     top.add_argument('--prices',type=Path,help='Price table JSON; default the packaged price table.')
@@ -568,7 +572,7 @@ def _main(argv=None):
     usage.add_argument('--activity',action='store_true',help='Also include tool, MCP/plugin, skill, and lines-of-code activity read from local logs.')
     usage.add_argument('--history',action='store_true',help='Also include historical 5-hour and weekly plan usage windows.')
     usage.add_argument('--messages',action='store_true',help='Also include user turns and requests over time by model and surface.')
-    usage.add_argument('--harness',choices=('claude','codex','pi','opencode','antigravity'))
+    usage.add_argument('--harness',choices=harnesses.NAMES)
     usage.add_argument('--project',help='A project: its id, a saved directory or its label.')
     usage.add_argument('--timezone',help='IANA timezone for dates and reset times (default: this machine\'s).')
     usage.add_argument('--prices',type=Path,help='Price table JSON; default the packaged price table.')
@@ -577,7 +581,7 @@ def _main(argv=None):
     activity_cmd.add_argument('--start',help='Inclusive ISO 8601 date/time; no offset uses --timezone.')
     activity_cmd.add_argument('--end',help='Exclusive ISO 8601 date/time; no offset uses --timezone.')
     activity_cmd.add_argument('--by',choices=('day','week'),default='day',help='Bucket size for activity over time (day or week; default day).')
-    activity_cmd.add_argument('--harness',choices=('claude','codex','pi','opencode','antigravity'))
+    activity_cmd.add_argument('--harness',choices=harnesses.NAMES)
     activity_cmd.add_argument('--project',help='A project: its id, a saved directory or its label.')
     activity_cmd.add_argument('--max-turns',type=int,default=200,help='Maximum number of largest turns (by tokens) to inspect from local logs (default 200).')
     activity_cmd.add_argument('--timezone',help='IANA timezone for buckets and dates without offsets (default: this machine\'s).')
@@ -610,7 +614,7 @@ def _main(argv=None):
                                              'request history from refresh/collect does not include them, and only --refresh scans the harness session logs and writes them. '
                                              'An empty result carries a reason and reason_code explaining why.')
     overhead.add_argument('--refresh',action='store_true',help='Scan the default harness session roots and store overhead rows before reporting (slow on large histories).')
-    overhead.add_argument('--harness',choices=('claude','codex','pi','opencode','antigravity'))
+    overhead.add_argument('--harness',choices=harnesses.NAMES)
     overhead.add_argument('--since',help='Inclusive ISO timestamp of the session start, e.g. 2026-10-11T00:00:00+02:00 or 2026-10-11T00:00:00Z; a timestamp without an offset is read as UTC.')
     overhead.add_argument('--json',action='store_true')
     collect=commands.add_parser('collect',help='One scheduled run under a lock: refresh, top text if opted in, report, remote sync, report again.')
@@ -659,7 +663,7 @@ def _main(argv=None):
     show.add_argument('--at',help='With --used: when you read it (ISO; default now).')
     qhist=quota.add_parser('history',help='Historical 5-hour and weekly plan usage windows with feature, surface, token, and list-price breakdowns.')
     qhist.add_argument('--days',type=int,help='Only windows resetting or observed within the last N days (default: all recorded windows).')
-    qhist.add_argument('--harness',choices=('claude','codex','antigravity'),help='Harness to select; omitted includes all supported harnesses.')
+    qhist.add_argument('--harness',choices=harnesses.plan_meter_names(),help='Harness to select; omitted includes all supported harnesses.')
     qhist.add_argument('--timezone',help='IANA timezone for window timestamps (default: this machine\'s).')
     qhist.add_argument('--prices',type=Path,help='Price table JSON; default the packaged price table.')
     forget=quota.add_parser('forget',help='Delete readings and budgets (all, or one harness and/or window).')
@@ -909,7 +913,7 @@ def _main(argv=None):
                 else:print('\n'.join(_activity.render_activity_text(result)))
                 return 0
             if args.command=='usage':
-                from tokenatlas import quota_status, usage as _usage
+                from tokenatlas import quota_status, subscriptions, usage as _usage
                 history.connection.execute('BEGIN')
                 table=shared.call(pricing.load_prices,args.prices)
                 with progress.step('Read history'):everything,events=_plan_history(history)
@@ -921,6 +925,11 @@ def _main(argv=None):
                     claude=_claude_quota(args.db)
                     snaps=quota_share.snapshots_from_records(everything,assigned=assigned,events=events,claude=claude)
                     rows=[r for r in quota_status.collect(everything,events,claude=claude,now=now,snapshots=snaps) if args.harness in (None,r['harness'])]
+                    configured=usage_profiles.load(args.db).get('plans') or {}
+                    for r in rows:  # a meter without an observed plan falls back to the configured one (TOKEN-250)
+                        manual=subscriptions.canonical_plan(configured.get(r['harness'])) if r['harness'] in subscriptions.MANUAL_PLAN_HARNESSES else None  # same canonical form and harness set as apply_profile; Codex reads its plan from the logs
+                        r['plan_source']='observed' if r.get('plan_type') else ('manual' if manual else 'n/a' if r['harness'] in subscriptions.NO_PLAN_HARNESSES else 'none')
+                        if r['plan_source']=='manual':r['plan_type']=manual
                 if not selected and not rows:raise NoData()  # meters are account-wide: with readings, an empty range still shows them
                 local=frozenset(history.local_source_paths()) if (args.titles or args.activity) else frozenset()
                 titles_memo={}
@@ -1064,7 +1073,7 @@ def _main(argv=None):
                     try:result['cloud']=_sync_cloud(history,args.db)
                     except CloudSyncError as exc:result['cloud']={'status':'error','error':str(exc)}
             elif args.command=='refresh':
-                roots={h:why.harness_root(h)[0] for h in ('claude','codex','pi','opencode','antigravity')}
+                roots={h:why.harness_root(h)[0] for h in harnesses.NAMES}
                 if args.root or args.harness!='claude':
                     with progress.step(f'Refresh {args.harness}') as shown:
                         if args.harness == 'codex' and not args.root:
@@ -1121,10 +1130,20 @@ def _main(argv=None):
                 texts,ctx=prompt_store.visible_all(store,everything,table,ranked=global_ranked,ranked_choice=(args.limit,args.by))  # only the global top k: never text or context outside it
                 if kept:result['text_store']=kept
                 done()
+                live=prompt_store.live_contexts(result['prompts'],everything,history.machine,history.local_source_paths(),assigned=assigned)  # before either view: both show the same counts for turns read from local logs
+                shown={k:v for k,v in ctx.items() if v}
+                for key,c in live.items():
+                    if key not in shown:shown[key]={'inputs':{'count':(c.get('inputs') or {}).get('count')},'activity':c.get('activity'),'outcomes':c.get('outcomes')}  # counts only: a live-read title or input is text
                 if not args.json:
-                    print(render_top(result,texts,ctx))
+                    print(render_top(result,texts,shown))
                     if kept:print(f"kept text for {kept['kept']+kept['added']} prompts in {kept['path']} ({kept['added']} new, {kept['evicted']} evicted)",file=sys.stderr)
                     return 0
+                for p in result['prompts']:  # what the text view shows, as fields: stored context first, else read now from local logs (never stored, no final message)
+                    key=(p['harness'],p['session'],p['turn_id']);c=ctx.get(key);source='stored' if c else 'logs' if key in live else None;c=c or live.get(key) or {}
+                    a=c.get('activity') or {}
+                    p['inputs']=(c.get('inputs') or {}).get('count')
+                    p['activity']={k:a.get(k) for k in ('shell','edits','web','subagents')};p['context_source']=source
+                    if args.with_text:p['title']=c.get('title');p['final']=c.get('final') if source=='stored' else None  # title and final are text: opt-in, like text and context
                 if args.with_text:
                     for p in result['prompts']:
                         key=(p['harness'],p['session'],p['turn_id']);p['text']=texts.get(key);p['context']=ctx.get(key)
@@ -1147,7 +1166,7 @@ def _main(argv=None):
                 selected=[everything[index] for index in selected_indices]
                 if not selected:raise NoData()
                 selected_assigned=[assigned[index] for index in selected_indices]
-                result['subscriptions']=subscriptions.plan_facts(selected,table,assigned=selected_assigned)
+                result['subscriptions']=subscriptions.plan_facts(selected,table,assigned=selected_assigned,no_plan_bucket=True)
                 # Bind evidence to retained collection state, not export time.
                 # This keeps an unchanged history and fixed bounds reproducible.
                 imports=[json.loads(row[0]) for row in history.connection.execute('SELECT data FROM imports')]
@@ -1204,7 +1223,8 @@ def _main(argv=None):
                 quota=_quota_status(args.db)
                 since=datetime.fromisoformat(quota['last_snapshot']) if quota.get('last_snapshot') else now-timedelta(days=30)  # independent of the pricing horizon above
                 result['claude_quota']=_quota_silence(quota,history.records(start=min(since,now-timedelta(days=1)),end=now,harness='claude'),history.machine)
-                result['roots']={h:dict(zip(('path','source'),(str(r),src))) for h in ('claude','codex','pi','opencode','antigravity') for r,src in [why.harness_root(h)]}
+                result['roots']={h:dict(zip(('path','source'),(str(r),src))) for h in harnesses.NAMES for r,src in [why.harness_root(h)]}
+                result['roots']['antigravity']['paths']=[str(r) for r in why.antigravity_roots()]  # every Antigravity surface (App, CLI, IDE) that refresh reads
             else:
                 history.connection.execute('BEGIN')
                 source_status=history.doctor()

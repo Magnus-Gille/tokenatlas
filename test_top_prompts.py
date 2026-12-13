@@ -242,11 +242,12 @@ class Cli(Base):
         code, out, err = self.top()
         self.assertEqual(code, 0, err)
         lines = out.splitlines()
-        self.assertEqual(len(lines), 5, out)  # header, then each turn with its resume line under it
+        self.assertEqual(len(lines), 7, out)  # header, then each turn with its live-read input count and its resume line under it
         self.assertIn('claude', lines[1])
         self.assertIn('app', lines[1])
         self.assertIn('$', lines[1])
-        self.assertEqual(lines[2], '    resume: cd /work/app && claude --resume sess')
+        self.assertEqual(lines[2], '    1 input')
+        self.assertEqual(lines[3], '    resume: cd /work/app && claude --resume sess')
         self.assertNotIn('secret', out)
 
     def test_table_na_and_lower_bound(self):
@@ -514,6 +515,16 @@ class InterruptedTurns(unittest.TestCase):
         lines = render_top(res).splitlines()
         self.assertEqual([l.endswith(' · interrupted') for l in lines[1:3]], [True, False])
         self.assertIn('"stopped_request_at"', json.dumps(res['prompts'][0]))
+
+    def test_top_text_puts_the_quota_share_on_its_own_line_with_a_legend(self):
+        from tokenatlas.__main__ import render_top
+        res = top_prompts([ob('a', '00', turn='t1', out=10)], TABLE, k=5)
+        res['prompts'][0]['quota_share'] = dict(label='range', window_minutes=10080, lower_percent=3.5, upper_percent=None, shared_with=3, delta_percent=None)
+        lines = render_top(res).splitlines()
+        self.assertNotIn('weekly', lines[1])
+        self.assertTrue(lines[2].startswith('    quota: ≥3% of weekly Claude limit (shared with 3 turns)'), lines)
+        self.assertTrue(any(l.startswith('legend: ≥') and '~' in l for l in lines))
+        self.assertNotIn('legend', render_top(top_prompts([ob('a', '00', turn='t1', out=10)], TABLE, k=5)))
 
     def test_top_text_labels_a_multi_day_child_rollup_and_leaves_totals_alone(self):
         from tokenatlas.__main__ import render_top

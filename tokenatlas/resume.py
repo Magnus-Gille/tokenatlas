@@ -12,7 +12,8 @@ SAFE_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}')
 UUID = re.compile(r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}')
 CONTROL = re.compile(r'[\x00-\x1f\x7f]')
 # Each tool's own resume invocation (from its --help); Claude Code sessions are stored per project, so it needs the directory.
-COMMANDS = {'claude': ['claude', '--resume'], 'codex': ['codex', 'resume'], 'pi': ['pi', '--session'], 'opencode': ['opencode', '--session'], 'antigravity': ['agy', '--conversation']}
+from tokenatlas import harnesses
+COMMANDS = {h: list(v['resume']) for h, v in harnesses.HARNESSES.items()}
 
 
 def _windows():

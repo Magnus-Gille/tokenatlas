@@ -51,7 +51,7 @@ def meters(rows, now):
             state = 'last_known'
         else:
             state = 'current'
-        out.append(dict(harness=row['harness'], account=row.get('account'), plan_type=row.get('plan_type'), inferred_account=row.get('inferred_account'), minutes=row['minutes'],
+        out.append(dict(harness=row['harness'], account=row.get('account'), plan_type=row.get('plan_type'), plan_source=row.get('plan_source'), inferred_account=row.get('inferred_account'), minutes=row['minutes'],
                         window=WINDOW_LABEL.get(row['minutes'], f"{row['minutes']}m"),
                         # an expired reading is not the current value: kept only as last_used_percent
                         used_percent=None if state == 'awaiting' else used, last_used_percent=used if state == 'awaiting' else None,
@@ -935,6 +935,7 @@ def _threads_text(view, tz, indent=''):
     if not view or not view['rows']:
         return []
     out = ['', f"{indent}Threads using the most (share of the tokens tokenatlas saw in this range)"]
+    labels = []
     for g in view['rows']:
         if g['unassigned']:
             label = 'unassigned (no turn owns these requests)'
@@ -942,8 +943,11 @@ def _threads_text(view, tz, indent=''):
             title = terminal_safe(g['title'])
             label = f"{title[:38] + '…' if len(title) > 40 else title} · {g['harness']} · {_day(g['first_ts'], tz)}"
         else:
-            label = f"{terminal_safe(g['project'] or '?')} · {g['harness']} {str(g['session'])[:8]} · {_day(g['first_ts'], tz)}"
-        out.append(f"{indent}  {label[:58]:<58} {_tok(g):>8} {_pct(g['token_share']):>5}  {_money(g['cost'], g['cost_complete']):>10}")
+            label = f"{terminal_safe(g['project'] or '?')} · {g['harness']} {g['session']} · {_day(g['first_ts'], tz)}"
+        labels.append(label)
+    width = max(len(label) for label in labels)  # the longest label sets the column: a full session id never pushes the numbers out of line
+    for g, label in zip(view['rows'], labels):
+        out.append(f"{indent}  {label:<{width}} {_tok(g):>8} {_pct(g['token_share']):>5}  {_money(g['cost'], g['cost_complete']):>10}")
         meta_bits = []
         mix = g.get('model_mix') or []
         if len(mix) > 1:
@@ -982,12 +986,12 @@ def _made_text(g, indent):
     if not bits:
         return []
     if ctx['read'] >= ctx['of']:
-        scope = f"in all {ctx['of']} turns"
+        scope = f"in all {ctx['of']} turn{'' if ctx['of'] == 1 else 's'}"
     elif ctx['read'] < ctx['sampled']:
         scope = f"in {ctx['read']} readable of the {ctx['sampled']} largest turns sampled, of {ctx['of']}"
     else:
         scope = f"in {ctx['read']} of the {ctx['of']} turns (the largest)"
-    return [f"{indent}      seen {scope}: " + ' · '.join(bits)]
+    return [f"{indent}      made {scope}: " + ' · '.join(bits)]
 
 
 def _window_text(scoped, now, tz):
