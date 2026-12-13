@@ -673,7 +673,7 @@ class Cli(Base):
         self.assertEqual(f['model_share']['values']['models'][0]['name'], 'claude-x')
         self.assertAlmostEqual(f['subagent_share']['values']['share'], 24 / 52.0002, 6)
         self.assertEqual((res['requests'], res['unpriced_requests']), (3, 0))
-        self.assertEqual(res['window'], {'start': None, 'end': None})
+        self.assertEqual({k: res['window'][k] for k in ('start', 'end')}, {'start': None, 'end': None})  # plus timezone, first_event, last_event (TOKEN-251)
         for private in ('secret', '/work/app', 'sess.jsonl', 'r-r1', 'u1'):
             self.assertNotIn(private, out)
         self.assertEqual([(p['label'], p['directory_count'], p['directories']) for p in res['projects']], [('Project 001', 1, [])])

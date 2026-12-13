@@ -242,6 +242,8 @@ class Cli(Base):
         code, out, err = self.top()
         self.assertEqual(code, 0, err)
         lines = out.splitlines()
+        self.assertIn('all history', lines[0])  # window line (TOKEN-251), then the table
+        lines = lines[1:]
         self.assertEqual(len(lines), 7, out)  # header, then each turn with its live-read input count and its resume line under it
         self.assertIn('claude', lines[1])
         self.assertIn('app', lines[1])

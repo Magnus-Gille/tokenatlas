@@ -94,7 +94,8 @@ class MeterTests(unittest.TestCase):
         out = usage.build([rec(fresh_input=1)], pricing.load_prices(), [self.row(resets_at='2026-12-08T11:00:00+00:00')], now=NOW)
         text = usage.render_text(out, timezone.utc)
         self.assertIn('awaiting a new reading', text)
-        self.assertNotIn('64%', text)
+        self.assertNotIn(' 64%  ', text)  # never as a current value ...
+        self.assertIn('last seen 64% on 2026-12-08 (stale)', text)  # ... only as the dated last reading
 
     def test_awaiting_json_moves_the_old_value_to_last_used(self):
         m = usage.meters([self.row(resets_at='2026-12-08T11:00:00+00:00')], NOW)[0]

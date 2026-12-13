@@ -33,7 +33,7 @@ protocol (and can wrap another command); it is not a JSON analytics endpoint.
 | Fixed context overhead | `overhead --refresh` | `harnesses`, `chars_per_token`, `token_basis` |
 | Export / merge history | `snapshot /tmp/history.sqlite3`; `import /tmp/history.sqlite3 --label laptop` | `snapshot`, `machine`, `schema_version`; import: `new`, `merged`, `skipped`, `source_machine`, optional `warning` |
 | Local plan / provider labels | `plan show`; `profile provider show` | `plans`, `local_providers` |
-| Usage at a glance (meters, token mix, harness × model) | `usage --days 7` | `meters[]` (`state`, `used_percent` (null when awaiting a new reading; then `last_used_percent`), `resets_at`), `totals` (`tokens`, `token_shares`, `cost`, `cost_complete`), `harnesses[]`, `models[]` (`token_share`, `cost_share`), `threads.rows[]` (root sessions with `model_mix`, `efforts`, `service_tiers`, `surfaces`, optional `quota_share_5h`/`quota_share_7d`, plus `unassigned`), `by_project[]`, `antigravity_buckets`, with `--window 5h|7d` also `windows[]`/`windows_skipped[]`, with `--titles` also `title`/`made`/`context_turns`, with `--activity` also `activity`, with `--history` also `quota_history`, with `--messages` also `messages`; shares are of what tokenatlas saw, meters are account-wide |
+| Usage at a glance (meters, token mix, harness × model) | `usage --days 7` | `window` (`start`, `end`, `timezone`, `default_range` true when no range was given and the last 7 days apply, `first_event`/`last_event` of the whole history), `meter_notes[]` (`harness`, `note`: why a harness seen in the range has no meter row, e.g. Antigravity, Pi, OpenCode have no vendor meter), `meters[]` (`state`, `used_percent` (null when awaiting a new reading; then `last_used_percent`), `resets_at`), `totals` (`tokens`, `token_shares`, `cost`, `cost_complete`), `harnesses[]`, `models[]` (`token_share`, `cost_share`), `threads.rows[]` (root sessions with `model_mix`, `efforts`, `service_tiers`, `surfaces`, optional `quota_share_5h`/`quota_share_7d`, plus `unassigned`), `by_project[]`, `antigravity_buckets`, with `--window 5h|7d` also `windows[]`/`windows_skipped[]`, with `--titles` also `title`/`made`/`context_turns`, with `--activity` also `activity`, with `--history` also `quota_history`, with `--messages` also `messages`; shares are of what tokenatlas saw, meters are account-wide |
 | Tool, MCP/plugin, skill & LOC activity | `activity --days 30` | `by`, `timezone`, `coverage` (`turns_read`, `turns_sampled`, `turns_total`, `unreadable_turns`), `totals` (`tool_calls`, `plugin_calls`, `skill_calls`, `lines_added`, `lines_removed`, `net_lines`, `edits`, `edits_with_lines`, `lines_partial`, `tokens_per_loc`, `cost_per_loc`), `plugins[]`, `skills[]`, `tools[]`, `loc_by_harness[]`, `buckets[]`, `notes` (schema `tokenatlas.activity/1`; local logs only, numeric/sanitized names only) |
 | Quota budgets | `quota show` | `derived`, `automatic`, `readings`, `budgets`, `invalid_entries` |
 | Historical 5h & weekly plan windows | `quota history --days 30` | `five_hour[]`, `weekly[]` (each with `harness`, `account`, `plan_type`, `window`, `window_start`, `resets_at`, `peak_used_percent`, `status`, `requests`, `total_tokens`, `cache_read_share`, `cost`, `cost_complete`, `by_feature`, `by_surface`, `top_threads`), `notes` (schema `tokenatlas.quota_history/1`) |
@@ -56,7 +56,13 @@ Dates are ISO 8601, e.g. `2026-10-03`, `2026-10-03T14:00`, or
 `2026-10-03T14:00Z`. Start is inclusive, end exclusive. Without an offset,
 `top` uses UTC; `report` uses `--timezone` (default Europe/Stockholm), and
 `insights` uses `--timezone` (default UTC). Prefer explicit `Z` for comparisons;
-resolve “yesterday”/“this week” yourself. `insights --days 7` means a trailing
+resolve “yesterday”/“this week” yourself. Every text view prints its window and timezone
+in its first lines (`usage`: local time, last 7 days unless a range is given; `top`/`insights`: all history,
+UTC; `top` shows its times in Europe/Stockholm and says so); `top --json` and `insights --json` carry the same
+as `window` (`timezone`/`range_timezone`, `first_event`, `last_event`). When a range holds no data but the
+history does, the command exits 4 (`no_data`) with the message `No data in this range. Last data: <date>; try
+--start <date>` and `first_event`/`last_event` in `error.details`; `usage` with a plan meter still prints.
+The `insights` token-efficiency window ends at the latest collection or request (`snapshot`), not at the time of the command. `insights --days 7` means a trailing
 seven-day window ending now, not a calendar week.
 
 ## Number labels

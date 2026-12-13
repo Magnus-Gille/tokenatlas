@@ -9,7 +9,7 @@ Costs are list prices (USD) and are lower bounds when a request has no price.
 """
 from datetime import datetime, timedelta, timezone
 
-from tokenatlas import insights, quota_status, usage_profiles
+from tokenatlas import harnesses, insights, quota_status, usage_profiles, window as window_mod
 from tokenatlas.terminal import terminal_safe
 
 KINDS = ('fresh_input', 'cache_write', 'cache_read', 'output')
@@ -374,7 +374,7 @@ def _by_project(records, assigned, cost_of, total, cost_total, limit=20):
 
 
 def build(records, table, quota_rows=(), start=None, end=None, now=None, memo=None, assigned=None, top_threads=10,
-          quota_events=(), thread_shares=None):
+          quota_events=(), thread_shares=None, harness=None):
     """The usage view of `records` (already filtered to the range) with `quota_rows` as meters. `assigned` (parallel to `records`) adds the threads table."""
     now = now or datetime.now(timezone.utc)
     shared_memo = memo if memo is not None else {}
@@ -437,7 +437,11 @@ def build(records, table, quota_rows=(), start=None, end=None, now=None, memo=No
     thread_view = threads(records, assigned, cost_of, top_threads, thread_shares=thread_shares) if assigned is not None else None
     ag_buckets = antigravity_buckets(records, table, now=now, quota_events=quota_events, memo=shared_memo)
     project_rows = _by_project(records, assigned, cost_of, total, cost)
+    metered = {m['harness'] for m in meter_rows}
+    scope = {h['harness'] for h in by_harness.values()} | ({harness} if harness else set())
+    meter_notes = [dict(harness=h, note=harnesses.meter_note(h)) for h in harnesses.NAMES if h in scope and h not in metered]
     return dict(
+        meter_notes=meter_notes,
         threads=thread_view,
         window=dict(start=start.isoformat() if start else None, end=end.isoformat() if end else None, now=now.isoformat()),
         meters=meter_rows,
@@ -870,20 +874,27 @@ def render_text(result, tz=None):
     tz = tz or local_zone()  # None converts with the platform's local rules
     out = []
     w = result['window']
-    out.append('Usage' + (f" {_day(w['start'], tz)}" if w['start'] else '') + (f" to {_day(w['end'], tz)}" if w['end'] else ''))
+    out.append('Usage' + (f" {_day(w['start'], tz)}" if w['start'] else ' all history') + (f" to {_day(w['end'], tz)}" if w['end'] else '')
+               + f" ({window_mod.tz_label(tz)}" + (', last 7 days by default' if w.get('default_range') else '') + ')')
+    t0 = result['totals']
+    if not t0['requests'] and w.get('last_event'):
+        out.append(window_mod.empty_message(w['first_event'], w['last_event'], tz))
     out.append('')
     out.append('Plan limits (account-wide; what the vendor counts)')
-    if not result['meters']:
+    if not result['meters'] and not result.get('meter_notes'):
         out.append('  no readings yet (Claude: tokenatlas statusline records them; Codex: written in every rollout)')
     for m in result['meters']:
         who = (m['harness'] + (f" {terminal_safe(m['plan_type'])}" if m['plan_type'] else '') + (f" · {terminal_safe(m['account'])}" if m['account'] else '')
                + (f" · counter {m['inferred_account'] + 1}" if m.get('inferred_account') is not None else ''))
         label = f"{who} {m['window']}"
         if m['used_percent'] is None:
-            out.append(f'  {label:<24} {"░" * 20}   –   {STATE_NOTE["awaiting" if m["state"] == "awaiting" else "unknown"].strip()}')
+            seen = f" · last seen {m['last_used_percent']:.0f}% on {_day(m['observed_at'], tz)} (stale)" if m.get('last_used_percent') is not None and m.get('observed_at') else ''
+            out.append(f'  {label:<24} {"░" * 20}   –   {STATE_NOTE["awaiting" if m["state"] == "awaiting" else "unknown"].strip()}{seen}')
             continue
         reset = f"resets {_local(m['resets_at'], tz)} ({_in(m['resets_at'], now)})" if m['resets_at'] and m['state'] != 'awaiting' else ''
         out.append(f"  {label:<24} {bar(m['used_percent'] / 100)} {m['used_percent']:>3.0f}%  {reset}{STATE_NOTE.get(m['state'], '')}")
+    for n in result.get('meter_notes') or ():
+        out.append(f"  {n['harness']}: {n['note']}")
     if result.get('claude_statusline_silent'):
         out.append('  note: recent Claude requests have no active statusline reading (Claude Desktop, Cowork, and claude -p do not run the statusline hook).')
     ag = result.get('antigravity_buckets')

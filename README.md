@@ -537,6 +537,8 @@ tokenatlas activity --days 30 [--by day|week] [--harness H] [--json] # standalon
 tokenatlas report --html report.html --private [--no-activity]       # offline HTML report (skip local-log activity scan with --no-activity)
 ```
 
+Every text view starts with its window and timezone: `usage` in your local time (the last 7 days unless you give `--days` or `--start`/`--end`), `top` and `insights` over all history in UTC (`top` shows its times in Europe/Stockholm). A range with no data prints `No data in this range. Last data: <date>; try --start <date>`, and a harness without a vendor meter (Pi, OpenCode, Antigravity) gets one explanatory line in `usage` instead of `no readings yet`.
+
 Activity and lines-of-code metrics scan local harness logs on demand (bounded by `--max-turns`, never storing prompt text, source code, or tool arguments/outputs) and cover Claude Code (`Edit`/`MultiEdit`/`Write`), Codex (`apply_patch`), Antigravity (`edit_file`/`write_file`/`replace_file_content`/`write_to_file`), OpenCode (`edit`/`write`/`apply_patch`), and Pi (`edit`/`write`), alongside MCP/plugin servers and skills across all five harnesses.
 
 A reading stores the used percentage with the list price tokenatlas saw for that harness's own provider (Anthropic, OpenAI) in the

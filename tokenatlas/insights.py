@@ -715,7 +715,11 @@ def _lines(f):
 def render_text(result):
     """Human-readable English block per fact: the numbers, then the computation and assumptions on indented lines. Aggregates only."""
     w = result['window']
-    span = f"{w['start'] or 'the first request'} to {w['end'] or 'now'}" if w['start'] or w['end'] else 'all history'
+    span = f"{w['start'] or 'the first request'} to {w['end'] or 'the last request'}" if w['start'] or w['end'] else 'all history'
+    if w.get('last_event'):
+        span += f" (data {w['first_event'][:10]} to {w['last_event'][:10]})"
+    if w.get('timezone'):
+        span += f" · {w['timezone']}"
     out = ['Cost facts: list-price USD and an energy estimate, computed locally from saved observations (no language model, no interpretation)',
            f"Window: {span}", f"Requests: {result['requests']:,} ({result['priced_requests']:,} with a complete USD list price, {result['unpriced_requests']:,} without); left out as ambiguous: {result['ambiguous_requests']:,}; incomplete (lower bounds): {result['incomplete_requests']:,}"]
     if not result['facts']:

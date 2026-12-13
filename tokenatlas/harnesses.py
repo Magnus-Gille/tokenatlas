@@ -33,6 +33,16 @@ HARNESSES = {
                         overhead_components=True, edits_shell_counted=True),
 }
 
+# One line per harness for a usage view with no meter row for it: why there is none, or how one appears (TOKEN-251). Not a capability flag.
+_NO_VENDOR_METER = 'no vendor meter in local logs; 429 rejections count under limit hits'
+METER_NOTES = {
+    'claude': 'no readings yet (tokenatlas statusline records them)',
+    'codex': 'no readings yet (Codex writes them in every rollout)',
+    'pi': _NO_VENDOR_METER,
+    'opencode': _NO_VENDOR_METER,
+    'antigravity': _NO_VENDOR_METER,
+}
+
 NAMES = tuple(HARNESSES)
 CAPABILITY_KEYS = ('interrupt_logged', 'plan_meter', 'plan_source', 'credits', 'cache_model', 'overhead_components', 'edits_shell_counted', 'resume')
 # Commands whose JSON carries the `capabilities` map (every command that reports per-harness data).
@@ -54,3 +64,8 @@ def supports(harness, flag):
 def plan_meter_names():
     """Harnesses whose plan quota windows can be read (Claude, Codex, Antigravity)."""
     return tuple(h for h in NAMES if HARNESSES[h].get('plan_meter'))
+
+
+def meter_note(harness):
+    """Why a harness has no plan meter row (or how one would appear), for the usage view; a generic line for an unknown harness."""
+    return METER_NOTES.get(harness) or ('no readings yet' if HARNESSES.get(harness, {}).get('plan_meter') else _NO_VENDOR_METER)
