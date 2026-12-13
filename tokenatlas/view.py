@@ -93,8 +93,8 @@ def clean(data):
             continue
         if key == 'period' and not re.fullmatch(r'(all|[1-9][0-9]{0,4}d)', value):
             raise ValueError('view period must be all or a number of days, e.g. 30d')
-        if key == 'harness' and value not in ('claude', 'codex', 'pi', 'opencode'):
-            raise ValueError('view harness must be claude, codex, pi or opencode')
+        if key == 'harness' and value not in ('claude', 'codex', 'pi', 'opencode', 'antigravity'):
+            raise ValueError('view harness must be claude, codex, pi, opencode or antigravity')
         result['defaults'][key] = value
     return result
 

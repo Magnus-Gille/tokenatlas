@@ -2,11 +2,11 @@
 
 *Formerly claude-code-energy-monitor.*
 
-TokenAtlas is a local, private token and cost atlas for AI coding agents (Claude Code, Codex, OpenCode, Pi): a durable history CLI (`tokenatlas`), an offline HTML report, list-price costing, session trees and fixed-context overhead.
+TokenAtlas is a local, private token and cost atlas for AI coding agents (Claude Code, Codex, OpenCode, Pi, Antigravity): a durable history CLI (`tokenatlas`), an offline HTML report, list-price costing, session trees and fixed-context overhead.
 
 ### What TokenAtlas adds beyond the vendors' own tools
 
-- One local, private view across Claude Code, Codex, OpenCode and Pi, and across machines (snapshots merge into one history). Nothing leaves the machine and no model is called.
+- One local, private view across Claude Code, Codex, OpenCode, Pi and Antigravity, and across machines (snapshots merge into one history). Nothing leaves the machine and no model is called.
 - The costliest turns, each with its context: an initiating input plus everything it caused, including follow-up inputs and subagent work.
 - A list-price dollar valuation of usage, including subscription usage, so that very different plans and harnesses can be compared in one unit (API-equivalent, not what was paid).
 - Long history: observations are kept in a local database after the harnesses rotate or delete their logs.
@@ -20,7 +20,7 @@ Use the vendor tools for:
 ## Quick start
 
 TokenAtlas is one command. It only reads the logs the agents already write, so there is nothing to set up in
-Claude Code, Codex, OpenCode or Pi: no skills, `AGENTS.md`, plugins, hooks or MCP servers.
+Claude Code, Codex, OpenCode, Pi or local Antigravity: no skills, `AGENTS.md`, plugins, hooks or MCP servers.
 
 ```bash
 pipx install tokenatlas      # or: uv tool install tokenatlas
@@ -51,6 +51,7 @@ What is read, from each harness's default location (or where its own variable mo
 | Codex | `~/.codex/sessions` and `~/.codex/archived_sessions` (plain and compressed `rollout-*.jsonl[.zst]`; compressed files need `pip install 'tokenatlas[zstd]'`, `pipx inject tokenatlas zstandard` or the `zstd` binary) |
 | OpenCode | `~/.local/share/opencode/opencode.db` |
 | Pi | `~/.pi/agent/sessions` |
+| Antigravity | `~/.gemini/antigravity` (App), `~/.gemini/antigravity-cli` (CLI), `~/.gemini/antigravity-ide` (IDE) |
 
 Off until you opt in:
 
@@ -69,7 +70,7 @@ a ten-task fixture and a separate small-model evaluation protocol.
 
 ## Durable local usage history
 
-`tokenatlas` imports Claude, Codex, Pi, and OpenCode observations into a local SQLite
+`tokenatlas` imports Claude, Codex, Pi, OpenCode, and Antigravity observations into a local SQLite
 history. It needs Python 3.10+ and the standard library, makes no network or LLM
 calls, and does not change your installed statusline (the statusline command records Claude quota readings locally by default and you can turn that off with `--no-record-quota`, see below).
 
@@ -79,7 +80,8 @@ tokenatlas refresh --harness claude
 tokenatlas refresh --harness codex
 tokenatlas refresh --harness pi
 tokenatlas refresh --harness opencode
-tokenatlas refresh --all   # every harness from its default roots (Claude incl. Cowork)
+tokenatlas refresh --harness antigravity
+tokenatlas refresh --all   # every harness from its default roots (Claude incl. Cowork, Antigravity App/CLI/IDE)
 tokenatlas doctor
 
 # Stored history, local time buckets; timestamps must include an offset
@@ -105,8 +107,10 @@ variable, which TokenAtlas reads at every run (an unset, empty or relative value
 | Codex | `CODEX_HOME` | `$CODEX_HOME/sessions`, `$CODEX_HOME/archived_sessions` and `session_index.jsonl` | `~/.codex/sessions` |
 | Pi | `PI_CODING_AGENT_DIR` (leading `~` expanded) | `$PI_CODING_AGENT_DIR/sessions` | `~/.pi/agent/sessions` |
 | OpenCode | `XDG_DATA_HOME` | `$XDG_DATA_HOME/opencode/opencode.db` | `~/.local/share/opencode/opencode.db` |
+| Antigravity | `ANTIGRAVITY_HOME` | `$ANTIGRAVITY_HOME` (overrides all default surface roots) | `~/.gemini/antigravity`, `~/.gemini/antigravity-cli`, `~/.gemini/antigravity-ide` |
 
 An explicit command-line root (`--root`, `--claude-root`, ...) beats the variable, which beats the default.
+For ephemeral Antigravity Web or remote container sessions where local conversation databases do not persist, attach `scripts/antigravity_cloud_digest.py` as an Antigravity `Stop` / `SessionStart` hook: it strips all prompt, tool, thinking, and assistant text and appends minimal usage, turn, and quota-error markers to `$TOKENATLAS_ANTIGRAVITY_CLOUD_STATE/brain/<conversationId>/.system_generated/logs/transcript.jsonl` (default `~/.cache/tokenatlas-antigravity-cloud`), which imports cleanly with `tokenatlas refresh --harness antigravity --root <state>`.
 The Claude desktop Cowork location is not affected by `CLAUDE_CONFIG_DIR`. `tokenatlas doctor` lists the
 resolved path and its source (`default` or the variable name) per harness under `roots`. A scheduled job
 (cron, launchd) does not inherit your interactive shell's environment: set the variable in the schedule
@@ -296,7 +300,7 @@ Add `--dry-run` to print the exact files and scheduler commands without writing 
 the install replaces only TokenAtlas's own marked entry; a possible hand-written collect entry in crontab is preserved and
 reported as a warning (other custom schedulers must be checked manually). The generated job uses an absolute TokenAtlas executable, a non-interactive `PATH` containing
 `ssh`, `rsync`, and `bash`, and only the set harness path variables (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `XDG_DATA_HOME`,
-and `PI_CODING_AGENT_DIR`). `--status` also shows the last non-empty line in the TokenAtlas collect log.
+`PI_CODING_AGENT_DIR`, and `ANTIGRAVITY_HOME`). `--status` also shows the last non-empty line in the TokenAtlas collect log.
 
 
 Manual fallback — Cron, every 30 minutes (use the full path; cron has a short `PATH`):
@@ -406,6 +410,7 @@ button, a "Copy prompt" button and the turn's time:
 | Codex | `codex resume <session-id>` |
 | Pi | `pi --session <session-id>` |
 | OpenCode | `opencode --session <session-id>` |
+| Antigravity | `agy --conversation <session-id>` |
 
 Codex turns also get an "Open in Codex" link, `codex://threads/<id>`, which opens the conversation in the ChatGPT desktop app (checked
 on macOS with a CLI session; only UUID-shaped ids get a link). Claude Code has no documented deep link, so it gets the command only.
@@ -417,7 +422,7 @@ would happen in a small toast instead of opening or copying; "Copy prompt" copie
 
 With `--keep-text`, each stored turn also gets best-effort, local-only context, sanitized the same way:
 
-- **title**: Claude `custom-title`, Codex `session_index.jsonl` thread name, OpenCode session title, Pi `session_info` name;
+- **title**: Claude `custom-title`, Codex `session_index.jsonl` thread name, OpenCode session title, Pi `session_info` name, Antigravity `conversation_summaries.db` title;
 - **place**: working directory, git branch and repository (credentials, query and fragment stripped) as recorded by the harness;
 - **inputs**: the number of inputs, the initiating input and up to 5 short follow-up inputs;
 - **final message**: the last assistant text of the turn, at most about 400 characters;

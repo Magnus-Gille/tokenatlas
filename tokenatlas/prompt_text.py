@@ -13,9 +13,9 @@ from pathlib import Path
 from .provenance import local_file
 
 from .why import (
-    _read_text_lines,
+    _antigravity_app_dir, _open_sqlite_readonly, _pb_fields, _pb_str, _pb_timestamp, _read_text_lines,
     _CODEX_TURN_END, _codex_event_turn_id, _codex_user_event_identity, _explicit_turn_id,
-    _first_text, _is_genuine_user_row, _mapping, _meta_text,
+    _first_text, _is_genuine_user_row, _mapping, _meta_text, parse_iso_timestamp,
 )
 
 REDACTED = "[redacted]"
@@ -42,6 +42,8 @@ _WRAPPERS = re.compile(
     r"<(system-reminder|command-message|command-args|local-command-stdout|local-command-stderr)\b[^>]*>.*?</\1>",
     re.S)
 _COMMAND_NAME = re.compile(r"<command-name>(.*?)</command-name>", re.S)
+_AG_USER_REQUEST = re.compile(r"<USER_REQUEST\b[^>]*>(.*?)</USER_REQUEST>", re.S)
+_AG_NOISE = re.compile(r"<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)\b[^>]*>.*?</\1>", re.S)
 
 
 def sanitize(text: object, limit: int = 200) -> str | None:
@@ -227,6 +229,260 @@ def _pi(path: Path, turn_id: str, limit: int) -> str | None:
     return None
 
 
+def _strip_antigravity_wrappers(text: str) -> str:
+    if not isinstance(text, str):
+        return ""
+    cleaned = _AG_NOISE.sub(" ", text)
+    matches = _AG_USER_REQUEST.findall(cleaned)
+    if matches:
+        return "\n".join(m.strip() for m in matches if m.strip())
+    return cleaned.strip()
+
+
+def _ag_arg_str(value: object) -> str | None:
+    """Decode Antigravity transcript tool args, which may be double-encoded JSON strings."""
+    if not isinstance(value, str):
+        return None
+    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        try:
+            decoded = json.loads(value)
+            if isinstance(decoded, str):
+                return decoded
+        except ValueError:
+            pass
+    return value
+
+
+def _antigravity_transcript_for(path: Path, session: str | None = None, *, prefer_full: bool = False) -> Path | None:
+    if path.name in ("transcript.jsonl", "transcript_full.jsonl"):
+        if prefer_full and path.name == "transcript.jsonl":
+            full = path.with_name("transcript_full.jsonl")
+            if full.is_file():
+                return full
+        return path if path.is_file() else None
+    if path.suffix == ".db":
+        app_dir = _antigravity_app_dir(path)
+        cids = [path.stem]
+        if isinstance(session, str) and session and session != path.stem:
+            cids.append(session)
+        names = ("transcript_full.jsonl", "transcript.jsonl") if prefer_full else ("transcript.jsonl", "transcript_full.jsonl")
+        for cid in cids:
+            logs_dir = app_dir / "brain" / cid / ".system_generated" / "logs"
+            for name in names:
+                candidate = logs_dir / name
+                if candidate.is_file():
+                    return candidate
+    return None
+
+
+def _antigravity_db_turn_info(db_path: Path, turn_id: str) -> dict:
+    """Resolve an Antigravity turn id against `.db` `steps` / `gen_metadata`.
+
+    Returns dict with keys: ``target_step``, ``end_step``, ``user_ordinal``,
+    ``target_ts``, ``has_user_exec``, ``seen_in_db``.
+    """
+    empty = {"target_step": None, "end_step": None, "user_ordinal": None,
+             "target_ts": None, "has_user_exec": False, "seen_in_db": False}
+    try:
+        with _open_sqlite_readonly(db_path) as con:
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "steps" not in tables:
+                return empty
+            user_steps: list[tuple[int, str | None, object]] = []
+            any_match_step: int | None = None
+            has_user_exec = False
+            for sidx, stype, smeta in con.execute("SELECT idx, step_type, metadata FROM steps ORDER BY idx"):
+                exec_id = None
+                created_at = completed_at = None
+                if isinstance(smeta, (bytes, bytearray)):
+                    for f, w, v in _pb_fields(bytes(smeta)):
+                        if f == 1 and w == 2 and created_at is None:
+                            created_at = _pb_timestamp(v)
+                        elif f in (8, 7, 6) and w == 2 and completed_at is None:
+                            completed_at = _pb_timestamp(v)
+                        elif f == 12 and w == 2 and exec_id is None:
+                            exec_id = _meta_text(_pb_str(v))
+                ts = created_at or completed_at
+                if stype in (14, 101):
+                    user_steps.append((sidx, exec_id, ts))
+                    if exec_id:
+                        has_user_exec = True
+                elif exec_id == turn_id and any_match_step is None:
+                    any_match_step = sidx
+
+            matched_ordinal: int | None = None
+            if turn_id.startswith("step:"):
+                try:
+                    want = int(turn_id[5:])
+                except ValueError:
+                    return empty
+                for ordinal, (sidx, _eid, _ts) in enumerate(user_steps):
+                    if sidx == want:
+                        matched_ordinal = ordinal
+                        break
+            else:
+                for ordinal, (sidx, eid, _ts) in enumerate(user_steps):
+                    if eid == turn_id:
+                        matched_ordinal = ordinal
+                        break
+                if matched_ordinal is None and any_match_step is not None:
+                    for ordinal, (sidx, _eid, _ts) in enumerate(user_steps):
+                        if sidx <= any_match_step:
+                            matched_ordinal = ordinal
+                        else:
+                            break
+                    if matched_ordinal is None:
+                        return {**empty, "has_user_exec": has_user_exec, "seen_in_db": True}
+
+            if matched_ordinal is not None:
+                start_idx, start_eid, start_ts = user_steps[matched_ordinal]
+                start_tid = start_eid or f"step:{start_idx}"
+                end_idx = next(
+                    (ns for ns, neid, _ in user_steps[matched_ordinal + 1:]
+                     if (neid or f"step:{ns}") != start_tid),
+                    None,
+                )
+                return {
+                    "target_step": start_idx,
+                    "end_step": end_idx,
+                    "user_ordinal": matched_ordinal,
+                    "target_ts": start_ts,
+                    "has_user_exec": has_user_exec,
+                    "seen_in_db": True,
+                }
+
+            if not turn_id.startswith("step:") and "gen_metadata" in tables:
+                for (blob,) in con.execute("SELECT data FROM gen_metadata ORDER BY idx"):
+                    if not isinstance(blob, (bytes, bytearray)):
+                        continue
+                    for f, w, v in _pb_fields(bytes(blob)):
+                        if f == 4 and w == 2 and _meta_text(_pb_str(v)) == turn_id:
+                            return {**empty, "has_user_exec": has_user_exec, "seen_in_db": True}
+            return {**empty, "has_user_exec": has_user_exec, "seen_in_db": False}
+    except (sqlite3.Error, OSError):
+        return empty
+
+
+def _antigravity_db_step_for_turn(db_path: Path, turn_id: str) -> tuple[int | None, bool, bool]:
+    """Compatibility wrapper returning ``(step_index, db_has_user_exec_ids, turn_seen_in_db)``."""
+    info = _antigravity_db_turn_info(db_path, turn_id)
+    return info["target_step"], info["has_user_exec"], info["seen_in_db"]
+
+
+def _ag_is_user_row(row: dict) -> bool:
+    return row.get("type") == "USER_INPUT" and row.get("source") in ("USER_EXPLICIT", "USER", None)
+
+
+def _ag_user_content(row: dict) -> str:
+    raw = row.get("content")
+    if raw is None:
+        raw = row.get("text", row.get("message"))
+    return _blocks_text(raw)
+
+
+def _ag_pick_user_row(user_rows: list[dict], turn_id: str, info: dict) -> dict | None:
+    """Resolve the matching USER_INPUT row, tolerating App 2.0 step-index offsets between `.db` and `transcript.jsonl`."""
+    target_step = info["target_step"]
+    end_step = info["end_step"]
+    target_ts = info["target_ts"]
+    user_ordinal = info["user_ordinal"]
+
+    # 1. Exact step_index match
+    if target_step is not None:
+        for row in user_rows:
+            if row.get("step_index") == target_step:
+                return row
+    # 2. Explicit row turn_id match
+    for row in user_rows:
+        if _meta_text(row.get("turn_id")) == turn_id:
+            return row
+    # 3. Nearest USER_INPUT inside the turn's [target_step, end_step) span (e.g. App 2.0 step_type=101 offset)
+    if target_step is not None:
+        in_span = [
+            row for row in user_rows
+            if isinstance(row.get("step_index"), int)
+            and row["step_index"] >= target_step
+            and (end_step is None or row["step_index"] < end_step)
+        ]
+        if in_span:
+            return min(in_span, key=lambda r: r["step_index"])
+    # 4. Closest timestamp match (handles backward or shifted step_index offsets)
+    if target_ts is not None:
+        best: tuple[float, dict] | None = None
+        for row in user_rows:
+            row_ts = parse_iso_timestamp(row.get("created_at") or row.get("timestamp"))
+            if row_ts is None:
+                continue
+            delta = abs((row_ts - target_ts).total_seconds())
+            if delta <= 10.0 and (best is None or delta < best[0]):
+                best = (delta, row)
+        if best is not None:
+            return best[1]
+    # 5. Matching user-turn ordinal
+    if user_ordinal is not None and 0 <= user_ordinal < len(user_rows):
+        return user_rows[user_ordinal]
+    return None
+
+
+def _antigravity(path: Path, session: str, turn_id: str, limit: int) -> str | None:
+    transcript = _antigravity_transcript_for(path, session)
+    if transcript is None:
+        return None
+    db_path = path if path.suffix == ".db" else None
+    if db_path is None:
+        app_dir = _antigravity_app_dir(transcript)
+        cid = (transcript.parent.parent.parent.name
+               if transcript.parent.name == "logs" and transcript.parent.parent.name == ".system_generated"
+               else session or transcript.parent.name)
+        if cid:
+            cand = app_dir / "conversations" / f"{cid}.db"
+            if cand.is_file():
+                db_path = cand
+
+    user_rows = [row for row in _json_rows(transcript) if _ag_is_user_row(row)]
+    if not user_rows:
+        return None
+
+    if turn_id.startswith("step:"):
+        try:
+            target_step = int(turn_id[5:])
+        except ValueError:
+            return None
+        for row in user_rows:
+            if row.get("step_index") == target_step:
+                return sanitize(_strip_antigravity_wrappers(_ag_user_content(row)), limit)
+        if db_path is not None:
+            info = _antigravity_db_turn_info(db_path, turn_id)
+            if info["target_step"] is not None:
+                found = _ag_pick_user_row(user_rows, turn_id, info)
+                if found is not None:
+                    return sanitize(_strip_antigravity_wrappers(_ag_user_content(found)), limit)
+        return None
+
+    has_db_exec = False
+    seen_in_db = False
+    if db_path is not None:
+        info = _antigravity_db_turn_info(db_path, turn_id)
+        has_db_exec = info["has_user_exec"]
+        seen_in_db = info["seen_in_db"]
+        if info["target_step"] is not None:
+            found = _ag_pick_user_row(user_rows, turn_id, info)
+            if found is not None:
+                return sanitize(_strip_antigravity_wrappers(_ag_user_content(found)), limit)
+            return None
+
+    saw_row_turn_id = False
+    for row in user_rows:
+        row_tid = _meta_text(row.get("turn_id"))
+        if row_tid:
+            saw_row_turn_id = True
+            if row_tid == turn_id:
+                return sanitize(_strip_antigravity_wrappers(_ag_user_content(row)), limit)
+    if not saw_row_turn_id and len(user_rows) == 1 and (not has_db_exec or seen_in_db):
+        return sanitize(_strip_antigravity_wrappers(_ag_user_content(user_rows[0])), limit)
+    return None
+
+
 def extract_prompt(harness: str, source: object, session: object, turn_id: object, limit: int = 200) -> str | None:
     """Sanitized preview of the user prompt that started `turn_id`, or None. Never raises."""
     try:
@@ -243,6 +499,8 @@ def extract_prompt(harness: str, source: object, session: object, turn_id: objec
             return _opencode(path, session, turn_id, limit) if isinstance(session, str) else None
         if harness == "pi":
             return _pi(path, turn_id, limit)
+        if harness == "antigravity":
+            return _antigravity(path, session if isinstance(session, str) else "", turn_id, limit)
     except (OSError, ValueError, sqlite3.Error):
         return None
     return None

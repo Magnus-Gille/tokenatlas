@@ -99,8 +99,9 @@ PATTERNS = {
         (r'^source_status\..+$', 'logged'),
     ],
     'cache': [
-        (r'(?:^|\.|\])(?:requests|priced_requests|unpriced_requests|write_tokens|excluded_ambiguous_requests|not_applicable_requests_with_cache_writes)$', 'logged'),
-        (r'(?:cost_usd|cost_[a-z0-9]+_usd|share_of_write_cost|cache_write_share|saving_1h_vs_5m_usd)$', 'derived'),
+        (r'(?:^|\.|\])(?:requests|priced_requests|unpriced_requests|write_tokens|lost_tokens|recache_requests|recaches|excluded_ambiguous_requests|not_applicable_requests_with_cache_writes)$', 'logged'),
+        (r'(?:cost_usd|cost_[a-z0-9]+_usd|share_of_write_cost|share_of_penalty_cost|cache_write_share|saving_1h_vs_5m_usd|longest_gap_hours|longest_gap_minutes)$', 'derived'),
+        (r'(?:^|\.)by_model\[\]\.causes\.[a-z0-9_]+$', 'derived'),
     ],
     'overhead': [  # fixed context is measured in characters and converted at chars_per_token: everything but plain counts is an estimate
         (r'(?:^|\.)(?:n|sessions|subagent_sessions|sessions_priced|sessions_unpriced|unidentified_skill_reads|matched|excluded|sessions)$', 'logged'),
@@ -172,19 +173,19 @@ def _cache_part(node):
     """A cache cause or the TTL what-if: costs sum priced requests only."""
     if not node.get('unpriced_requests'):
         return {}
-    return {k: 'lower_bound' for k in node if k.startswith('cost') and k.endswith('usd')}
+    return {k: 'lower_bound' for k in node if (k.startswith('cost') or k == 'penalty_cost_usd') and k.endswith('usd')}
 
 
 def _cache_root(node):
     """Cache costs sum priced requests only: with unpriced requests they are a floor."""
     if (node.get('applicable') or {}).get('unpriced_requests'):
-        return {k: 'lower_bound' for k in ('total_cost_usd', 'cache_write_cost_usd', 'recache_cost_usd')}
+        return {k: 'lower_bound' for k in ('total_cost_usd', 'cache_write_cost_usd', 'recache_cost_usd', 'penalty_cost_usd') if k in node}
     return {}
 
 
 NODE_RULES = {
     'insights': [(lambda n: 'provenance' in n and 'values' in n, _insights_fact), (lambda n: 'cost_complete' in n and 'directory_count' in n, _insights_project)],
-    'cache': [(lambda n: 'provenance' in n and 'applicable' in n, _cache_root),
+    'cache': [(lambda n: ('provenance' in n or 'penalty_cost_usd' in n) and 'applicable' in n, _cache_root),
               (lambda n: 'cause' in n or 'cost_1h_usd' in n, _cache_part)],
     'top': [(lambda n: 'cost_complete' in n, _top_row)],
     'session': [(lambda n: 'cost_coverage' in n or 'link' in n, _session_node)],

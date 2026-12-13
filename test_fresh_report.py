@@ -47,6 +47,9 @@ class Base(unittest.TestCase):
         h = self.home
         for name, value in (('CLAUDE_PROJECTS', h / '.claude/projects'), ('CODEX_SESSIONS', h / '.codex/sessions'),
                             ('PI_SESSIONS', h / '.pi/agent/sessions'), ('OPENCODE_DB', h / '.local/share/opencode/opencode.db'),
+                            ('ANTIGRAVITY_DIR', h / '.gemini/antigravity'),
+                            ('ANTIGRAVITY_CLI_DIR', h / '.gemini/antigravity-cli'),
+                            ('ANTIGRAVITY_IDE_DIR', h / '.gemini/antigravity-ide'),
                             ('COWORK_SESSIONS', h / 'cowork')):
             p = patch.object(why, name, value)
             p.start()
@@ -83,7 +86,7 @@ class RefreshAll(Base):
         self.assertEqual(code, 0, out)
         self.assertEqual(result['status'], 'ok')
         self.assertEqual([(x['harness'], x['status']) for x in result['harnesses']],
-                         [(h, 'ok') for h in ('claude', 'codex', 'pi', 'opencode')])
+                         [(h, 'ok') for h in ('claude', 'codex', 'pi', 'opencode', 'antigravity')])
 
     def test_absent_claude_and_cowork(self):
         self.claude()
@@ -93,7 +96,7 @@ class RefreshAll(Base):
         self.assertEqual(result['status'], 'ok')
         by = {x['harness']: x for x in result['harnesses']}
         self.assertEqual(by['claude']['status'], 'ok')
-        for h in ('codex', 'pi', 'opencode'):
+        for h in ('codex', 'pi', 'opencode', 'antigravity'):
             self.assertEqual(by[h], {'harness': h, 'status': 'absent'})
 
     def test_no_roots_at_all_is_ok_and_absent(self):
@@ -212,7 +215,7 @@ class RefreshErrors(Base):
         by = {x['harness']: x for x in result['harnesses']}
         self.assertEqual(by['codex']['status'], 'error')
         self.assertEqual(by['codex']['errors'], ['OSError: boom'])
-        for h in ('claude', 'pi', 'opencode'):
+        for h in ('claude', 'pi', 'opencode', 'antigravity'):
             self.assertEqual(by[h]['status'], 'ok')
         self.assertNotEqual(result['status'], 'ok')
         self.assertEqual(code, 1)

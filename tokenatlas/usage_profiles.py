@@ -26,6 +26,12 @@ CLIENTS = {
     "codex_work": "Codex Work",
     "pi": "Pi",
     "opencode": "OpenCode",
+    "antigravity_app": "Antigravity App",
+    "antigravity_cli": "Antigravity CLI",
+    "antigravity_ide": "Antigravity IDE",
+    "antigravity_web": "Antigravity Web",
+    "antigravity_sdk": "Antigravity SDK",
+    "antigravity": "Antigravity",
     "local": "Local provider",
     "unknown": "Unknown client",
 }
@@ -47,7 +53,7 @@ def _clean(data: object) -> dict:
         return {"plans": {}, "plan_prices": {}, "credits": {}, "local_providers": []}
     plans = data.get("plans") if isinstance(data.get("plans"), dict) else {}
     local = data.get("local_providers") if isinstance(data.get("local_providers"), list) else []
-    plans = {h: _valid_name(v) for h, v in plans.items() if h in ("claude", "codex") and _valid_name(v)}
+    plans = {h: _valid_name(v) for h, v in plans.items() if h in ("claude", "codex", "antigravity") and _valid_name(v)}
     local = sorted({_valid_name(v) for v in local if _valid_name(v)})
     prices = data.get("plan_prices") if isinstance(data.get("plan_prices"), dict) else {}
     prices = {h: float(v) for h, v in prices.items() if h in ("claude", "codex") and valid_price(v)}
@@ -138,6 +144,15 @@ def client_key(harness: object, origin: object) -> str:
         return "pi"
     if harness == "opencode":
         return "opencode"
+    if harness == "antigravity":
+        return {
+            "antigravity-app": "antigravity_app",
+            "antigravity-cli": "antigravity_cli",
+            "antigravity-ide": "antigravity_ide",
+            "antigravity-web": "antigravity_web",
+            "antigravity-sdk": "antigravity_sdk",
+            "antigravity": "antigravity",
+        }.get(origin, "unknown")
     return "unknown"
 
 

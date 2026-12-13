@@ -24,9 +24,11 @@ from tokenatlas import subscriptions as subscription_plans
 PUBLIC_NAMES = dict(
     provider=frozenset('anthropic openai openai-codex openrouter opencode berget google mistral'.split()),
     origin=frozenset(('cli', 'claude-desktop', 'sdk-cli', 'sdk-py', 'sdk-ts', 'codex-tui', 'codex_cli_rs',
-                      'codex_exec', 'Codex Desktop', 'codex_work_desktop', 'vscode')),
+                      'codex_exec', 'Codex Desktop', 'codex_work_desktop', 'vscode',
+                      'antigravity-app', 'antigravity-cli', 'antigravity-ide', 'antigravity-web',
+                      'antigravity-sdk', 'antigravity')),
     effort=frozenset('none minimal low medium high xhigh max ultra auto'.split()),
-    harness=frozenset('claude codex pi opencode'.split()),
+    harness=frozenset('claude codex pi opencode antigravity'.split()),
     thread_kind=frozenset('main subagent automation'.split()),
     turn_confidence=frozenset('observed derived absent'.split()),
     speed=frozenset('standard fast'.split()),
@@ -53,7 +55,8 @@ def public_model_checker(*tables):
 # 5: canonical subscription plans are included in request rows and filters.
 # 6: provider-reported Berget environmental estimates are included per request;
 #    shared reports omit region and methodology strings.
-REDACTION_REVISION = 6
+# 7: Antigravity harness and public client origins (app, cli, ide, web, sdk) are allowed.
+REDACTION_REVISION = 7
 INSIGHT_DAYS = 30
 MAX_QUOTA_WINDOWS = 12
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -187,13 +190,14 @@ def _usage_payload(records, rows, assigned, shown, prompt_texts, prompt_context,
             plans.append(dict(harness='codex', plan=plan, source='snapshot', rows=[]))
             seen.add(key)
         next(x for x in plans if (x['harness'], x['plan'], x['source']) == key)['rows'].append(i)
-    manual = (profile.get('plans') or {}).get('claude')
-    if manual:
-        plans.append(dict(harness='claude', plan=safe_plan(manual, 'Claude'), source='manual',
-                          rows=[i for i, r in enumerate(records) if r.get('harness') == 'claude']))
+    for harness, kind in (('claude', 'Claude'), ('antigravity', 'Antigravity')):
+        manual = (profile.get('plans') or {}).get(harness)
+        if manual:
+            plans.append(dict(harness=harness, plan=safe_plan(manual, kind), source='manual',
+                              rows=[i for i, r in enumerate(records) if r.get('harness') == harness]))
 
-    covered = {h: {i for p in plans if p['harness'] == h for i in p['rows']} for h in ('claude', 'codex')}
-    for harness in ('claude', 'codex'):
+    covered = {h: {i for p in plans if p['harness'] == h for i in p['rows']} for h in ('claude', 'codex', 'antigravity')}
+    for harness in ('claude', 'codex', 'antigravity'):
         missing = [i for i, r in enumerate(records) if r.get('harness') == harness and i not in covered[harness]]
         if missing:
             plans.append(dict(harness=harness, plan='unknown', source='unknown', rows=missing))
@@ -632,9 +636,26 @@ def build_report(records, source_status, timezone_name='Europe/Stockholm', redac
         in_scope = {prompts.ident(r) for r in records} if universe is not None else None  # a filtered report counts only its own rows, with the whole history as thread context
         for wid, start, end in (('30d', now - timedelta(days=INSIGHT_DAYS), now), ('all', None, None)):
             found = cache_spend.analyze(whole, table, start, end, top=5, memo=memo, counted=in_scope, keep_ids=True)
+            implicit = found.get('implicit_cache')
             found = {k: found[k] for k in ('schema', 'provenance', 'window', 'applicable', 'cache_write_cost_usd', 'total_cost_usd', 'cache_write_share', 'recache_cost_usd', 'causes', 'resume_tax', 'ttl_what_if')}  # prose (assumptions, notes) lives in the page's i18n, not the payload  # no per-model table: model names would need the redaction the cost facts apply
             found['idle_recache_sessions'] = [dict({k: v for k, v in x.items() if k not in ('session', 'session_id')}, session=alias('Session', f"{x['harness']}:{x['session_id']}") if redact else f"{x['harness']}:{x['session_id']}") for x in found.pop('resume_tax')]
             found['ttl_what_if'] = {k: v for k, v in found['ttl_what_if'].items() if k != 'note'}
+            if isinstance(implicit, dict):
+                found['implicit_cache'] = {
+                    'applicable': implicit['applicable'],
+                    'total_cost_usd': implicit['total_cost_usd'],
+                    'recache_requests': implicit['recache_requests'],
+                    'lost_tokens': implicit['lost_tokens'],
+                    'penalty_cost_usd': implicit['penalty_cost_usd'],
+                    'causes': implicit['causes'],
+                    'sessions': [
+                        dict(
+                            {k: v for k, v in x.items() if k not in ('session', 'session_id', 'project')},
+                            session=alias('Session', f"{x['harness']}:{x['session_id']}") if redact else f"{x['harness']}:{x['session_id']}",
+                        )
+                        for x in implicit.get('sessions') or ()
+                    ],
+                }
             cache_windows.append(dict(id=wid, **found))
     # the page's energy card (filter-following) sums tokens x per-class constant x a multiplier per (provider, model); only Claude tiers have one
     # (the rest is unweighted, multiplier 1), keyed by the provider and model names as the rows carry them (after redaction)

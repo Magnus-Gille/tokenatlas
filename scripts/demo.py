@@ -4,7 +4,7 @@
 Usage: python3 scripts/demo.py OUTDIR [--seed N] [--no-screens] [--shared]
 
 Everything is fictional. Logs are written under a temporary HOME in the exact on-disk formats the collectors
-read (Claude Code, Codex, Pi, OpenCode), then the real `python3 -m tokenatlas` CLI runs against that HOME. No real
+read (Claude Code, Codex, Pi, OpenCode, Antigravity), then the real `python3 -m tokenatlas` CLI runs against that HOME. No real
 user logs or state are read. Stdlib only; Playwright is used only for the PNGs (skipped with --no-screens).
 """
 import argparse
@@ -437,6 +437,75 @@ def opencode_db(path, rng, script):
     con.close()
 
 
+def antigravity_sessions(root, rng, script):
+    root.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(root / 'conversation_summaries.db')
+    con.execute("""
+        CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT,
+            workspace_uris TEXT,
+            source TEXT,
+            parent_conversation_id TEXT,
+            agent_name TEXT,
+            app_data_dir TEXT
+        )""")
+    specs = [
+        ('ag-acme-01', 'acme', utc(6, 9, 15), 22, 'gemini-4-neon-high', 'antigravity-app', 6, 'brainstorming'),
+        ('ag-shop-01', 'shop', utc(14, 10, 30), 18, 'gemini-4-hydrogen-medium', 'antigravity-app', 6, None),
+        ('ag-docs-01', 'docs', utc(21, 8, 45), 14, 'gemini-4-hydrogen-low', 'antigravity-app', 5, None),
+        # One long agentic turn on the larger model so Antigravity appears in the costliest turns.
+        ('ag-acme-long', 'acme', utc(26, 13, 0), 40, 'gemini-4-neon-high', 'antigravity-app', 40, None),
+    ]
+    for cid, key, t0, n, model, origin, turn_len, skill in specs:
+        cwd = PROJECTS[key]
+        con.execute(
+            'INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?)',
+            (cid, script.title(key, cid), json.dumps([f'file://{cwd}']), origin, None, 'main', 'antigravity'),
+        )
+        rows = []
+        t, ctx, step = t0, 0, 0
+        for i in range(n):
+            t += timedelta(seconds=rng.randint(35, 140))
+            if i % turn_len == 0:
+                prompt_text, _ = script.prompt(key, cid)
+                rows.append({
+                    'step_index': step, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT',
+                    'created_at': iso(t), 'content': prompt_text, 'origin': origin, 'cwd': cwd,
+                })
+                step += 1
+                t += timedelta(seconds=2)
+            delta = rng.randint(12000, 16000) if i == 0 else rng.randint(1200, 5200)
+            read, ctx = (0, ctx + delta) if i == 0 else (ctx, ctx + delta)
+            out = rng.randint(450, 2200)
+            last = i % turn_len == turn_len - 1 or i == n - 1
+            row = {
+                'step_index': step, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'created_at': iso(t),
+                'model': model, 'input_tokens': delta, 'cache_read_tokens': read, 'cache_write_tokens': 0,
+                'output_tokens': out, 'reasoning_tokens': int(out * rng.uniform(.25, .5)),
+                'response_id': f'ag_{cid}_{i}', 'content': script.final() if last else script.progress(),
+                'origin': origin, 'cwd': cwd,
+            }
+            if skill and i == 2:
+                row['tool_calls'] = [{'name': 'read_file', 'args': {'Path': f'/Users/demo/.gemini/antigravity/skills/{skill}/SKILL.md'}}]
+                rows.append(row)
+                step += 1
+                rows.append({
+                    'step_index': step, 'source': 'TOOL', 'type': 'TOOL_RESULT', 'created_at': iso(t + timedelta(seconds=1)),
+                    'content': SKILL_BODY.format(name=skill, text=lorem(rng, rng.randint(2400, 3800))),
+                })
+            else:
+                if not last and rng.random() < .5:
+                    row['tool_calls'] = [{'name': rng.choice(('run_command', 'edit_file')),
+                                          'args': {'CommandLine': 'python -m pytest -q', 'Path': f'{cwd}/src/app.py'}}]
+                rows.append(row)
+            step += 1
+            ctx += out
+        write_jsonl(root / 'brain' / cid / '.system_generated' / 'logs' / 'transcript.jsonl', rows)
+    con.commit()
+    con.close()
+
+
 # ----- Build the synthetic HOME ----------------------------------------------------------------------------
 
 def reject_for_limit(w, sid, key, resets_after=timedelta(hours=2), retries=3):
@@ -578,6 +647,7 @@ def build_home(home, seed):
     pi_session(w, rng, 'pi-acme-long', 'acme', utc(27, 8, 0), 52, 'openai-codex', sol, turn_len=52)
     pi_session(w, rng, 'pi-shop-02', 'shop', utc(26, 10, 0), 28, 'openai-codex', luna)
     opencode_db(home / '.local/share/opencode/opencode.db', rng, w['script'])
+    antigravity_sessions(home / '.gemini/antigravity', rng, w['script'])
     add_codex_quota(w)
     return ids
 
@@ -638,7 +708,7 @@ def trim_overhead(text):
     table = [l for l in lines[2:end] if l.strip() and not l.startswith(('excluded', 'claude subagents'))]
     detail, seen = [], 0
     for l in lines[end + 1:]:
-        if re.match(r'^(claude|codex|pi|opencode):', l):
+        if re.match(r'^(claude|codex|pi|opencode|antigravity):', l):
             seen += 1
             if seen > 2:
                 break
@@ -679,7 +749,7 @@ def main(argv=None):
         env = {'PATH': os.environ.get('PATH', ''), 'HOME': str(home), 'USERPROFILE': str(home),
                'XDG_STATE_HOME': str(state), 'TZ': 'Europe/Stockholm', 'PYTHONDONTWRITEBYTECODE': '1',
                **{k: os.environ[k] for k in ('SYSTEMROOT',) if k in os.environ}}
-        for harness in ('claude', 'codex', 'pi', 'opencode'):
+        for harness in ('claude', 'codex', 'pi', 'opencode', 'antigravity'):
             cli(env, db, 'refresh', '--harness', harness)
         overhead_text = cli(env, db, 'overhead', '--refresh')
         session_text = cli(env, db, 'session', ORCH, '--outcomes', str(outc))

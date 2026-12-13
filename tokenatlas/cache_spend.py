@@ -24,7 +24,10 @@ from tokenatlas import insights, pricing, prompts
 SCHEMA = 1
 MIN_WRITE, SHARE = 5000, 0.5
 FIVE, HOUR = 300, 3600
+IMPLICIT_IDLE = 180
+IMPLICIT_DROP_RATIO = 0.2
 CAUSES = ('cold_start', 'idle_over_1h', 'idle_5m_to_1h', 'model_switch', 'effort_switch', 'speed_switch', 'other', 'unknown')
+IMPLICIT_CAUSES = ('idle_gap', 'model_switch', 'mid_turn_eviction', 'unknown')
 IDLE = ('idle_over_1h', 'idle_5m_to_1h')
 
 
@@ -85,6 +88,179 @@ def _rates(record, table):
     if entry is None or any(entry.get(k) is None for k in ('cache_write_5m', 'cache_write_1h', 'cache_read')):
         return None
     return pricing.unit_prices(record, table)
+
+
+def _implicit_rates(record, table):
+    """(input_per_token, cache_read_per_token) in USD per token, or None when either rate is missing or non-USD."""
+    early, r = pricing._rates(record, table)
+    if early is not None:
+        if early['status'] == 'free' and early.get('currency') in (None, 'USD'):
+            return 0.0, 0.0
+        return None
+    if r['currency'] != 'USD':
+        return None
+    p, m = r['prices'], r['multiplier']
+    if p.get('input') is None or p.get('cache_read') is None:
+        return None
+    return p['input'] * m / 1e6, p['cache_read'] * m / 1e6
+
+
+def _input_tokens(record):
+    """Total input tokens (fresh + cache_read + cache_write), or None when any input counter is unknown."""
+    tokens = record['tokens']
+    if any(tokens.get(k) is None for k in ('fresh_input', 'cache_read', 'cache_write')):
+        return None
+    return _int(tokens['fresh_input']) + _int(tokens['cache_read']) + _int(tokens['cache_write'])
+
+
+def _is_implicit_context_skip(record):
+    """Auxiliary checkpoints and zero-token limit events do not carry conversation prefix context."""
+    if record.get('model') == 'antigravity-checkpoint':
+        return True
+    tokens = record.get('tokens') or {}
+    if record.get('limit_event') and _int(tokens.get('fresh_input')) == 0 and _int(tokens.get('cache_read')) == 0 and _int(tokens.get('output')) == 0:
+        return True
+    return False
+
+
+def classify_implicit(record, previous, gap, min_write=MIN_WRITE, share=SHARE):
+    """(cause, lost_tokens) for an implicit-caching re-cache (e.g. Antigravity/Gemini where cache_write == 0 and
+    dropped cache is billed as fresh_input), or (None, 0) when the request is not one."""
+    if previous is None:
+        return None, 0
+    prev_input = _input_tokens(previous)
+    current_input = _input_tokens(record)
+    if prev_input is None or current_input is None:
+        return None, 0
+    fresh = _int(record['tokens']['fresh_input'])
+    read = _int(record['tokens']['cache_read'])
+    if prev_input < min_write or read >= IMPLICIT_DROP_RATIO * prev_input or fresh < min_write or fresh < share * current_input:
+        return None, 0
+    lost = min(prev_input - read, fresh)
+    if lost <= 0:
+        return None, 0
+    if _differs(record.get('model'), previous.get('model')):
+        return 'model_switch', lost
+    if gap >= IMPLICIT_IDLE:
+        return 'idle_gap', lost
+    return 'mid_turn_eviction', lost
+
+
+def _analyze_implicit(records, table, inside, scoped, min_write, share, top, memo, private, keep_ids):
+    """Implicit-caching cache-drop analysis for Antigravity (Gemini): no 5m/1h TTL what-if is invented."""
+    antigravity = [r for r in records if r['harness'] == 'antigravity' and not r.get('id_synthetic')]
+    excluded = sum(1 for r in records if r['harness'] == 'antigravity' and r.get('id_synthetic') and inside(r))
+    causes = {c: dict(requests=0, lost_tokens=0, penalty_cost_usd=0.0, unpriced_requests=0) for c in IMPLICIT_CAUSES}
+    by_model = defaultdict(lambda: defaultdict(float))
+    model_priced = defaultdict(int)
+    model_tokens = defaultdict(int)
+    model_requests = defaultdict(int)
+    sessions = defaultdict(lambda: dict(recaches=0, lost_tokens=0, penalty_cost_usd=0.0, unpriced=0, longest_gap=0.0))
+    total_cost = 0.0
+    priced_requests = unpriced_requests = requests_in_window = 0
+    for (harness, session, agent), rows in _threads(antigravity).items():
+        previous = previous_when = None
+        for when, r in rows:
+            if not scoped(r):
+                continue
+            kept = inside(r)
+            if _is_implicit_context_skip(r):
+                continue
+            gap = (when - previous_when).total_seconds() if previous_when else 0.0
+            cause, lost = classify_implicit(r, previous, gap, min_write, share)
+            if kept:
+                _, _, cost, _ = insights.memo_row(r, table, memo)
+                requests_in_window += 1
+                if cost is None:
+                    unpriced_requests += 1
+                else:
+                    priced_requests += 1
+                    total_cost += cost
+            if kept and cause:
+                rates = _implicit_rates(r, table)
+                penalty = max(0.0, lost * (rates[0] - rates[1])) if rates is not None else None
+                entry = causes[cause]
+                entry['requests'] += 1
+                entry['lost_tokens'] += lost
+                mkey = (harness, r.get('model') or 'unknown')
+                model_tokens[mkey] += lost
+                model_requests[mkey] += 1
+                if penalty is None:
+                    entry['unpriced_requests'] += 1
+                else:
+                    entry['penalty_cost_usd'] += penalty
+                    model_priced[mkey] += 1
+                    by_model[mkey][cause] += penalty
+                s = sessions[(harness, session)]
+                s['recaches'] += 1
+                s['lost_tokens'] += lost
+                s['longest_gap'] = max(s['longest_gap'], gap)
+                if penalty is None:
+                    s['unpriced'] += 1
+                else:
+                    s['penalty_cost_usd'] += penalty
+                s.setdefault('project', r.get('project_label'))
+            if _input_tokens(r) is not None:
+                previous, previous_when = r, when
+    ranked = sorted(sessions.items(), key=lambda kv: (-kv[1]['penalty_cost_usd'], -kv[1]['lost_tokens'], kv[0]))[:top]
+    unpriced_only = [c for c in causes.values() if c['requests'] and c['requests'] <= c['unpriced_requests']]
+    total_recaches = sum(c['requests'] for c in causes.values())
+    total_lost = sum(c['lost_tokens'] for c in causes.values())
+    penalty_total = None if unpriced_only and len(unpriced_only) == sum(1 for c in causes.values() if c['requests']) else sum(c['penalty_cost_usd'] for c in causes.values() if c not in unpriced_only)
+    for c in unpriced_only:
+        c['penalty_cost_usd'] = None
+    return {
+        'assumptions': [
+            'List-price penalty estimates from the price table: lost cached tokens × (input unit rate − cache-read unit rate).',
+            f'An implicit re-cache is a follow-up request after a prior context of at least {min_write:,} tokens where cache_read drops below {IMPLICIT_DROP_RATIO:.0%} of prior input and fresh_input is at least {min_write:,} tokens and {share:.0%} of current input.',
+            f'Cause precedence: model switch, idle gap (≥ {IMPLICIT_IDLE}s / 3 min), mid-turn eviction.',
+            'No 5-minute vs 1-hour TTL what-if is computed for Antigravity because Gemini uses implicit caching.',
+        ],
+        'applicable': {
+            'harness': 'antigravity',
+            'requests': requests_in_window,
+            'excluded_ambiguous_requests': excluded,
+            'priced_requests': priced_requests,
+            'unpriced_requests': unpriced_requests,
+        },
+        'total_cost_usd': total_cost if priced_requests else None,
+        'recache_requests': total_recaches,
+        'lost_tokens': total_lost,
+        'penalty_cost_usd': penalty_total,
+        'causes': [
+            dict(
+                cause=c,
+                share_of_penalty_cost=(v['penalty_cost_usd'] / penalty_total) if penalty_total and v['penalty_cost_usd'] is not None else None,
+                **v,
+            )
+            for c, v in causes.items()
+        ],
+        'by_model': [
+            dict(
+                harness=h,
+                model=m,
+                requests=model_requests[(h, m)],
+                lost_tokens=t,
+                penalty_cost_usd=sum(by_model[(h, m)].values()) if model_priced[(h, m)] else None,
+                causes=dict(by_model[(h, m)]),
+            )
+            for (h, m), t in sorted(model_tokens.items(), key=lambda kv: (-sum(by_model[kv[0]].values()), -kv[1], kv[0]))
+        ],
+        'sessions': [
+            dict(
+                harness=h,
+                session=str(s)[:8],
+                **({'session_id': str(s)} if keep_ids else {}),
+                recaches=v['recaches'],
+                lost_tokens=v['lost_tokens'],
+                penalty_cost_usd=None if v['recaches'] and v['recaches'] <= v['unpriced'] else v['penalty_cost_usd'],
+                unpriced_requests=v['unpriced'],
+                longest_gap_minutes=round(v['longest_gap'] / 60, 1),
+                **({'project': v.get('project')} if private else {}),
+            )
+            for (h, s), v in ranked
+        ],
+    }
 
 
 def _observed_ttl(record, known):
@@ -206,6 +382,8 @@ def analyze(records, table, start=None, end=None, min_write=MIN_WRITE, share=SHA
     for c in unpriced_only:
         c['cost_usd'] = None
     saving = whatif[FIVE] - whatif[HOUR]
+    scoped = lambda r: counted is None or prompts.ident(r) in counted
+    implicit = _analyze_implicit(records, table, inside, scoped, min_write, share, top, memo, private, keep_ids)
     return {
         'schema': SCHEMA,
         'provenance': 'computed',
@@ -229,6 +407,7 @@ def analyze(records, table, start=None, end=None, min_write=MIN_WRITE, share=SHA
                         'saving_1h_vs_5m_usd': saving if whatif_priced else None,
                         'cheaper': None if not whatif_priced else ('1h' if saving > 1e-9 else '5m' if saving < -1e-9 else 'equal'),
                         'note': 'Cache read and write cost of the same requests replayed under each TTL; output and fresh input are the same either way.'},
+        'implicit_cache': implicit,
     }
 
 
@@ -236,12 +415,52 @@ def _usd(x):
     return 'n/a' if x is None else f'${x:,.2f}'
 
 
+def _render_implicit_text(imp):
+    ia = imp['applicable']
+    lines = ['Implicit cache drops (list-price penalty estimates, Antigravity requests)']
+    lines.append(
+        f"  Full implicit re-caches: {imp['recache_requests']:,} across {ia['requests']:,} requests; "
+        f"{imp['lost_tokens']:,} lost cached tokens; estimated penalty {_usd(imp['penalty_cost_usd'])} "
+        f"(total Antigravity cost {_usd(imp['total_cost_usd'])})."
+    )
+    if ia['unpriced_requests']:
+        lines.append(f"  {ia['unpriced_requests']:,} Antigravity requests have no complete price and are left out of penalty/total costs.")
+    if imp['recache_requests']:
+        lines.append('  Implicit re-caches by cause:')
+        for c in imp['causes']:
+            if c['requests']:
+                part = '' if c['share_of_penalty_cost'] is None else f"  {c['share_of_penalty_cost']:.0%} of penalty"
+                lines.append(f"    {c['cause']:<18} {c['requests']:>6,} requests  {c['lost_tokens']:>14,} lost tokens  {_usd(c['penalty_cost_usd']):>10}{part}")
+        if imp['by_model']:
+            lines.append('  Implicit re-caches by model:')
+            for m in imp['by_model'][:5]:
+                lines.append(f"    {m['harness']}:{m['model']}  {m['requests']:,} re-caches  {m['lost_tokens']:,} lost tokens  {_usd(m['penalty_cost_usd'])}")
+        if imp['sessions']:
+            lines.append('  Sessions with highest implicit cache-drop penalty:')
+            for s in imp['sessions']:
+                lines.append(
+                    f"    {s['harness']}:{s['session']}  {s['recaches']} re-caches  {s['lost_tokens']:,} lost tokens  "
+                    f"{_usd(s['penalty_cost_usd'])}  longest pause {s['longest_gap_minutes']} min"
+                    + (f"  {s['project']}" if 'project' in s else '')
+                )
+    lines.append('  Note: Gemini uses implicit caching (no 5m/1h TTL choice); avoid mid-session model switches and long pauses (>3 min).')
+    return lines
+
+
 def render_text(result):
     a, w = result['applicable'], result['ttl_what_if']
-    lines = ['Cache spend (list-price estimates, Claude requests)']
+    imp = result.get('implicit_cache') or {}
+    imp_reqs = (imp.get('applicable') or {}).get('requests', 0)
+    lines = []
     if not a['requests']:
+        if imp_reqs:
+            lines.extend(_render_implicit_text(imp))
+            if a['not_applicable_requests_with_cache_writes']:
+                lines.append(f"  Not applicable: {a['not_applicable_requests_with_cache_writes']:,} requests from other harnesses wrote cache; their logs have no comparable TTL.")
+            return '\n'.join(lines)
         extra = f" {a['not_applicable_requests_with_cache_writes']:,} requests from other harnesses wrote cache; their logs have no comparable TTL." if a['not_applicable_requests_with_cache_writes'] else ''
-        return lines[0] + '\n  No Claude requests in the window.' + extra
+        return 'Cache spend (list-price estimates, Claude requests)\n  No Claude requests in the window.' + extra
+    lines.append('Cache spend (list-price estimates, Claude requests)')
     share = result['cache_write_share']
     lines.append(f"  Cache writes cost {_usd(result['cache_write_cost_usd'])}" + (f' ({share:.0%} of {_usd(result["total_cost_usd"])})' if share is not None else '')
                  + f"; full re-caches cost {_usd(result['recache_cost_usd'])}.")
@@ -267,4 +486,7 @@ def render_text(result):
     if a['not_applicable_requests_with_cache_writes']:
         lines.append(f"  Not applicable: {a['not_applicable_requests_with_cache_writes']:,} requests from other harnesses wrote cache; their logs have no comparable TTL.")
     lines.append('  What to do: start fresh or /compact before resuming after a long break, and avoid switching model mid-session.')
+    if imp_reqs:
+        lines.append('')
+        lines.extend(_render_implicit_text(imp))
     return '\n'.join(lines)
