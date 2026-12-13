@@ -47,8 +47,9 @@ _SKILL_SHELL_TOOLS = frozenset({"Bash", "bash", "exec", "exec_command", "shell",
 _SHELL_WRITE_RE = re.compile(
     r">>\s*[^\s;&|]*SKILL\.md"
     r"|>\s*[^\s;&|]*SKILL\.md"
-    r"|\b(?:tee|cp|mv|install)\b[^;\n&|]*SKILL\.md"
-    r"|\bsed\b[^;\n&|]*\s-i(?:\S*)?\b[^;\n&|]*SKILL\.md"
+    r"|(?:^|[;&|(\n])\s*(?:sudo\s+)?tee\b[^;\n&|]*SKILL\.md"
+    r"|(?:^|[;&|(\n])\s*(?:sudo\s+)?(?:cp|mv|install)\b[^;\n&|]*\s[^\s;&|]*SKILL\.md(?=\s*(?:$|[;&|)\n]))"
+    r"|(?:^|[;&|(\n])\s*(?:sudo\s+)?sed\b[^;\n&|]*\s(?:-[A-Za-z]*i\S*|--in-place(?:=\S*)?)\b[^;\n&|]*SKILL\.md"
     r"|\*\*\*\s*(?:Add|Update|Delete)\s+File:[^\n]*SKILL\.md"
 )
 _CODEX_EXIT_NONZERO = re.compile(r"(?i)(?:process exited with code|exit code[:\s]+)\s*([1-9]\d*)")
