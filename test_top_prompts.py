@@ -515,6 +515,16 @@ class InterruptedTurns(unittest.TestCase):
         self.assertEqual([l.endswith(' · interrupted') for l in lines[1:3]], [True, False])
         self.assertIn('"stopped_request_at"', json.dumps(res['prompts'][0]))
 
+    def test_top_text_puts_the_quota_share_on_its_own_line_with_a_legend(self):
+        from tokenatlas.__main__ import render_top
+        res = top_prompts([ob('a', '00', turn='t1', out=10)], TABLE, k=5)
+        res['prompts'][0]['quota_share'] = dict(label='range', window_minutes=10080, lower_percent=3.5, upper_percent=None, shared_with=3, delta_percent=None)
+        lines = render_top(res).splitlines()
+        self.assertNotIn('weekly', lines[1])
+        self.assertTrue(lines[2].startswith('    quota: ≥3% of weekly Claude limit (shared with 3 turns)'), lines)
+        self.assertTrue(any(l.startswith('legend: ≥') and '~' in l for l in lines))
+        self.assertNotIn('legend', render_top(top_prompts([ob('a', '00', turn='t1', out=10)], TABLE, k=5)))
+
     def test_top_text_labels_a_multi_day_child_rollup_and_leaves_totals_alone(self):
         from tokenatlas.__main__ import render_top
         day = lambda n: {'ts': f'2026-01-0{n}T00:00:00+00:00'}

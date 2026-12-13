@@ -101,7 +101,7 @@ class TreeTests(unittest.TestCase):
         subs = [c for c in tree['children'] if c['kind'] == 'subagent']
         self.assertEqual(sorted(c['id'] for c in subs), ['a546438a7f4c8fe18', 'b7f0c1d2e3a495867', 'c1'])
         labels = {c['id']: c['label'] for c in subs}
-        self.assertEqual(labels['a546438a7f4c8fe18'], 'implementer a546438a')
+        self.assertEqual(labels['a546438a7f4c8fe18'], 'implementer a546438a7f4c8fe18')
         self.assertEqual(labels['c1'], 'c1')
         self.assertEqual(sessions.thread_key(next(c for c in subs if c['id'] == 'c1')), 'claude:agent:c1')
         wf = find(tree, lambda n: n['kind'] == 'workflow')

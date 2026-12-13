@@ -105,6 +105,7 @@ Each turn contains:
 
 - Identity: `harness`, `session`, `turn_id`, `thread_kind`, `machine`,
   `project_id`, `project_label`, `plan` (`unknown`/`mixed` are explicit labels).
+  A turn is identified by `harness` + `session` + `turn_id`: some harnesses (Antigravity: `step:0`) number turns per session, so `turn_id` alone is not unique.
 - Timing: `first_ts`, `last_ts`, `duration_s` (observed span, not active time).
 - Work: `models`, `requests`, `subagent_requests`, `subagents` (every subagent-thread row in the turn, orphans included), `rolled_up_requests`, `rolled_up_subagents` (only rows bound to a parent turn, subagents counted by distinct thread), `tokens`
   (`fresh_input`, `cache_read`, `cache_write`, `output`, `reasoning`),

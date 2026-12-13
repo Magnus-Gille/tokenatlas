@@ -279,6 +279,18 @@ class TitlesTests(unittest.TestCase):
         self.assertNotIn('title', view['rows'][0])
 
 
+
+class MadeTextWording(unittest.TestCase):
+    def test_singular_plural_and_made_wording(self):
+        from tokenatlas.usage import _made_text
+        made = dict(pr_refs=[], pr_create_commands=0, commit_subjects=1, edits=2, edits_partial=False, lines_added=None)
+        one = _made_text(dict(made=made, context_turns=dict(read=1, sampled=1, of=1)), '')[0]
+        many = _made_text(dict(made=made, context_turns=dict(read=3, sampled=3, of=3)), '')[0]
+        self.assertIn('made in all 1 turn:', one)
+        self.assertIn('made in all 3 turns:', many)
+        self.assertNotIn('seen', one + many)
+
+
 if __name__ == '__main__':
     unittest.main()
 

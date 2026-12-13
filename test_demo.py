@@ -44,6 +44,31 @@ class DemoTests(unittest.TestCase):
                 'retained_top_k_only': True, 'unknown_project_or_branch': True,
             })
 
+    def test_demo_logs_carry_edit_and_shell_calls_in_each_parsers_format(self):
+        sys.path.insert(0, str(ROOT / 'scripts'))
+        try:
+            import demo
+        finally:
+            sys.path.pop(0)
+        with tempfile.TemporaryDirectory() as tmp:
+            demo.build_home(Path(tmp), 7)
+            codex = ''.join(p.read_text() for p in Path(tmp).rglob('rollout-*.jsonl'))
+            self.assertIn('apply_patch', codex)  # turn_context counts apply_patch inside an exec call as an edit
+            self.assertIn('"name": "exec_command"', codex)
+            pi = ''.join(p.read_text() for p in (Path(tmp) / '.pi').rglob('*.jsonl'))
+            self.assertIn('"type": "toolCall"', pi)
+            self.assertIn('"name": "bash"', pi)
+            self.assertIn('"name": "edit"', pi)
+            tools = set()
+            for db in Path(tmp).rglob('*.db'):
+                con = sqlite3.connect(db)
+                try:
+                    tools |= {json.loads(r[0]).get('tool') for r in con.execute('SELECT data FROM part') if '"tool"' in r[0]}
+                except sqlite3.Error:
+                    pass
+                con.close()
+            self.assertTrue({'bash', 'edit'} <= tools, tools)
+
     def test_demo_report_embeds_realistic_prompt_text_for_top_turns(self):
         def build(seed):
             with tempfile.TemporaryDirectory() as tmp:
