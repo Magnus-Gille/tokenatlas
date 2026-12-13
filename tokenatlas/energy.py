@@ -3,7 +3,8 @@
 The constants are the README's "Energy estimation methodology" mid estimates (mWh per 1,000 tokens); the stated uncertainty is at least a factor of
 3 in each direction. Claude tiers get a multiplier relative to the Opus-anchored constants; a model that is not a Claude tier (provider not
 anthropic, or no tier keyword) is counted with multiplier 1 and marked unweighted, so the page and the facts can state how many requests that is.
-Reasoning tokens are a subset of output (as in pricing) and are not counted again.
+OPEN (needs the owner's decision): there are no per-tier factors for GPT or Gemini, so those requests use the default 1.0 (Opus level) and
+likely overstate; no factor is invented here. Reasoning tokens are a subset of output (as in pricing) and are not counted again.
 """
 import math
 
