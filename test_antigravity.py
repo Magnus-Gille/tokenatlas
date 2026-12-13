@@ -2198,6 +2198,66 @@ class AntigravityReviewRound2Tests(unittest.TestCase):
         self.assertEqual(ctx.get("subagent_activity"), {"shell": 3, "edits": 0, "web": 0, "subagents": 0})
         self.assertEqual(ctx.get("tool_counts"), {"invoke_subagent": 1, "read_file": 1})
 
+    def test_mixed_claude_and_gemini_conversation_keeps_per_call_provider_and_5h_reset(self):
+        cid = "d8367e8b-2ce4-44ab-ab12-007fa4686597"
+        u_gem = _pb_usage(fresh_input=460000, cache_read=0, output=430, reasoning=310, response_id="resp-gem-1")
+        u_cl = _pb_usage(fresh_input=900, cache_read=456000, output=500, response_id="req_vrtx_011")
+        err_429 = (
+            "transport error (ResourceExhausted, HTTP 429): 5-hour third-party usage limit reached. "
+            "Switch to Gemini models or wait for your limit to reset. Resets in 4h4m50s."
+        )
+        db = write_conv_db(
+            self.app / "conversations" / f"{cid}.db",
+            cascade_id=cid,
+            gen_rows=[
+                (0, _pb_gen_metadata([_pb_gen_msg(
+                    usage=u_gem, raw_model="gemini-4-neon", display_model="Gemini 4 Neon (High)",
+                    kv={"used_claude": "true", "used_non_gemini_model": "true"},
+                )], step_indices=[1], exec_id="T1")),
+                (1, _pb_gen_metadata([_pb_gen_msg(
+                    usage=u_cl, raw_model="claude-sonnet-5-5-high", display_model="Claude Sonnet 5.5 (High)",
+                    kv={"used_claude": "true", "used_non_gemini_model": "true"},
+                )], step_indices=[2], exec_id="T1")),
+                (2, _pb_gen_metadata([_pb_gen_msg(
+                    raw_model="", display_model="Claude Sonnet 5.5 (High)",
+                    errors=[err_429],
+                    kv={"used_claude": "true", "used_non_gemini_model": "true"},
+                )], step_indices=[3], exec_id="T1")),
+            ],
+            step_rows=[
+                (0, 101, 3, _pb_step_meta(created_at="2026-12-12T21:00:00Z", exec_id="T1")),
+                (1, 15, 3, _pb_step_meta(completed_at="2026-12-12T21:01:00Z", usage=u_gem, exec_id="T1")),
+                (2, 15, 3, _pb_step_meta(completed_at="2026-12-12T21:02:00Z", usage=u_cl, exec_id="T1")),
+                (3, 15, 3, _pb_step_meta(completed_at="2026-12-12T21:18:55Z", exec_id="T1")),
+            ],
+            wal=True,
+            checkpoint=True,
+        )
+        records = why.collect_antigravity(self.app, START, END, paths=[db])
+        by_id = {r.call_id: r for r in records}
+        self.assertEqual(by_id["resp-gem-1"].provider, "google")
+        self.assertEqual(by_id["resp-gem-1"].model, "gemini-4-neon")
+        self.assertEqual(by_id["req_vrtx_011"].provider, "anthropic")
+        self.assertEqual(by_id["req_vrtx_011"].model, "claude-sonnet-5-5")
+        lim = [r for r in records if r.quota][0]
+        self.assertEqual(lim.provider, "anthropic")
+        self.assertEqual(lim.model, "claude-sonnet-5-5")
+        self.assertEqual(lim.quota["reached"], "five_hour")
+        self.assertEqual(lim.quota["limit_id"], "third_party")
+        self.assertEqual(lim.quota["resets_at"], "2026-12-13T01:23:45+00:00")
+        self.assertEqual(lim.quota["windows"], [{
+            "slot": "five_hour", "minutes": 300, "used_percent": 100, "resets_at": "2026-12-13T01:23:45+00:00",
+        }])
+        # Removing empty sidecars then reading must not recreate -wal or -shm
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(str(db) + suffix)
+            if sidecar.exists():
+                sidecar.unlink()
+        records_again = why.collect_antigravity(self.app, START, END, paths=[db])
+        self.assertEqual(len(records_again), len(records))
+        self.assertFalse(Path(str(db) + "-wal").exists())
+        self.assertFalse(Path(str(db) + "-shm").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

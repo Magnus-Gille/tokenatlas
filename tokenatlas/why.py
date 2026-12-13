@@ -1806,6 +1806,10 @@ _AG_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-f
 _AG_DISPLAY_EFFORT_RE = re.compile(r"^(?P<name>.+?)\s*\((?P<effort>none|minimal|low|medium|high|xhigh|max|ultra|auto)\)\s*$", re.I)
 _AG_SUFFIX_EFFORT_RE = re.compile(r"^(?P<name>.+?)(?:-tiered)?-(?P<effort>minimal|low|medium|high|xhigh|max|ultra)$", re.I)
 _AG_RESET_ISO_RE = re.compile(r"\b(20\d\d-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d))\b")
+_AG_RESET_REL_RE = re.compile(
+    r"\bresets?\s+in\s+(?:(?P<d>\d+)\s*d(?:ays?)?\s*)?(?:(?P<h>\d+)\s*h(?:ours?)?\s*)?(?:(?P<m>\d+)\s*m(?:in(?:utes?)?)?\s*)?(?:(?P<s>\d+)\s*s(?:ec(?:onds?)?)?)?",
+    re.I,
+)
 _AG_TRAJ_SOURCE_INT = {
     1: "antigravity-app",   # CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT
     17: "antigravity-cli",  # CORTEX_TRAJECTORY_SOURCE_CLI
@@ -1846,6 +1850,27 @@ def _open_sqlite_readonly(path: Path):
     temporary directory so WAL transactions are still read without touching the source.
     """
     resolved = Path(path).expanduser().resolve()
+    wal = Path(str(resolved) + "-wal")
+    has_wal = False
+    is_wal_db = False
+    try:
+        has_wal = wal.is_file() and wal.stat().st_size > 0
+        with resolved.open("rb") as fh:
+            hdr = fh.read(20)
+            is_wal_db = len(hdr) >= 20 and hdr[:16] == b"SQLite format 3\x00" and hdr[18:20] == b"\x02\x02"
+    except OSError:
+        pass
+    if is_wal_db and not has_wal:
+        # Settled WAL database (no non-empty -wal sidecar): all committed data is in the main file,
+        # so open directly with immutable=1 — SQLite never creates or deletes -wal/-shm sidecars.
+        con = sqlite3.connect(resolved.as_uri() + "?immutable=1", uri=True, isolation_level=None)
+        try:
+            con.execute("PRAGMA query_only=ON")
+            con.execute("SELECT 1 FROM sqlite_master LIMIT 1")
+            yield con
+        finally:
+            con.close()
+        return
     con = None
     try:
         con = sqlite3.connect(resolved.as_uri() + "?mode=ro", uri=True, isolation_level=None)
@@ -2068,8 +2093,11 @@ def _antigravity_origin(
 
 
 def _antigravity_slug(display: str) -> str:
-    """Turn a display model name like ``Gemini 3.5 Flash`` into ``gemini-3.5-flash``."""
+    """Turn a display model name like ``Gemini 3.5 Flash`` into ``gemini-3.5-flash``
+    (and Anthropic names like ``Claude Sonnet 5.5`` into ``claude-sonnet-5-5``)."""
     slug = re.sub(r"[^a-z0-9.]+", "-", display.strip().lower()).strip("-")
+    if slug.startswith("claude-"):
+        slug = slug.replace(".", "-")
     return slug or "unknown"
 
 
@@ -2098,16 +2126,21 @@ def _antigravity_model_and_effort(raw_model: object, display_model: object = Non
 
 
 def _antigravity_provider(model: str, used_claude: bool = False, used_non_gemini: bool = False) -> str:
-    """Infer the model provider from the model id and Antigravity flags."""
+    """Infer the model provider from the explicit model id first, falling back to Antigravity flags only when unknown.
+
+    ``used_claude`` / ``used_non_gemini_model`` in Antigravity ``gen_metadata`` are conversation-level
+    flags (true whenever *any* turn in the conversation used Claude/non-Gemini), so they must never
+    override an explicit ``gemini-*`` or ``gpt-*`` model identifier on a per-call basis.
+    """
     low = (model or "").strip().lower()
-    if low == "antigravity-checkpoint":
+    if low == "antigravity-checkpoint" or low.startswith(("gemini", "gemma")):
         return "google"
-    if used_claude or low.startswith("claude"):
+    if low.startswith("claude"):
         return "anthropic"
     if low.startswith(("gpt-", "o1", "o3", "o4", "codex")):
         return "openai"
-    if low.startswith(("gemini", "gemma")):
-        return "google"
+    if used_claude:
+        return "anthropic"
     if low and low != "unknown" and not used_non_gemini:
         return "google"
     return "google" if not used_non_gemini and low != "unknown" else "unknown"
@@ -2227,10 +2260,15 @@ def _antigravity_resolve_agent(
     return "worker"
 
 
-def _antigravity_limit_quota(text: str) -> dict | None:
+def _antigravity_limit_quota(text: str, event_ts: datetime | None = None) -> dict | None:
     """Return a rejected quota dict when an Antigravity error reports quota/rate exhaustion."""
     low = text.lower()
-    if not ("resource_exhausted" in low or "quota" in low and ("429" in low or "reached" in low or "exceeded" in low or "limit" in low)):
+    if not (
+        "resource_exhausted" in low
+        or "resourceexhausted" in low
+        or (("quota" in low or "usage limit" in low or "rate limit" in low)
+            and ("429" in low or "reached" in low or "exceeded" in low or "limit" in low))
+    ):
         return None
     resets = None
     m = _AG_RESET_ISO_RE.search(text)
@@ -2238,20 +2276,45 @@ def _antigravity_limit_quota(text: str) -> dict | None:
         ts = parse_iso_timestamp(m.group(1))
         if ts is not None:
             resets = ts.astimezone(timezone.utc).isoformat()
+    elif event_ts is not None:
+        rm = _AG_RESET_REL_RE.search(text)
+        if rm and any(rm.group(k) for k in ("d", "h", "m", "s")):
+            delta = timedelta(
+                days=int(rm.group("d") or 0),
+                hours=int(rm.group("h") or 0),
+                minutes=int(rm.group("m") or 0),
+                seconds=int(rm.group("s") or 0),
+            )
+            if delta.total_seconds() > 0:
+                resets = (event_ts.astimezone(timezone.utc) + delta).isoformat()
     reached = "quota_exhausted"
-    if "individual quota" in low:
+    window_minutes = None
+    window_slot = None
+    if "5-hour" in low or "5 hour" in low or "five-hour" in low or "five hour" in low:
+        reached = "five_hour"
+        window_minutes = 300
+        window_slot = "five_hour"
+    elif "weekly" in low or "7-day" in low or "7 day" in low:
+        reached = "weekly"
+        window_minutes = 10080
+        window_slot = "seven_day"
+    elif "individual quota" in low:
         reached = "individual_quota"
     elif "daily" in low:
         reached = "daily"
-    elif "weekly" in low:
-        reached = "weekly"
+    limit_id = "third_party" if ("third-party" in low or "third party" in low) else ("gemini" if "gemini" in low else None)
+    windows = (
+        [{"slot": window_slot, "minutes": window_minutes, "used_percent": 100, "resets_at": resets}]
+        if window_minutes is not None
+        else []
+    )
     return {
         "status": "rejected",
         "reached": reached,
-        "limit_id": None,
+        "limit_id": limit_id,
         "plan_type": None,
         "resets_at": resets,
-        "windows": [],
+        "windows": windows,
     }
 
 
@@ -2728,6 +2791,21 @@ def _antigravity_from_db(
                 ts = step_ts_map[sidx]
                 break
         if ts is None:
+            last_idx = gm["kv"].get("last_step_index")
+            if last_idx is not None:
+                try:
+                    li = int(last_idx)
+                    if li in step_ts_map:
+                        ts = step_ts_map[li]
+                    else:
+                        earlier = [step_ts_map[k] for k in step_ts_map if k <= li]
+                        if earlier:
+                            ts = max(earlier)
+                except ValueError:
+                    pass
+        if ts is None and step_ts_map:
+            ts = max(step_ts_map.values())
+        if ts is None:
             ts = session_started_at
         if gm["gm_key"] not in seen_gm_keys and gm["usage"] and ts is not None:
             usage = gm["usage"]
@@ -2739,7 +2817,7 @@ def _antigravity_from_db(
         if gm["errors"] and ts is not None and start <= ts < end:
             quota = None
             for err_txt in gm["errors"]:
-                quota = _antigravity_limit_quota(err_txt)
+                quota = _antigravity_limit_quota(err_txt, event_ts=ts)
                 if quota is not None:
                     break
             if quota is not None:
@@ -2871,7 +2949,7 @@ def _antigravity_from_transcript(
             continue
         if row_type == "ERROR_MESSAGE":
             err_txt = str(row.get("error") or row.get("content") or "")
-            quota = _antigravity_limit_quota(err_txt)
+            quota = _antigravity_limit_quota(err_txt, event_ts=ts)
             if quota is not None and ts is not None and start <= ts < end:
                 lim_id = f"{cid}:limit:step:{step_index}" if step_index is not None else f"{cid}:limit:{_stable_hash({'ts': ts.isoformat(), 'err': err_txt[:80]})}"
                 if lim_id not in seen_ids:
