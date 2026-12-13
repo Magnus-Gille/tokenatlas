@@ -544,8 +544,8 @@ def _threads_text(view, tz, indent=''):
             title = terminal_safe(g['title'])
             label = f"{title[:38] + '…' if len(title) > 40 else title} · {g['harness']} · {_day(g['first_ts'], tz)}"
         else:
-            label = f"{terminal_safe(g['project'] or '?')} · {g['harness']} {str(g['session'])[:8]} · {_day(g['first_ts'], tz)}"
-        out.append(f"{indent}  {label[:58]:<58} {_tok(g):>8} {_pct(g['token_share']):>5}  {_money(g['cost'], g['cost_complete']):>10}")
+            label = f"{terminal_safe(g['project'] or '?')} · {g['harness']} {g['session']} · {_day(g['first_ts'], tz)}"
+        out.append(f"{indent}  {label if not g['unassigned'] and not g.get('title') else label[:58]:<58} {_tok(g):>8} {_pct(g['token_share']):>5}  {_money(g['cost'], g['cost_complete']):>10}")
         out.extend(_made_text(g, indent))
     if view['hidden']:
         out.append(f"{indent}  … {view['hidden']} more, {compact(view['hidden_tokens'])} tokens")
@@ -567,12 +567,12 @@ def _made_text(g, indent):
     if not bits:
         return []
     if ctx['read'] >= ctx['of']:
-        scope = f"in all {ctx['of']} turns"
+        scope = f"in all {ctx['of']} turn{'' if ctx['of'] == 1 else 's'}"
     elif ctx['read'] < ctx['sampled']:
         scope = f"in {ctx['read']} readable of the {ctx['sampled']} largest turns sampled, of {ctx['of']}"
     else:
         scope = f"in {ctx['read']} of the {ctx['of']} turns (the largest)"
-    return [f"{indent}      seen {scope}: " + ' · '.join(bits)]
+    return [f"{indent}      made {scope}: " + ' · '.join(bits)]
 
 
 def _window_text(scoped, now, tz):

@@ -206,7 +206,8 @@ def render_top(result,texts=None,contexts=None):
     lines=['  '.join(c.ljust(w) for c,w in zip(r,widths)).rstrip() for r in rows]
     shown=[]
     for line,p in zip(lines[1:],result['prompts']):
-        key=(p['harness'],p['session'],p['turn_id']);shown.append(line+(' · interrupted' if p.get('interrupted') else '')+_long_span_note(p)+('  ['+limits.badge(p['limit_hit'])+']' if p.get('limit_hit') else '')+(' · '+quota_share.line(p['quota_share'],p['harness']) if p.get('quota_share') else ''))
+        key=(p['harness'],p['session'],p['turn_id']);shown.append(line+(' · interrupted' if p.get('interrupted') else '')+_long_span_note(p)+('  ['+limits.badge(p['limit_hit'])+']' if p.get('limit_hit') else ''))
+        if p.get('quota_share'):shown.append('    quota: '+quota_share.line(p['quota_share'],p['harness']))  # own line: the table columns stay aligned whatever the suffix length
         text=(texts or {}).get(key)
         if (contexts or {}).get(key):shown+=context_lines(contexts[key],text)
         elif text:shown.append('    '+text)
@@ -214,6 +215,7 @@ def render_top(result,texts=None,contexts=None):
         command=p.get('resume') or resume_command(p['harness'],p['session'],((contexts or {}).get(key) or {}).get('cwd'))
         if command:shown.append('    resume: '+command)
     lines=[lines[0],*shown]
+    if any('≥' in l or '~' in l for l in shown):lines.append('legend: ≥ lower bound (some requests unpriced or the share is a floor) · ~ observed from a limit reading · ≈ estimate')
     if len(result['prompts'])<result['total_prompts']:lines.append(f"showing {len(result['prompts'])} of {result['total_prompts']} turns")
     return '\n'.join(lines)
 
@@ -1116,6 +1118,7 @@ def _main(argv=None):
                 since=datetime.fromisoformat(quota['last_snapshot']) if quota.get('last_snapshot') else now-timedelta(days=30)  # independent of the pricing horizon above
                 result['claude_quota']=_quota_silence(quota,history.records(start=min(since,now-timedelta(days=1)),end=now,harness='claude'),history.machine)
                 result['roots']={h:dict(zip(('path','source'),(str(r),src))) for h in ('claude','codex','pi','opencode','antigravity') for r,src in [why.harness_root(h)]}
+                result['roots']['antigravity']['paths']=[str(r) for r in why.antigravity_roots()]  # every Antigravity surface (App, CLI, IDE) that refresh reads
             else:
                 history.connection.execute('BEGIN')
                 source_status=history.doctor()

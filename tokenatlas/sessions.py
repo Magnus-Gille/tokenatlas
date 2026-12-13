@@ -170,7 +170,7 @@ def build_tree(records, root, *, infer=True, price=None):
         h, sid = key
         rows = rows_of.get(key, [])
         agent = next((r['agent'] for r in rows if r.get('agent') and r['agent'] != 'main'), None)
-        label = f'{h}:{sid[:8]}' + (f' {agent}' if agent and kind == 'child' else '')
+        label = f'{h}:{sid}' + (f' {agent}' if agent and kind == 'child' else '')
         children = []
         if h == 'claude':
             groups, workflows = {}, {}
@@ -179,7 +179,7 @@ def build_tree(records, root, *, infer=True, price=None):
                 groups.setdefault(found or r['agent'], []).append(r)
             for agent_id, agent_rows in groups.items():
                 agent_type = next((x['agent'] for x in agent_rows if x.get('agent')), agent_id)
-                name = agent_id if agent_type == agent_id else f'{agent_type} {agent_id[:8]}'
+                name = agent_id if agent_type == agent_id else f'{agent_type} {agent_id}'
                 match = next((m for x in agent_rows for m in map(_WORKFLOW.search, map(_slashed, x['sources'])) if m), None)
                 leaf = node('subagent', agent_id, 'path', name, agent_rows, 'claude', [])
                 if match:
