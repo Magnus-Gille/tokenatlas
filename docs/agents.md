@@ -21,7 +21,7 @@ protocol (and can wrap another command); it is not a JSON analytics endpoint.
 | Costliest turn on a day | `top -n 1 --start 2026-10-03 --end 2026-10-04` | Read `prompts[0].cost`, `cost_complete`, `total_tokens`, `first_ts`, `last_ts`, `session`, `turn_id`, and `project_id`; `total_prompts` confirms the ranked population |
 | Cost by project in a week | `top -n 10000 --start 2026-09-21 --end 2026-09-28` | Sum non-null `prompts[].cost` by `project_id`; qualify each sum with `cost_complete`, and check `total_prompts`, `unattributed_observations`, and `by` for truncation/unattributed usage |
 | Compare two days' priced costs | `insights --start 2026-10-03 --end 2026-10-04` (repeat for next day) | Read `window`, request counts, and `facts[]` where `id == "cost_parts"`: `values.priced_cost`, `values.parts[]`, `price_assumptions`, `values.unpriced_requests`, and `values.unpriced_share` |
-| Why is a harness missing? | `doctor` | `roots.<harness>` (`claude`, `codex`, `pi`, `opencode`, `antigravity`; `path`, `source`), `imports[]` (`harness`, `status`, `errors`), `files_by_harness`, `notes` |
+| Why is a harness missing? | `doctor` | `roots.<harness>` (`claude`, `codex`, `pi`, `opencode`, `antigravity`; `path`, `source`; `roots.antigravity.paths[]` lists every surface refresh reads: App, CLI, IDE), `imports[]` (`harness`, `status`, `errors`), `files_by_harness`, `notes` |
 | Count observations / group usage | `report --start 2026-10-03 --end 2026-10-04 --timezone UTC` | `totals.observations`, `groups.project_id`, `buckets`, `coverage_complete` |
 | Session and linked children | `session claude:SESSION_ID` | `root`, `root_key`, `total`, `models`, `coordination`, `efficiency`, `unassigned` |
 | Find rateable threads | `rate claude:SESSION_ID` | `root_session`, `threads[]` (`key`, `models`, `tokens`, `cost`) |
@@ -113,12 +113,19 @@ Each turn contains:
 - Estimates: `cost` (USD priced sum or null), `cost_complete`, `credits`,
   `credits_lower_bound`, and `quota_share` (null when no quota share is known);
   `limit_hit` is added only to matched turns.
-- Continuation: `interrupted`, `stopped_request_at`, `resume` (nullable, quoted command).
-- What the text view shows, as fields: `title`, `inputs` (count), `activity` (`shell`, `edits`, `web`, `subagents`; each null where the
-  harness log cannot be read), `final` and `context_source` (`stored`, `logs` or null). Without `--keep-text` the first three are read now
-  from this machine's local logs for the listed turns only (`context_source: "logs"`, nothing stored; remote or unreadable turns give nulls).
-  `final`, the last assistant message, is text and only comes from the kept store (`--keep-text`); otherwise it is null.
-- Opt-in additions: `text`, `context` with `--with-text`; top-level `text_store`
+- Continuation: `interrupted`, `stopped_request_at`, `resume` (nullable, quoted command). `interrupted` is `null`, never `false`, for a
+  harness that does not log a stop (Antigravity): unknown is not zero, and `stopped_request_at` is then `null` too.
+- Plan: `plan` and `plan_source` (`observed` from the logs, `manual` from `plan set`, `n/a` for a harness with no plan concept (Pi, OpenCode),
+  `none` when a plan is missing, `mixed`; `null` when the rows never carried the key).
+- `capabilities` (top level of every command that reports per-harness data): per harness `interrupt_logged` (null: not logged),
+  `plan_meter`, `plan_source` (`snapshot`, `manual`, `n/a`), `credits`, `cache_model`, `overhead_components`, `edits_shell_counted`
+  and, in local output only, `resume`. The shared (redacted) report carries the same map without `resume`.
+- What the text view shows, as fields: `inputs` (count), `activity` (`shell`, `edits`, `web`, `subagents`; each null where the
+  harness log cannot be read) and `context_source` (`stored`, `logs` or null). Without `--keep-text` they are read now from this
+  machine's local logs for the first 50 listed turns only (`context_source: "logs"`, nothing stored; remote, unreadable or later turns give nulls).
+  The text view prints the same counts. `title` and `final` are text and therefore opt-in: they appear only with `--with-text`
+  (`final`, the last assistant message, only from the kept store, `--keep-text`; otherwise null).
+- Opt-in additions: `title`, `final`, `text`, `context` with `--with-text`; top-level `text_store`
   with `--keep-text`. Text retention is off by default. `--forget-text` instead
   returns a `forgotten` path receipt.
 

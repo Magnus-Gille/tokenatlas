@@ -3,7 +3,7 @@ import json
 import unittest
 from contextlib import redirect_stdout
 
-from tokenatlas import cli_contract, harnesses, insights, overhead, prompts, resume, history, sessions, limits
+from tokenatlas import cli_contract, harnesses, insights, overhead, prompts, resume, history, sessions, limits, subscriptions
 
 
 class RegistryTests(unittest.TestCase):
@@ -52,6 +52,26 @@ class BehaviourTests(unittest.TestCase):
             found = prompts.top_prompts(rows, TABLE, 5)['prompts']
             self.assertIs(found[0]['interrupted'], expected, h)
             self.assertIsNone(found[0]['stopped_request_at'])
+
+    def test_a_flagged_stop_is_never_reported_for_a_harness_that_does_not_log_one(self):
+        from test_top_prompts import ob
+        from test_pricing import TABLE
+        row = ob('a', '00', turn='t1', harness='antigravity', fresh=5, out=5)
+        row['flags'] = ['interrupted']
+        found = prompts.top_prompts([row], TABLE, 5)['prompts'][0]
+        self.assertIsNone(found['interrupted'])
+        self.assertIsNone(found['stopped_request_at'])
+
+    def test_plan_source_is_none_when_no_row_carries_it_and_na_for_pi_and_opencode(self):
+        from test_top_prompts import ob
+        from test_pricing import TABLE
+        found = prompts.top_prompts([ob('a', '00', turn='t1', fresh=5, out=5)], TABLE, 5)['prompts'][0]
+        self.assertIsNone(found['plan_source'])
+        for h in ('pi', 'opencode'):
+            rows = subscriptions.apply_profile(subscriptions.annotate([ob('b', '01', turn='t2', harness=h, fresh=5)]), {'plans': {h: 'pro'}})
+            self.assertEqual((rows[0]['plan'], rows[0]['plan_source']), ('unknown', 'n/a'))
+        self.assertEqual(subscriptions.MANUAL_PLAN_HARNESSES, ('claude', 'antigravity'))
+        self.assertEqual(subscriptions.NO_PLAN_HARNESSES, frozenset(('pi', 'opencode')))
 
     def test_overhead_not_supported_vs_none_found(self):
         import sqlite3

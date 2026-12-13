@@ -28,6 +28,16 @@ class ReportPlans(unittest.TestCase):
         self.assertEqual({r['plan_type'] for r in selected['quota_status']}, {'business'})
         self.assertEqual([(p['plan'], p['rows']) for p in selected['usage']['plans']], [('business', [0])])
 
+    def test_shared_report_carries_no_resume_titles_or_session_ids(self):
+        rows = [observation("private", ts="2026-10-11T10:00:00+00:00", harness="claude", session="SECRET-SESSION-ID")]
+        shared = build_report(rows, {}, redact=True, now=NOW)
+        for caps in shared['capabilities'].values():
+            self.assertNotIn('resume', caps)
+        text = json.dumps(shared)
+        self.assertNotIn('SECRET-SESSION-ID', text)
+        self.assertNotIn('"title"', text)
+        self.assertIn('interrupt_logged', shared['capabilities']['claude'])
+
     def test_rows_and_facts_are_additive_and_filter_safe(self):
         rows = [
             observation("b", ts="2026-10-10T10:00:00+00:00", harness="codex", session="b", quota=quota("business"),

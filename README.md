@@ -431,7 +431,7 @@ With `--keep-text`, each stored turn also gets best-effort, local-only context, 
   over the turn's time window in the turn's working directory.
 
 Nothing is fetched from the network and no model is called. `top` prints up to four indented lines per stored turn
-(title or initiating input; `repo/branch · directory`; counts and outcomes; `final: …`); `--json --with-text` adds a `context` object.
+(title or initiating input; `repo/branch · directory`; counts and outcomes; `final: …`); `--json` rows always carry `inputs`, `activity` and `context_source` (read from local logs without `--keep-text`, first 50 rows); `--json --with-text` adds `title`, `final` (stored only) and a `context` object, because those are text. `interrupted` is null (unknown, not false) for a harness that does not log a stop, `plan_source` is `observed`, `manual`, `n/a` (Pi, OpenCode) or `none`, `components_available` in `overhead` is null where a harness records no components (`components_supported` false), and every per-harness command carries a `capabilities` map (the shared report without `resume`). `doctor` lists every Antigravity surface under `roots.antigravity.paths`.
 Private reports (`report --html --private`, `open` without `--shared`) show the stored previews and an expandable context block for
 the turns in the current global top (by the recorded `-n` and ranking) when the file exists. Shared (pseudonymized, default)
 reports never contain any text, title, path, branch, repository, final message, PR number or commit subject; the only

@@ -10,13 +10,13 @@ from __future__ import annotations
 from bisect import bisect_left
 from datetime import datetime, timezone
 
-from tokenatlas import insights, prompts, plan_metadata
+from tokenatlas import harnesses, insights, prompts, plan_metadata
 
 
 UNKNOWN = "unknown"
 NOT_APPLICABLE = "n/a"  # display-only bucket for harnesses without a plan concept; never stored on a record
-NO_PLAN_HARNESSES = frozenset(("pi", "opencode"))
-MANUAL_PLAN_HARNESSES = ("claude", "antigravity")  # what `plan set` accepts; the report applies the same two
+NO_PLAN_HARNESSES = frozenset(h for h, spec in harnesses.HARNESSES.items() if spec["plan_source"] == "n/a")  # from the registry
+MANUAL_PLAN_HARNESSES = tuple(h for h, spec in harnesses.HARNESSES.items() if spec["plan_source"] == "manual")  # what `plan set` accepts
 PUBLIC_PLANS = frozenset(("free", "plus", "pro", "prolite", "team", "business", "enterprise", "max", "max-5x", "max-20x", UNKNOWN))
 _LABELS = {
     "free": "Free",
@@ -37,6 +37,11 @@ _LABELS = {
 def _plan(value):
     """Return a canonical plan string, or ``None`` when no plan is known."""
     return plan_metadata.canonical(value)
+
+
+def canonical_plan(value):
+    """The canonical plan string (what `apply_profile` stores), or None."""
+    return _plan(value)
 
 
 def _own_plan(record):
@@ -121,7 +126,7 @@ def annotate(records):
 def apply_profile(records, profile):
     """Stamp ``plan_source`` on annotated *records* (copies from `annotate`) and fill a missing plan from the owner's configured plan.
 
-    observed: the row has its own or an inherited provider plan; manual: `plan set` supplied it; none: neither (stays unknown).
+    observed: the row has its own or an inherited provider plan; manual: `plan set` supplied it; n/a: the harness has no plan concept; none: neither (stays unknown).
     Mutates the given rows in place, so call it on copies only."""
     manual = (profile or {}).get("plans") or {}
     for record in records:
@@ -130,14 +135,20 @@ def apply_profile(records, profile):
             record["plan_source"] = "observed"
         elif record.get("harness") in MANUAL_PLAN_HARNESSES and _plan(manual.get(record.get("harness"))):
             record["plan"], record["plan_source"] = _plan(manual[record["harness"]]), "manual"
+        elif record.get("harness") in NO_PLAN_HARNESSES:
+            record["plan_source"] = "n/a"  # no plan concept: not "none" (a plan that is missing)
         else:
             record["plan_source"] = "none"
     return records
 
 
 def plan_source_of(rows):
-    """One source for a group of rows, or 'mixed'."""
-    found = {r.get("plan_source") or "none" for r in rows}
+    """One source for a group of rows, 'mixed', or None when no row carries the key (the plan was never resolved: not 'none')."""
+    found = {r["plan_source"] for r in rows if r.get("plan_source")}
+    if not found:
+        return None
+    if any(not r.get("plan_source") for r in rows):
+        found.add("none")
     return next(iter(found)) if len(found) == 1 else "mixed"
 
 

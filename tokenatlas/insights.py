@@ -529,7 +529,7 @@ def _interrupted(records, inside, scope, memo, total, unpriced_models=()):
     stopped = [t for t in turns.values() if t[0]]
     if not stopped:
         return []
-    not_logged = sorted({r['harness'] for r in inside if not harnesses.supports(r['harness'], 'interrupt_logged')})  # their turns can never count: not logged, not zero
+    not_logged = sorted({r['harness'] for r in inside if r['harness'] in PUBLIC_HARNESS and not harnesses.supports(r['harness'], 'interrupt_logged')})  # their turns can never count: not logged, not zero
     used = [memo[id(r)] for r in inside if memo[id(r)][2] is not None]  # the share's denominator is every priced request, so its disclosures are too
     cost = sum(t[1] for t in stopped)
     return [_fact('interrupted_turns', dict(count=len(stopped), cost=cost, priced_cost=total, share=_share(cost, total),

@@ -233,11 +233,16 @@ def _write(path,data):
         if os.path.exists(tmp):os.unlink(tmp)
 
 
-def live_contexts(top,records,machine,local,assigned=None,context=turn_context.turn_context):
-    """{key: context} read now from this machine's own local logs for the given ranked prompts, never stored: what `top --json` shows
-    without `--keep-text`. Remote prompts and logs the history did not record as collected here get nothing. The final message is
-    dropped: it is text, and text is only ever shown from the store."""
+LIVE_LIMIT = 50  # live reads cost a transcript parse each: only the first rows of a ranking get one
+
+
+def live_contexts(top,records,machine,local,assigned=None,context=turn_context.turn_context,limit=LIVE_LIMIT):
+    """{key: context} read now from this machine's own local logs for the first `limit` ranked prompts, never stored: what `top` shows
+    without `--keep-text`. Remote prompts, rows past the limit and logs the history did not record as collected here get nothing. The final
+    message is dropped: it is text, and text is only ever shown from the store. Reads are memoised per (harness, sources, turn) and ordered
+    by source so one transcript is parsed once for all its turns."""
     local=frozenset(local or ())
+    top=list(top)[:max(0,limit)]
     assigned=prompts.assign_prompts(records) if assigned is None else assigned
     wanted={(p['harness'],p['session'],p['turn_id']) for p in top if p.get('machine')==machine}
     own,subs={},{}
@@ -245,15 +250,20 @@ def live_contexts(top,records,machine,local,assigned=None,context=turn_context.t
         if not found or found[:3] not in wanted:continue
         if r['thread_kind']!='subagent':own.setdefault(found[:3],[]).extend(r.get('sources') or [])
         elif r.get('harness')=='antigravity':subs.setdefault(found[:3],[]).extend(r.get('sources') or [])
-    out={}
+    jobs=[]
     for p in top:
         key=(p['harness'],p['session'],p['turn_id'])
         if key not in wanted:continue
         extra=subs.get(key,()) if p['harness']=='antigravity' else ()
-        sources=sorted(s for s in set(provenance.local_sources((*own.get(key,()),*extra))) if s in local)
-        if not sources:continue
-        found=context(p['harness'],sources,p['session'],p['turn_id'],p['first_ts'],p['last_ts'])
-        if not _blank(found):out[key]={**_norm_context(found),'final':None}
+        sources=tuple(sorted(s for s in set(provenance.local_sources((*own.get(key,()),*extra))) if s in local))
+        if sources:jobs.append((sources,key,p))
+    out,memo={},{}
+    with turn_context.reading_once():
+        for sources,key,p in sorted(jobs,key=lambda j:(j[0],j[1])):
+            memo_key=(p['harness'],sources,p['session'],p['turn_id'],p['first_ts'],p['last_ts'])
+            if memo_key not in memo:memo[memo_key]=context(p['harness'],list(sources),p['session'],p['turn_id'],p['first_ts'],p['last_ts'])
+            found=memo[memo_key]
+            if not _blank(found):out[key]={**_norm_context(found),'final':None}
     return out
 
 

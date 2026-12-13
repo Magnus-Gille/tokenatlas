@@ -120,6 +120,14 @@ class ThreadsAndWindowTests(unittest.TestCase):
     def assigned(self, rs):
         return [(r['harness'], r['session'], r['turn_id'], 'own') if r.get('turn_id') else None for r in rs]
 
+    def test_thread_label_column_fits_the_longest_label(self):
+        view = {'rows': [dict(unassigned=False, title=None, project='app', harness='claude', session='s-' + 'x' * 70, first_ts='2026-12-01T10:00:00+00:00',
+                              total_tokens=5, token_share=0.5, cost=1.0, cost_complete=True, requests=1),
+                         dict(unassigned=False, title='short', project='app', harness='claude', session='s2', first_ts='2026-12-01T10:00:00+00:00',
+                              total_tokens=5, token_share=0.5, cost=1.0, cost_complete=True, requests=1)], 'hidden': 0, 'hidden_tokens': 0}
+        lines = [l for l in usage._threads_text(view, timezone.utc) if l.startswith('  ')]
+        self.assertEqual(len({len(l) for l in lines}), 1)  # every row is the same width: the numbers line up
+
     def test_thread_shares_add_up_with_unassigned_row(self):
         rs = self.recs()[:3]
         out = usage.build(rs, self.table, now=NOW, assigned=self.assigned(rs), top_threads=2)

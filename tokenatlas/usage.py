@@ -537,6 +537,7 @@ def _threads_text(view, tz, indent=''):
     if not view or not view['rows']:
         return []
     out = ['', f"{indent}Threads using the most (share of the tokens tokenatlas saw in this range)"]
+    labels = []
     for g in view['rows']:
         if g['unassigned']:
             label = 'unassigned (no turn owns these requests)'
@@ -545,7 +546,10 @@ def _threads_text(view, tz, indent=''):
             label = f"{title[:38] + '…' if len(title) > 40 else title} · {g['harness']} · {_day(g['first_ts'], tz)}"
         else:
             label = f"{terminal_safe(g['project'] or '?')} · {g['harness']} {g['session']} · {_day(g['first_ts'], tz)}"
-        out.append(f"{indent}  {label if not g['unassigned'] and not g.get('title') else label[:58]:<58} {_tok(g):>8} {_pct(g['token_share']):>5}  {_money(g['cost'], g['cost_complete']):>10}")
+        labels.append(label)
+    width = max(len(label) for label in labels)  # the longest label sets the column: a full session id never pushes the numbers out of line
+    for g, label in zip(view['rows'], labels):
+        out.append(f"{indent}  {label:<{width}} {_tok(g):>8} {_pct(g['token_share']):>5}  {_money(g['cost'], g['cost_complete']):>10}")
         out.extend(_made_text(g, indent))
     if view['hidden']:
         out.append(f"{indent}  … {view['hidden']} more, {compact(view['hidden_tokens'])} tokens")

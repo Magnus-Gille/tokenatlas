@@ -215,7 +215,7 @@ def render_top(result,texts=None,contexts=None):
         command=p.get('resume') or resume_command(p['harness'],p['session'],((contexts or {}).get(key) or {}).get('cwd'))
         if command:shown.append('    resume: '+command)
     lines=[lines[0],*shown]
-    if any('≥' in l or '~' in l for l in shown):lines.append('legend: ≥ lower bound (some requests unpriced or the share is a floor) · ~ observed from a limit reading · ≈ estimate')
+    if any(p.get('quota_share') or not p.get('cost_complete') or p.get('credits') is not None for p in result['prompts']):lines.append('legend: ≥ lower bound (some requests unpriced or the share is a floor) · ~ observed from a limit reading · ≈ estimate')
     if len(result['prompts'])<result['total_prompts']:lines.append(f"showing {len(result['prompts'])} of {result['total_prompts']} turns")
     return '\n'.join(lines)
 
@@ -846,7 +846,7 @@ def _main(argv=None):
                      or args.command == 'quota' and args.quota == 'show')
         with History(args.db, read_only=read_only) as history:
             if args.command=='usage':
-                from tokenatlas import quota_status, usage as _usage
+                from tokenatlas import quota_status, subscriptions, usage as _usage
                 history.connection.execute('BEGIN')
                 table=shared.call(pricing.load_prices,args.prices)
                 with progress.step('Read history'):everything,events=_plan_history(history)
@@ -860,8 +860,9 @@ def _main(argv=None):
                     rows=[r for r in quota_status.collect(everything,events,claude=claude,now=now,snapshots=snaps) if args.harness in (None,r['harness'])]
                     configured=usage_profiles.load(args.db).get('plans') or {}
                     for r in rows:  # a meter without an observed plan falls back to the configured one (TOKEN-250)
-                        r['plan_source']='observed' if r.get('plan_type') else ('manual' if configured.get(r['harness']) else 'none')
-                        if r['plan_source']=='manual':r['plan_type']=configured[r['harness']]
+                        manual=subscriptions.canonical_plan(configured.get(r['harness'])) if r['harness'] in subscriptions.MANUAL_PLAN_HARNESSES else None  # same canonical form and harness set as apply_profile; Codex reads its plan from the logs
+                        r['plan_source']='observed' if r.get('plan_type') else ('manual' if manual else 'n/a' if r['harness'] in subscriptions.NO_PLAN_HARNESSES else 'none')
+                        if r['plan_source']=='manual':r['plan_type']=manual
                 if not selected and not rows:raise NoData()  # meters are account-wide: with readings, an empty range still shows them
                 local=frozenset(history.local_source_paths()) if args.titles else frozenset()
                 titles_memo={}
@@ -1040,17 +1041,20 @@ def _main(argv=None):
                 texts,ctx=prompt_store.visible_all(store,everything,table,ranked=global_ranked,ranked_choice=(args.limit,args.by))  # only the global top k: never text or context outside it
                 if kept:result['text_store']=kept
                 done()
+                live=prompt_store.live_contexts(result['prompts'],everything,history.machine,history.local_source_paths(),assigned=assigned)  # before either view: both show the same counts for turns read from local logs
+                shown={k:v for k,v in ctx.items() if v}
+                for key,c in live.items():
+                    if key not in shown:shown[key]={'inputs':{'count':(c.get('inputs') or {}).get('count')},'activity':c.get('activity'),'outcomes':c.get('outcomes')}  # counts only: a live-read title or input is text
                 if not args.json:
-                    print(render_top(result,texts,ctx))
+                    print(render_top(result,texts,shown))
                     if kept:print(f"kept text for {kept['kept']+kept['added']} prompts in {kept['path']} ({kept['added']} new, {kept['evicted']} evicted)",file=sys.stderr)
                     return 0
-                live=prompt_store.live_contexts([p for p in result['prompts'] if not ctx.get((p['harness'],p['session'],p['turn_id']))],everything,history.machine,history.local_source_paths(),assigned=assigned)
                 for p in result['prompts']:  # what the text view shows, as fields: stored context first, else read now from local logs (never stored, no final message)
                     key=(p['harness'],p['session'],p['turn_id']);c=ctx.get(key);source='stored' if c else 'logs' if key in live else None;c=c or live.get(key) or {}
                     a=c.get('activity') or {}
-                    p['title']=c.get('title');p['inputs']=(c.get('inputs') or {}).get('count')
-                    p['activity']={k:a.get(k) for k in ('shell','edits','web','subagents')}
-                    p['final']=c.get('final') if source=='stored' else None;p['context_source']=source
+                    p['inputs']=(c.get('inputs') or {}).get('count')
+                    p['activity']={k:a.get(k) for k in ('shell','edits','web','subagents')};p['context_source']=source
+                    if args.with_text:p['title']=c.get('title');p['final']=c.get('final') if source=='stored' else None  # title and final are text: opt-in, like text and context
                 if args.with_text:
                     for p in result['prompts']:
                         key=(p['harness'],p['session'],p['turn_id']);p['text']=texts.get(key);p['context']=ctx.get(key)

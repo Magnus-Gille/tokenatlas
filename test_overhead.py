@@ -449,7 +449,7 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(list(got), ['claude'])
         self.assertEqual(got['claude']['floor']['n'], 1)
         pi = overhead.summarize(con, harness='pi')['harnesses']['pi']
-        self.assertFalse(pi['components_available'])
+        self.assertIsNone(pi['components_available'])
         self.assertIsNone(pi['residual']['median_tokens'])
 
 

@@ -242,11 +242,12 @@ class Cli(Base):
         code, out, err = self.top()
         self.assertEqual(code, 0, err)
         lines = out.splitlines()
-        self.assertEqual(len(lines), 5, out)  # header, then each turn with its resume line under it
+        self.assertEqual(len(lines), 7, out)  # header, then each turn with its live-read input count and its resume line under it
         self.assertIn('claude', lines[1])
         self.assertIn('app', lines[1])
         self.assertIn('$', lines[1])
-        self.assertEqual(lines[2], '    resume: cd /work/app && claude --resume sess')
+        self.assertEqual(lines[2], '    1 input')
+        self.assertEqual(lines[3], '    resume: cd /work/app && claude --resume sess')
         self.assertNotIn('secret', out)
 
     def test_table_na_and_lower_bound(self):
