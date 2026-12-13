@@ -501,6 +501,99 @@
   },
   {
    "provider": "openai",
+   "model": "gpt-6.2-sol",
+   "aliases": [],
+   "currency": "USD",
+   "input": 2,
+   "cache_write_5m": null,
+   "cache_write_1h": null,
+   "cache_write": 2.5,
+   "cache_read": 0.1,
+   "output": 10,
+   "long_context": {
+    "above_input_tokens": 272000,
+    "input": 4,
+    "cache_read": 0.2,
+    "cache_write": 5,
+    "output": 15
+   },
+   "modifiers": {
+    "service_tier=fast": {
+     "input": 4,
+     "cache_read": 0.2,
+     "cache_write": 5,
+     "output": 20
+    }
+   },
+   "free": false,
+   "source_url": "https://developers.openai.com/api/docs/pricing",
+   "retrieved_on": "2026-12-13",
+   "notes": "Standard input $2, cached input $0.10, 30m cache write $2.50, output $10 per million tokens. Requests over 272K input tokens use 2x input/cache and 1.5x output; Fast mode is 2x Standard."
+  },
+  {
+   "provider": "openai",
+   "model": "gpt-6.2-astra",
+   "aliases": [],
+   "currency": "USD",
+   "input": 8,
+   "cache_write_5m": null,
+   "cache_write_1h": null,
+   "cache_write": 10,
+   "cache_read": 0.4,
+   "output": 40,
+   "long_context": {
+    "above_input_tokens": 272000,
+    "input": 16,
+    "cache_read": 0.8,
+    "cache_write": 20,
+    "output": 60
+   },
+   "modifiers": {
+    "service_tier=fast": {
+     "input": 16,
+     "cache_read": 0.8,
+     "cache_write": 20,
+     "output": 80
+    }
+   },
+   "free": false,
+   "source_url": "https://developers.openai.com/api/docs/pricing",
+   "retrieved_on": "2026-12-13",
+   "notes": "Standard input $8, cached input $0.40, 30m cache write $10, output $40 per million tokens. Requests over 272K input tokens use 2x input/cache and 1.5x output; Fast mode is 2x Standard."
+  },
+  {
+   "provider": "openai",
+   "model": "gpt-6.3-astra",
+   "aliases": [],
+   "currency": "USD",
+   "input": 8,
+   "cache_write_5m": null,
+   "cache_write_1h": null,
+   "cache_write": 10,
+   "cache_read": 0.4,
+   "output": 40,
+   "long_context": {
+    "above_input_tokens": 272000,
+    "input": 16,
+    "cache_read": 0.8,
+    "cache_write": 20,
+    "output": 60
+   },
+   "modifiers": {
+    "service_tier=fast": {
+     "input": 16,
+     "cache_read": 0.8,
+     "cache_write": 20,
+     "output": 80
+    }
+   },
+   "free": false,
+   "source_url": "https://developers.openai.com/api/docs/pricing",
+   "retrieved_on": "2026-12-13",
+   "notes": "Standard input $8, cached input $0.40, 30m cache write $10, output $40 per million tokens. Requests over 272K input tokens use 2x input/cache and 1.5x output; Fast mode is 2x Standard."
+  },
+  {
+   "provider": "openai",
    "model": "gpt-6.1-terra",
    "aliases": [],
    "currency": "USD",
