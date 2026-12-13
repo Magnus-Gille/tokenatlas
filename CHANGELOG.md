@@ -4,6 +4,14 @@ All notable changes to this project are documented in this file. The project fol
 
 ## [Unreleased]
 
+### Added
+
+- Central harness registry (`tokenatlas/harnesses.py`, TOKEN-248) with per-harness capabilities, replacing the hardcoded harness tuples across the CLI, history, limits, overhead, insights, report and resume code. `usage`, `top`, `overhead`, `cache` and `doctor` JSON, and the report data, carry a top-level `capabilities` map (additive; schema versions unchanged). An unsupported capability is `null` / `"n/a"` / `"not_applicable"`, never `false` or `0`.
+
+### Changed
+
+- `top --json` `interrupted` is `null` (not `false`) for Antigravity, whose logs never record a user stop; the interrupted-turns insight wording now says so. `overhead --json` `components_available` is `null` where the harness records no components (Pi, OpenCode) and `false` where it does but none were found; new `components_supported`.
+
 ## [1.34.0] - 2026-12-13
 
 ### Added

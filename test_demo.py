@@ -33,7 +33,7 @@ class DemoTests(unittest.TestCase):
             self.assertEqual([t['rank'] for t in top], list(range(1, 11)))
             self.assertTrue(all(t['cost'] is not None for t in top))
             self.assertEqual(summary['seed'], 7)
-            self.assertGreaterEqual(sum(t['interrupted'] for t in top), 1)  # the demo shows the Interrupted badge
+            self.assertGreaterEqual(sum(bool(t['interrupted']) for t in top), 1)  # the demo shows the Interrupted badge
             self.assertGreaterEqual(len(summary['quota_windows']), 2)
             self.assertEqual({(w['harness'], w['minutes']) for w in summary['quota_windows']}, {('codex', 10080), ('claude', 300), ('claude', 10080)})
             self.assertGreater(summary['claude_quota_snapshots'], 10)

@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 
 from tokenatlas.history import _has_private_permissions, _owned_by_current_user
 
-HARNESSES = ('claude', 'codex', 'pi', 'opencode', 'antigravity')
+from tokenatlas.harnesses import NAMES as HARNESSES
 HEADLESS = ('codex_exec', 'exec', 'sdk-cli', 'sdk-py', 'sdk-ts', 'antigravity-sdk')
 OUTCOMES = ('pass', 'partial', 'redo', 'wrong')
 CLASSES = ('fresh_input', 'cache_write', 'cache_read', 'output', 'reasoning')

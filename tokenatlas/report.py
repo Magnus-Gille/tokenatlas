@@ -15,6 +15,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 from tokenatlas import __version__, progress, shared
 from tokenatlas import budget, cache_spend, credits as credit_rates, energy, insights, limits, pricing, prompts, quota_share, quota_status, usage_profiles
+from tokenatlas import harnesses
 from tokenatlas.history import ALL_FIELDS
 from tokenatlas.resume import resume_info
 
@@ -196,8 +197,9 @@ def _usage_payload(records, rows, assigned, shown, prompt_texts, prompt_context,
             plans.append(dict(harness=harness, plan=safe_plan(manual, kind), source='manual',
                               rows=[i for i, r in enumerate(records) if r.get('harness') == harness]))
 
-    covered = {h: {i for p in plans if p['harness'] == h for i in p['rows']} for h in ('claude', 'codex', 'antigravity')}
-    for harness in ('claude', 'codex', 'antigravity'):
+    plan_harnesses = [h for h in harnesses.NAMES if harnesses.HARNESSES[h]['plan_source'] != 'n/a']  # claude, codex, antigravity
+    covered = {h: {i for p in plans if p['harness'] == h for i in p['rows']} for h in plan_harnesses}
+    for harness in plan_harnesses:
         missing = [i for i, r in enumerate(records) if r.get('harness') == harness and i not in covered[harness]]
         if missing:
             plans.append(dict(harness=harness, plan='unknown', source='unknown', rows=missing))
@@ -728,7 +730,7 @@ def build_report(records, source_status, timezone_name='Europe/Stockholm', redac
             full_tool_events=False, skills=False,
         ),
     )
-    report = dict(version=2, generated_at=now.isoformat(), view=view,
+    report = dict(version=2, generated_at=now.isoformat(), view=view, capabilities=harnesses.capabilities(resume=False),
                   timezone=timezone_name, lang=lang, privacy='redacted' if redact else 'local',
                   prices_retrieved=table.get('retrieved_on'),
                   columns=encode_columns(rows), coverage=coverage, analytics_metadata=analytics_metadata,

@@ -17,7 +17,8 @@ from pathlib import Path
 from tokenatlas import progress
 
 CHARS_PER_TOKEN = 4
-HARNESSES = ('claude', 'codex', 'pi', 'opencode', 'antigravity')
+from tokenatlas import harnesses
+from tokenatlas.harnesses import NAMES as HARNESSES
 RESIDUAL_LABEL = 'other: tools, first prompt, unlogged'
 COST_LABEL = 'API-equivalent at list price, estimate'
 NOTE = ("Relative measures are usage-normalized. Token counts come from each provider's own tokenizer (Claude"
@@ -871,7 +872,8 @@ def summarize(db, since=None, until=None, harness=None, records=None, prices=Non
             'sessions': len(mine), 'subagent_sessions': sum(v['sub'] for v in mine.values()),
             'floor': {'n': len(floors), 'median': statistics.median(floors) if floors else None,
                       'p10': _pct(floors, 0.1) if floors else None, 'p90': _pct(floors, 0.9) if floors else None},
-            'components_available': bool(kinds),
+            'components_supported': bool(harnesses.HARNESSES[h]['overhead_components']),  # False: this harness records no components at all
+            'components_available': bool(kinds) if harnesses.HARNESSES[h]['overhead_components'] else None,  # None = not supported; False = supported, none found
             'components': {k: {'n': len(c), 'median_chars': statistics.median(c),
                                'estimated_tokens': statistics.median(c) / CHARS_PER_TOKEN, 'label': 'estimate'}
                            for k, c in sorted(kinds.items())},
@@ -939,8 +941,10 @@ def render(result):
         f = r['floor']
         lines += ['', f"{h}: {r['sessions']} sessions ({r['subagent_sessions']} subagent); floor tokens n={f['n']} "
                       f"median={_n(f['median'])} p10={_n(f['p10'])} p90={_n(f['p90'])}"]
-        if not r['components_available']:
-            lines.append('  components unavailable for this harness (floor only)')
+        if r['components_available'] is None:
+            lines.append('  components: not supported for this harness (floor only; its logs do not record them)')
+        elif not r['components_available']:
+            lines.append('  components: none found in the scanned sessions (floor only)')
         for kind, c in r['components'].items():
             lines.append(f"  {kind:<20} n={c['n']:<5} median {_n(c['median_chars']):>9} chars  ~{_n(c['estimated_tokens']):>8} tokens (estimate)")
         if r['residual']['median_tokens'] is not None:

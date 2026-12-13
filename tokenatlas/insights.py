@@ -13,12 +13,12 @@ import statistics
 from datetime import datetime
 from pathlib import Path
 
-from tokenatlas import credits as credit_rates, energy, limits, pricing, prompts, quota_share
+from tokenatlas import harnesses, credits as credit_rates, energy, limits, pricing, prompts, quota_share
 
 I18N = Path(__file__).with_name('report_i18n.json')
 BIG_TURN = 50.0
 TOP_MODELS, ALTERNATIVES, MIN_SHARE = 5, 3, 0.10
-PUBLIC_HARNESS = frozenset(('claude', 'codex', 'pi', 'opencode', 'antigravity'))  # the only harness names an aggregate fact may carry; an imported snapshot can name any
+PUBLIC_HARNESS = frozenset(harnesses.NAMES)  # the only harness names an aggregate fact may carry; an imported snapshot can name any
 PUBLIC_EFFORT = frozenset(('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'auto'))
 PARTS = ('input', 'cache_write', 'cache_read', 'output')
 PREMIUM = ('speed=fast', 'service_tier=fast', 'service_tier=priority')  # flex is a discount, not a premium
@@ -529,11 +529,12 @@ def _interrupted(records, inside, scope, memo, total, unpriced_models=()):
     stopped = [t for t in turns.values() if t[0]]
     if not stopped:
         return []
+    not_logged = sorted({r['harness'] for r in inside if not harnesses.supports(r['harness'], 'interrupt_logged')})  # their turns can never count: not logged, not zero
     used = [memo[id(r)] for r in inside if memo[id(r)][2] is not None]  # the share's denominator is every priced request, so its disclosures are too
     cost = sum(t[1] for t in stopped)
     return [_fact('interrupted_turns', dict(count=len(stopped), cost=cost, priced_cost=total, share=_share(cost, total),
                                             unpriced_turns=sum(1 for t in stopped if not t[2]), partly_priced_turns=sum(1 for t in stopped if 0 < t[2] < t[3]),
-                                            unpriced_models=list(unpriced_models), **scope),
+                                            unpriced_models=list(unpriced_models), interrupt_not_logged=not_logged, **scope),
                   'ins_interrupted_turns_c', (*COMMON, 'ins_a_turn_window', 'ins_a_turn_lower', 'ins_a_unattributed', 'ins_a_interrupted'),
                   provenance='computed', used=used)]
 
@@ -599,7 +600,7 @@ def _quota_pct(x):
     return '< 1%' if whole < 1 else f"{'≈' if x['label'] == 'estimate' else '~'}{whole}%"
 
 
-_AGENT_NAMES = {'claude': 'Claude', 'codex': 'Codex', 'pi': 'Pi', 'opencode': 'OpenCode', 'antigravity': 'Antigravity'}  # how a limit names its agent (not the Claude Code product name)
+_AGENT_NAMES = {h: v['agent'] for h, v in harnesses.HARNESSES.items()}  # how a limit names its agent (not the Claude Code product name)
 _LIMIT_NAMES = {'five_hour': '5-hour limit', 'weekly': 'weekly limit'}
 
 
@@ -672,6 +673,8 @@ def _lines(f):
             out.append(f"without a priced request (no cost counted): {v['unpriced_turns']:,}")
         if v['partly_priced_turns']:
             out.append(f"with some unpriced requests (cost is a lower bound): {v['partly_priced_turns']:,}")
+        if v.get('interrupt_not_logged'):
+            out.append('not logged, so not counted: ' + ', '.join(harnesses.HARNESSES[h]['agent'] if h in harnesses.HARNESSES else h for h in v['interrupt_not_logged']) + ' (interrupts unknown, not zero)')
         return out + _unpriced_lines(v)
     if i == 'quota_share':
         each = [f"{_quota_pct(x)} of the weekly {_AGENT_NAMES[x['harness']]} limit" if x['harness'] in _AGENT_NAMES else f"{_quota_pct(x)} of the weekly limit (other agent)" for x in v['turns']]

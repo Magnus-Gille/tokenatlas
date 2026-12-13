@@ -26,7 +26,9 @@ class NoData(CLIError):
 
 
 def payload(command, data):
-    return dict(data, schema=f'tokenatlas.{command}/1')
+    from tokenatlas import harnesses
+    extra = {'capabilities': harnesses.capabilities()} if command in harnesses.CAPABILITY_COMMANDS and isinstance(data, dict) and data.get('ok') is not False and 'capabilities' not in data and 'forgotten' not in data else {}
+    return dict(data, **extra, schema=f'tokenatlas.{command}/1')
 
 
 def emit(command, data):

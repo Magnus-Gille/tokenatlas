@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from tokenatlas.cli_contract import LOCAL as _LocalZone, EXAMPLES, Parser, CLIError, NotFound, NoData, configure_json, emit, error, iso_date
 from tokenatlas import __version__
-from tokenatlas import cloud_sync, progress, shared, statusline, usage_profiles
+from tokenatlas import harnesses, cloud_sync, progress, shared, statusline, usage_profiles
 from tokenatlas.terminal import terminal_safe
 from tokenatlas.resume import resume_command,shell_command as _shell_command
 # The heavy modules (history, report, insights, pricing, why, ...) are imported where they are used, so `tokenatlas statusline`, which Claude Code
@@ -129,7 +129,7 @@ def _sync_cloud(history,db):
 def refresh_all(history):
     """Refresh every harness from its default roots; absent ones are reported, an OSError only fails its own harness. Then rewrites the statusline cache."""
     from tokenatlas import why
-    roots={h:why.harness_root(h)[0] for h in ('claude','codex','pi','opencode','antigravity')}
+    roots={h:why.harness_root(h)[0] for h in harnesses.NAMES}
     order=('ok','partial','missing','error')
     rank=lambda s:order.index(s) if s in order else len(order)
     entries,worst=[],'ok'
@@ -288,7 +288,7 @@ def _select_records(records, start=None, end=None, harness=None, project=None, s
     session_harness, raw_session = None, session
     if isinstance(session, str):
         prefix, separator, candidate = session.partition(':')
-        if separator and prefix in ('claude', 'codex', 'pi', 'opencode', 'antigravity'):
+        if separator and prefix in harnesses.NAMES:
             session_harness, raw_session = prefix, candidate
     if harness is not None and session_harness is not None and harness != session_harness:
         return []
@@ -489,7 +489,7 @@ def _main(argv=None):
     view.add_parser(commands)
     refresh=commands.add_parser('refresh',help='Import changed files; preserve retained observations.')
     which=refresh.add_mutually_exclusive_group(required=True)
-    which.add_argument('--harness',choices=('claude','codex','pi','opencode','antigravity'),help='Harness to import; required unless --all is given.')
+    which.add_argument('--harness',choices=harnesses.NAMES,help='Harness to import; required unless --all is given.')
     which.add_argument('--all',action='store_true',help='Refresh every harness from its default roots; missing ones are reported as absent.')
     refresh.add_argument('--root',type=Path,help='Override the harness session directory (with --harness); default the harness configured root.')
     refresh.add_argument('--cloud',action='store_true',help='With --all: also pull cloud-session usage after the refresh (sync-cloud). An unreachable service is reported, never fatal.')
@@ -517,7 +517,7 @@ def _main(argv=None):
     report.add_argument('--end',help='Exclusive ISO 8601 date/time; no offset uses the command timezone (UTC for top/insights).')
     report.add_argument('--granularity',choices=('day','hour','minute'),default='day')
     report.add_argument('--timezone',default=DEFAULT_TIMEZONE)
-    report.add_argument('--harness',choices=('claude','codex','pi','opencode','antigravity'))
+    report.add_argument('--harness',choices=harnesses.NAMES)
     report.add_argument('--project',help='A project: its id, a saved directory or its label (worktrees and subdirectories roll up to their repository).')
     report.add_argument('--session')
     report.add_argument('--turn')
@@ -548,7 +548,7 @@ def _main(argv=None):
     top.add_argument('--by',choices=('cost','tokens'),default='cost')
     top.add_argument('--start',help='Inclusive ISO 8601 date/time; no offset uses the command timezone (UTC for top/insights).')
     top.add_argument('--end',help='Exclusive ISO 8601 date/time; no offset uses the command timezone (UTC for top/insights).')
-    top.add_argument('--harness',choices=('claude','codex','pi','opencode','antigravity'))
+    top.add_argument('--harness',choices=harnesses.NAMES)
     top.add_argument('--project',help='A project: its id, a saved directory or its label (worktrees and subdirectories roll up to their repository).')
     top.add_argument('--plan',help='Canonical subscription plan label to include (case-insensitive; use unknown for missing metadata).')
     top.add_argument('--prices',type=Path,help='Price table JSON; default the packaged price table.')
@@ -564,7 +564,7 @@ def _main(argv=None):
     usage.add_argument('--threads',type=int,default=10,help='How many threads to list (largest first).')
     usage.add_argument('--titles',action='store_true',help='Also read each listed thread\'s title and what it made (pull requests, commits, edits) from your local logs. Printed only, never stored; cloud sessions have none.')
     usage.add_argument('--by',choices=('day','week'),help='Also show the token mix and list price per local day or week, per harness (a trend; --json has the models too).')
-    usage.add_argument('--harness',choices=('claude','codex','pi','opencode','antigravity'))
+    usage.add_argument('--harness',choices=harnesses.NAMES)
     usage.add_argument('--project',help='A project: its id, a saved directory or its label.')
     usage.add_argument('--timezone',help='IANA timezone for dates and reset times (default: this machine\'s).')
     usage.add_argument('--prices',type=Path,help='Price table JSON; default the packaged price table.')
@@ -596,7 +596,7 @@ def _main(argv=None):
                                              'request history from refresh/collect does not include them, and only --refresh scans the harness session logs and writes them. '
                                              'An empty result carries a reason and reason_code explaining why.')
     overhead.add_argument('--refresh',action='store_true',help='Scan the default harness session roots and store overhead rows before reporting (slow on large histories).')
-    overhead.add_argument('--harness',choices=('claude','codex','pi','opencode','antigravity'))
+    overhead.add_argument('--harness',choices=harnesses.NAMES)
     overhead.add_argument('--since',help='Inclusive ISO timestamp of the session start, e.g. 2026-10-11T00:00:00+02:00 or 2026-10-11T00:00:00Z; a timestamp without an offset is read as UTC.')
     overhead.add_argument('--json',action='store_true')
     collect=commands.add_parser('collect',help='One scheduled run under a lock: refresh, top text if opted in, report, remote sync, report again.')
@@ -975,7 +975,7 @@ def _main(argv=None):
                     try:result['cloud']=_sync_cloud(history,args.db)
                     except CloudSyncError as exc:result['cloud']={'status':'error','error':str(exc)}
             elif args.command=='refresh':
-                roots={h:why.harness_root(h)[0] for h in ('claude','codex','pi','opencode','antigravity')}
+                roots={h:why.harness_root(h)[0] for h in harnesses.NAMES}
                 if args.root or args.harness!='claude':
                     with progress.step(f'Refresh {args.harness}') as shown:
                         if args.harness == 'codex' and not args.root:
@@ -1115,7 +1115,7 @@ def _main(argv=None):
                 quota=_quota_status(args.db)
                 since=datetime.fromisoformat(quota['last_snapshot']) if quota.get('last_snapshot') else now-timedelta(days=30)  # independent of the pricing horizon above
                 result['claude_quota']=_quota_silence(quota,history.records(start=min(since,now-timedelta(days=1)),end=now,harness='claude'),history.machine)
-                result['roots']={h:dict(zip(('path','source'),(str(r),src))) for h in ('claude','codex','pi','opencode','antigravity') for r,src in [why.harness_root(h)]}
+                result['roots']={h:dict(zip(('path','source'),(str(r),src))) for h in harnesses.NAMES for r,src in [why.harness_root(h)]}
             else:
                 history.connection.execute('BEGIN')
                 source_status=history.doctor()

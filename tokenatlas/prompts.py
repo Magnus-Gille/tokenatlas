@@ -3,7 +3,7 @@ from bisect import bisect_right
 from datetime import datetime
 from functools import lru_cache
 
-from tokenatlas import credits as credit_rates
+from tokenatlas import credits as credit_rates, harnesses
 from tokenatlas.pricing import price_observation
 from tokenatlas.resume import resume_command
 
@@ -119,7 +119,8 @@ def top_prompts(records, table, k=5, by='cost', keep=None, credit_table=None, as
             'rolled_up_requests': len(rolled.get((harness, session, turn), ())), 'rolled_up_subagents': len({_thread(r) for r in rolled.get((harness, session, turn), ())}),
             'tokens': tokens, 'total_tokens': sum(tokens[c] for c in CLASSES if c != 'reasoning'),
             'cost': sum(priced) if priced else None, 'cost_complete': len(priced) == len(costs),
-            'interrupted': bool(stopped), 'stopped_request_at': min(stopped, key=_t) if stopped else None,
+            'interrupted': bool(stopped) if harnesses.supports(harness, 'interrupt_logged') else None,
+            'stopped_request_at': min(stopped, key=_t) if stopped else None,  # interrupted is None when this harness never logs a stop (not False)
             'credits': sum(owed) if None not in owed else None, 'credits_lower_bound': any(not r.get('complete', True) for r in rows),
             'resume': resume_command(harness, session, head.get('cwd'))})  # validated and quoted; Claude needs the directory
     if by == 'cost':

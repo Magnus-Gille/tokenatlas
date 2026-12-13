@@ -12,6 +12,8 @@ import re
 import sys
 import tempfile
 
+from tokenatlas import harnesses
+
 SECTIONS = {
     'answer': 'Answer panel', 'glance': 'At a glance', 'glossary': 'Terms (collapsed)', 'kpis': 'Token KPIs',
     'analytics': 'Request analytics', 'efficiency': 'Token efficiency',
@@ -93,8 +95,8 @@ def clean(data):
             continue
         if key == 'period' and not re.fullmatch(r'(all|[1-9][0-9]{0,4}d)', value):
             raise ValueError('view period must be all or a number of days, e.g. 30d')
-        if key == 'harness' and value not in ('claude', 'codex', 'pi', 'opencode', 'antigravity'):
-            raise ValueError('view harness must be claude, codex, pi, opencode or antigravity')
+        if key == 'harness' and value not in harnesses.NAMES:
+            raise ValueError('view harness must be ' + ', '.join(harnesses.NAMES[:-1]) + ' or ' + harnesses.NAMES[-1])
         result['defaults'][key] = value
     return result
 

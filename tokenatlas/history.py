@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from tokenatlas import cloud_sync, progress, remote_state, why
+from tokenatlas import harnesses, cloud_sync, progress, remote_state, why
 from tokenatlas.provenance import REMOTE_PATH, is_machine_id
 
 OBSERVATION_VERSION = 1  # the 'v' field inside observation dicts
@@ -35,7 +35,7 @@ DIAGNOSTIC_KEYS = ('malformed_lines', 'partial_lines', 'unparsed_usage_lines', '
 # rewrite inside one filesystem timestamp tick leaves the metadata fingerprint unchanged (TOKEN-173). Like git's
 # "racily clean" index entries. 2 s covers the coarsest common timestamps (FAT; HFS+ has 1 s).
 RACY_FINGERPRINT_NS = 2 * 10**9
-HARNESS_REVISION = {'pi': 3, 'codex': 7, 'claude': 3, 'opencode': 4, 'antigravity': 3}  # bump to force a re-read of one harness's files only (appended to its fingerprint)
+HARNESS_REVISION = {h: v['revision'] for h, v in harnesses.HARNESSES.items()}  # bump to force a re-read of one harness's files only (appended to its fingerprint)
 FIELDS = ('fresh_input', 'cache_read', 'cache_write', 'output')
 ALL_FIELDS = FIELDS + ('reasoning',)
 
@@ -234,7 +234,7 @@ def normalize(record, machine):
         'harness': record.harness, 'provider': text(record.provider, default='unknown'),
         'harness_version': version,
         'collector': f'why-history@{COLLECTOR_VERSION}',
-        'source_type': {'claude':'transcript','codex':'rollout','pi':'session','opencode':'database','antigravity':'conversation'}[record.harness],
+        'source_type': harnesses.HARNESSES[record.harness]['source_type'],
         'session': text(record.session_id, default='unknown'),
         'parent_session': text(getattr(record, 'parent_session_id', None)),
         'session_started_at': (getattr(record, 'session_started_at', None).astimezone(timezone.utc).isoformat()
@@ -812,7 +812,7 @@ class History:
         return newest is not None and newest > cls._now_ns() - RACY_FINGERPRINT_NS
 
     def refresh(self, harness, root):
-        if harness not in ('claude', 'codex', 'pi', 'opencode', 'antigravity'):
+        if harness not in harnesses.NAMES:
             raise ValueError('unsupported harness')
         root = Path(root).expanduser().absolute()
         c = self.connection
@@ -1168,7 +1168,7 @@ class History:
         raw_session = session
         if isinstance(session, str):
             prefix, separator, candidate = session.partition(':')
-            if separator and prefix in ('claude','codex','pi','opencode','antigravity'):
+            if separator and prefix in harnesses.NAMES:
                 session_harness, raw_session = prefix, candidate
         if harness is not None and session_harness is not None and harness != session_harness:
             return []
