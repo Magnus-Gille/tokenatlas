@@ -1807,9 +1807,12 @@ _AG_DISPLAY_EFFORT_RE = re.compile(r"^(?P<name>.+?)\s*\((?P<effort>none|minimal|
 _AG_SUFFIX_EFFORT_RE = re.compile(r"^(?P<name>.+?)(?:-tiered)?-(?P<effort>minimal|low|medium|high|xhigh|max|ultra)$", re.I)
 _AG_RESET_ISO_RE = re.compile(r"\b(20\d\d-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d))\b")
 _AG_RESET_REL_RE = re.compile(
-    r"\bresets?\s+in\s+(?:(?P<d>\d+)\s*d(?:ays?)?\s*)?(?:(?P<h>\d+)\s*h(?:ours?)?\s*)?(?:(?P<m>\d+)\s*m(?:in(?:utes?)?)?\s*)?(?:(?P<s>\d+)\s*s(?:ec(?:onds?)?)?)?",
+    r"\bresets?\s+in\s+(?:(?P<d>\d+)\s*d(?:ays?)?\s*)?(?:(?P<h>\d+)\s*h(?:ours?)?\s*)?(?:(?P<m>\d+)\s*m(?:in(?:utes?)?)?(?!o)\s*)?(?:(?P<s>\d+)\s*s(?:ec(?:onds?)?)?)?",
     re.I,
 )
+_AG_FIVE_HOUR_RE = re.compile(r"\b(?:5|five)[- ]hour\b", re.I)
+_AG_WEEKLY_RE = re.compile(r"\b(?:weekly|7[- ]day)\b", re.I)
+_AG_GEMINI_LIMIT_RE = re.compile(r"\bgemini\b(?:\s+\w+){0,2}\s+(?:quota|usage|limit)\b", re.I)
 _AG_TRAJ_SOURCE_INT = {
     1: "antigravity-app",   # CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT
     17: "antigravity-cli",  # CORTEX_TRAJECTORY_SOURCE_CLI
@@ -1861,16 +1864,24 @@ def _open_sqlite_readonly(path: Path):
     except OSError:
         pass
     if is_wal_db and not has_wal:
-        # Settled WAL database (no non-empty -wal sidecar): all committed data is in the main file,
-        # so open directly with immutable=1 — SQLite never creates or deletes -wal/-shm sidecars.
-        con = sqlite3.connect(resolved.as_uri() + "?immutable=1", uri=True, isolation_level=None)
+        # Settled WAL database (no non-empty -wal sidecar): open directly with mode=ro&immutable=1
+        # so SQLite never creates or deletes -wal/-shm sidecars. If an active writer races and causes
+        # a DatabaseError during the probe, fall through to the locked mode=ro / temp-copy path.
+        imm_con = None
         try:
-            con.execute("PRAGMA query_only=ON")
-            con.execute("SELECT 1 FROM sqlite_master LIMIT 1")
-            yield con
-        finally:
-            con.close()
-        return
+            imm_con = sqlite3.connect(resolved.as_uri() + "?mode=ro&immutable=1", uri=True, isolation_level=None)
+            imm_con.execute("PRAGMA query_only=ON")
+            imm_con.execute("SELECT 1 FROM sqlite_master LIMIT 1")
+        except sqlite3.DatabaseError:
+            if imm_con is not None:
+                imm_con.close()
+                imm_con = None
+        else:
+            try:
+                yield imm_con
+            finally:
+                imm_con.close()
+            return
     con = None
     try:
         con = sqlite3.connect(resolved.as_uri() + "?mode=ro", uri=True, isolation_level=None)
@@ -2266,8 +2277,8 @@ def _antigravity_limit_quota(text: str, event_ts: datetime | None = None) -> dic
     if not (
         "resource_exhausted" in low
         or "resourceexhausted" in low
-        or (("quota" in low or "usage limit" in low or "rate limit" in low)
-            and ("429" in low or "reached" in low or "exceeded" in low or "limit" in low))
+        or ("quota" in low and ("429" in low or "reached" in low or "exceeded" in low or "exhausted" in low))
+        or ("usage limit" in low and ("429" in low or "reached" in low or "exceeded" in low))
     ):
         return None
     resets = None
@@ -2290,19 +2301,24 @@ def _antigravity_limit_quota(text: str, event_ts: datetime | None = None) -> dic
     reached = "quota_exhausted"
     window_minutes = None
     window_slot = None
-    if "5-hour" in low or "5 hour" in low or "five-hour" in low or "five hour" in low:
+    if _AG_FIVE_HOUR_RE.search(low):
         reached = "five_hour"
         window_minutes = 300
         window_slot = "five_hour"
-    elif "weekly" in low or "7-day" in low or "7 day" in low:
+    elif "individual quota" in low:
+        reached = "individual_quota"
+    elif _AG_WEEKLY_RE.search(low):
         reached = "weekly"
         window_minutes = 10080
         window_slot = "seven_day"
-    elif "individual quota" in low:
-        reached = "individual_quota"
     elif "daily" in low:
         reached = "daily"
-    limit_id = "third_party" if ("third-party" in low or "third party" in low) else ("gemini" if "gemini" in low else None)
+    if "third-party" in low or "third party" in low:
+        limit_id = "third_party"
+    elif _AG_GEMINI_LIMIT_RE.search(low):
+        limit_id = "gemini"
+    else:
+        limit_id = None
     windows = (
         [{"slot": window_slot, "minutes": window_minutes, "used_percent": 100, "resets_at": resets}]
         if window_minutes is not None
@@ -2801,23 +2817,21 @@ def _antigravity_from_db(
                         earlier = [step_ts_map[k] for k in step_ts_map if k <= li]
                         if earlier:
                             ts = max(earlier)
-                except ValueError:
+                except (ValueError, TypeError):
                     pass
-        if ts is None and step_ts_map:
-            ts = max(step_ts_map.values())
-        if ts is None:
-            ts = session_started_at
-        if gm["gm_key"] not in seen_gm_keys and gm["usage"] and ts is not None:
+        usage_ts = ts if ts is not None else session_started_at
+        err_ts = ts if ts is not None else (max(step_ts_map.values()) if step_ts_map else session_started_at)
+        if gm["gm_key"] not in seen_gm_keys and gm["usage"] and usage_ts is not None:
             usage = gm["usage"]
             rid = usage.get("response_id")
             suffix = str(gm["gm_idx"]) if gm["msg_pos"] == 0 else f"{gm['gm_idx']}:{gm['msg_pos']}"
             call_id = rid or f"{cascade_id}:gm:{suffix}"
-            _emit_usage(usage, ts, call_id, False, gm["model"], gm["effort"], gm["exec_id"], gm["kv"])
+            _emit_usage(usage, usage_ts, call_id, False, gm["model"], gm["effort"], gm["exec_id"], gm["kv"])
         # Check for quota-exhausted (429) rejections without usage.
-        if gm["errors"] and ts is not None and start <= ts < end:
+        if gm["errors"] and err_ts is not None and start <= err_ts < end:
             quota = None
             for err_txt in gm["errors"]:
-                quota = _antigravity_limit_quota(err_txt, event_ts=ts)
+                quota = _antigravity_limit_quota(err_txt, event_ts=err_ts)
                 if quota is not None:
                     break
             if quota is not None:
@@ -2831,7 +2845,7 @@ def _antigravity_from_db(
                     records.append(AttributionRecord(
                         harness="antigravity",
                         provider=_antigravity_provider(gm["model"], used_claude=used_claude, used_non_gemini=used_non_gemini),
-                        timestamp=ts,
+                        timestamp=err_ts,
                         session_id=cascade_id,
                         call_id=lim_id,
                         model=gm["model"],
