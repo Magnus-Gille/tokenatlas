@@ -59,6 +59,56 @@ def meters(rows, now):
     return out
 
 
+CLASS_OF = {'fresh_input': 'input', 'cache_write': 'cache_write', 'cache_read': 'cache_read', 'output': 'output'}
+PRICE_STATUSES = ('priced', 'free', 'local', 'missing', 'partial')
+
+
+def _request_status(res, cost):
+    """One request's price status: priced (USD list price), free (a $0 list price), local (runs on this machine), partial (some token
+    classes have no price), missing (no list price, or one in another currency)."""
+    s = res['status']
+    if s == 'free':
+        return 'free'
+    if s == 'local':
+        return 'local'
+    if s == 'partial':
+        return 'partial'
+    return 'priced' if s in ('priced', 'assumed') and cost is not None else 'missing'
+
+
+def _group_status(counts):
+    """Status of a group of requests from {status: n}: one status when all agree; free requests beside priced ones still count as priced; any
+    other mix is `partial` (some of it is priced, or some token classes are)."""
+    kinds = {k for k, n in counts.items() if n}
+    if len(kinds) == 1:
+        return next(iter(kinds))
+    return 'priced' if kinds == {'priced', 'free'} else 'partial'
+
+
+def _add_class_cost(acc, res):
+    """Add a request's per-class list prices (USD) to `acc`; a class without a price makes `acc` a lower bound."""
+    if res['currency'] not in ('USD', None) or res['status'] in ('local', 'unpriced'):
+        acc['complete'] = False
+        return
+    for k, v in res['parts'].items():
+        if v is None:
+            acc['complete'] = False
+        else:
+            acc[k] += v
+
+
+def _cost_by_class(acc):
+    """{'usd': {class: USD}, 'shares': {class: 0-1 or None}, 'complete': bool}: the list price split by token class. Shares are of the priced part
+    only, so when `complete` is false they describe what could be priced (a lower bound), never the whole."""
+    usd = {k: acc[k] for k in ('input', 'cache_write', 'cache_read', 'output')}
+    total = sum(usd.values())
+    return dict(usd=usd, shares={k: (v / total if total else None) for k, v in usd.items()}, complete=acc['complete'])
+
+
+def _new_class_acc():
+    return dict.fromkeys(('input', 'cache_write', 'cache_read', 'output'), 0.0) | {'complete': True}
+
+
 def _finish(g, total, cost_total):
     """Shares, and honest completeness: cost is null when nothing in the group is priced; tokens and cost are lower bounds when a request is
     incomplete (for example a Claude output that was not final) and cost also when one is unpriced."""
@@ -66,6 +116,9 @@ def _finish(g, total, cost_total):
     g['cost_complete'] = g['unpriced_requests'] == 0 and g['incomplete_requests'] == 0
     if g['priced_requests'] == 0:
         g['cost'] = None
+    if 'price_status_counts' in g:
+        g['price_status'] = _group_status(g['price_status_counts'])
+        g['cost_by_class'] = _cost_by_class(g.pop('_class_acc'))
     g['token_share'] = _share(g['total_tokens'], total)
     g['cost_share'] = None if g['cost'] is None else _share(g['cost'], cost_total)
 
@@ -382,6 +435,7 @@ def build(records, table, quota_rows=(), start=None, end=None, now=None, memo=No
     kinds = dict.fromkeys(KINDS, 0)
     groups = {}
     cost, priced, unpriced, incomplete, synthetic = 0.0, 0, 0, 0, 0
+    total_class_acc = _new_class_acc()
     latest_claude_ts = None
     for r in records:
         if r.get('id_synthetic'):
@@ -394,13 +448,18 @@ def build(records, table, quota_rows=(), start=None, end=None, now=None, memo=No
         tokens = r.get('tokens') or {}
         group = groups.setdefault((r['harness'], r.get('provider'), r.get('model') or 'unknown'),
                                   dict(harness=r['harness'], provider=r.get('provider'), model=r.get('model') or 'unknown', requests=0,
-                                       tokens=dict.fromkeys(KINDS, 0), cost=0.0, priced_requests=0, unpriced_requests=0, incomplete_requests=0))
+                                       tokens=dict.fromkeys(KINDS, 0), cost=0.0, priced_requests=0, unpriced_requests=0, incomplete_requests=0,
+                                       price_status_counts=dict.fromkeys(PRICE_STATUSES, 0), _class_acc=_new_class_acc()))
         group['requests'] += 1
         for kind in KINDS:
             n = tokens.get(kind) or 0
             kinds[kind] += n
             group['tokens'][kind] += n
         c = cost_of(r)
+        res = insights.memo_row(r, table, shared_memo)[1]
+        group['price_status_counts'][_request_status(res, c)] += 1
+        _add_class_cost(group['_class_acc'], res)
+        _add_class_cost(total_class_acc, res)
         if c is None:
             group['unpriced_requests'] += 1
             unpriced += 1
@@ -447,7 +506,7 @@ def build(records, table, quota_rows=(), start=None, end=None, now=None, memo=No
         meters=meter_rows,
         totals=dict(requests=len(records) - synthetic, total_tokens=total, tokens=kinds, token_shares={k: _share(v, total) for k, v in kinds.items()},
                     cost=cost if priced else None, cost_complete=unpriced == 0 and incomplete == 0, tokens_complete=incomplete == 0, unpriced_requests=unpriced, incomplete_requests=incomplete,
-                    synthetic_identity_requests=synthetic),
+                    synthetic_identity_requests=synthetic, cost_by_class=_cost_by_class(total_class_acc)),
         harnesses=sorted(by_harness.values(), key=lambda h: (-h['total_tokens'], h['harness'])),
         models=rows,
         by_project=project_rows,
@@ -818,6 +877,20 @@ def _money(c, complete):
     return 'n/a' if c is None else ('' if complete else '≥') + f'${c:,.2f}'
 
 
+def _price_note(g):
+    """Short text for a model row's price status: free, local, unpriced n/N req, or nothing when fully priced."""
+    status, n = g.get('price_status'), g['requests']
+    if status == 'free':
+        return 'free ($0 list price)'
+    if status == 'local':
+        return 'local model, no list price'
+    if status == 'missing':
+        return f"unpriced {g['unpriced_requests']}/{n} req"
+    if status == 'partial':
+        return f"unpriced {g['unpriced_requests']}/{n} req" if g['unpriced_requests'] else 'some token classes unpriced'
+    return ''
+
+
 def _tok(g):
     return ('' if g.get('tokens_complete', True) else '≥') + compact(g['total_tokens'])
 
@@ -923,6 +996,11 @@ def render_text(result, tz=None):
     if t['total_tokens']:
         out.append('  ' + '  '.join(f"{s} {KIND_LABEL[k]} {compact(t['tokens'][k])} ({_pct(t['token_shares'][k])})" for k, s in zip(KINDS, '▏▒▓█')))
         out.append('  ' + ''.join(s * max(0, round((t['token_shares'][k] or 0) * 40)) for k, s in zip(KINDS, '▏▒▓█')))
+    cbc = t.get('cost_by_class') or {}
+    if t['total_tokens'] and any(v is not None for v in (cbc.get('shares') or {}).values()):
+        lb = '' if cbc['complete'] else '≥'
+        out.append('  cost mix (share of list price' + ('' if cbc['complete'] else ', priced part only') + '): ' + '  '.join(
+            f"{s} {KIND_LABEL[k]} {_pct(cbc['shares'][CLASS_OF[k]])}" for k, s in zip(KINDS, '▏▒▓█')) + (f"  of {lb}${sum(cbc['usd'].values()):,.2f}"))
     out.append('')
     out.append(f"{'Harness · model':<40} {'Tokens':>8} {'Share':>6} {'List price':>12} {'Cost share':>10}")
     for h in result['harnesses']:
@@ -931,7 +1009,10 @@ def render_text(result, tz=None):
         clash = {m for m in (g['model'] for g in mine) if sum(x['model'] == m for x in mine) > 1}
         for g in mine:
             name = '  ' + terminal_safe(g['model']) + (f" ({terminal_safe(g['provider'])})" if g['model'] in clash and g.get('provider') else '')
-            out.append(f"{name[:40]:<40} {_tok(g):>8} {_pct(g['token_share']):>6} {_money(g['cost'], g['cost_complete']):>12} {_pct(g['cost_share']):>10}")
+            st = g.get('price_status')
+            money = {'free': '$0.00', 'local': 'local', 'missing': 'unpriced'}.get(st) or _money(g['cost'], g['cost_complete'])
+            note = _price_note(g)
+            out.append(f"{name[:40]:<40} {_tok(g):>8} {_pct(g['token_share']):>6} {money:>12} {_pct(g['cost_share']):>10}" + (f"  {note}" if note else ''))
     out.extend(_threads_text(result.get('threads'), tz))
     for k in result.get('windows_skipped') or ():
         out.append(f"\nNo {k['window']} window view for {k['harness']}: {k['reason']}")
