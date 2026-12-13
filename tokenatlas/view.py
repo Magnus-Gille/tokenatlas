@@ -14,7 +14,7 @@ import tempfile
 
 SECTIONS = {
     'answer': 'Answer panel', 'glance': 'At a glance', 'glossary': 'Terms (collapsed)', 'kpis': 'Token KPIs',
-    'analytics': 'Request analytics', 'efficiency': 'Token efficiency',
+    'analytics': 'Request analytics', 'efficiency': 'Token efficiency', 'activity': 'Tools, skills & LOC',
     'turns': 'Costliest turns', 'limits': 'Limit hits', 'quota-windows': 'Quota windows',
     'subscriptions': 'Subscriptions',
     'facts': 'Cost facts', 'cache-spend': 'Cache spend', 'plan-facts': 'Plan facts', 'usage': 'Clients and local inference',
@@ -34,7 +34,7 @@ PRESETS = {
 
 
 def defaults():
-    return dict(version=1, sections=list(SECTIONS), defaults={}, top=10, lang='auto', money_first=False, cache_spend_known=True)
+    return dict(version=1, sections=list(SECTIONS), defaults={}, top=10, lang='auto', money_first=False, cache_spend_known=True, activity_known=True)
 
 
 def path_for(db=None):
@@ -65,9 +65,16 @@ def clean(data):
         raise ValueError('unsupported view version (expected 1)')
     if 'sections' in data:
         result['sections'] = sections(data['sections'])
-        # a list saved before cache-spend existed was the full default; a view written since carries the marker, so hiding it on purpose sticks
-        if data.get('cache_spend_known') is not True and result['sections'] == [s for s in SECTIONS if s != 'cache-spend']:
-            result['sections'] = list(SECTIONS)
+        # lists saved before cache-spend or activity existed were the full default; views written since carry markers so hiding on purpose sticks
+        missing_old = []
+        if data.get('cache_spend_known') is not True:
+            missing_old.append('cache-spend')
+        if data.get('activity_known') is not True:
+            missing_old.append('activity')
+        if missing_old:
+            cur = result['sections']
+            if set(SECTIONS) - set(cur) <= set(missing_old) and cur == [s for s in SECTIONS if s in cur]:
+                result['sections'] = list(SECTIONS)
     if 'top' in data:
         if type(data['top']) is not int or not 1 <= data['top'] <= 10000:
             raise ValueError('view top must be between 1 and 10000')

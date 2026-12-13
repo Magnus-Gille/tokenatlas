@@ -99,6 +99,7 @@ jobs:
           node test_view_browser.cjs
           python scripts/plans_fixture.py "${{ runner.temp }}/tokenatlas-plans.html"
           node test_plans_browser.cjs "${{ runner.temp }}/tokenatlas-plans.html"
+          node test_vendor_parity_browser.cjs
 
   cloud-ingest:
     name: Cloud ingest core (Node)
