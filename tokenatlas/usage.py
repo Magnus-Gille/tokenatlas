@@ -41,7 +41,7 @@ def meters(rows, now):
             state = 'last_known'
         else:
             state = 'current'
-        out.append(dict(harness=row['harness'], account=row.get('account'), plan_type=row.get('plan_type'), inferred_account=row.get('inferred_account'), minutes=row['minutes'],
+        out.append(dict(harness=row['harness'], account=row.get('account'), plan_type=row.get('plan_type'), plan_source=row.get('plan_source'), inferred_account=row.get('inferred_account'), minutes=row['minutes'],
                         window=WINDOW_LABEL.get(row['minutes'], f"{row['minutes']}m"),
                         # an expired reading is not the current value: kept only as last_used_percent
                         used_percent=None if state == 'awaiting' else used, last_used_percent=used if state == 'awaiting' else None,

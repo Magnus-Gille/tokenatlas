@@ -199,7 +199,7 @@ def render_top(result,texts=None,contexts=None):
         cost='n/a' if p['cost'] is None else ('' if p['cost_complete'] else '≥')+f"${p['cost']:.2f}"
         if p.get('credits') is not None:cost+=f" ({'≥' if p['credits_lower_bound'] else '≈'} {credit_rates.fmt(p['credits'])} credits)"
         when=datetime.fromisoformat(p['first_ts']).astimezone(zone).strftime('%Y-%m-%d %H:%M')
-        rows.append((str(i),when,p['harness'],p['project_label'] or '-',subscriptions.label(p.get('plan')),
+        rows.append((str(i),when,p['harness'],p['project_label'] or '-','–' if p['harness'] in subscriptions.NO_PLAN_HARNESSES and p.get('plan')=='unknown' else subscriptions.label(p.get('plan')),
                      ','.join(p['models']) or '-',str(p['requests']),
                      str(p['subagents']),f"{p['total_tokens']/1e6:.2f}",cost))
     widths=[max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
@@ -322,11 +322,13 @@ def _plan_history(history):
     history is loaded once: collect's top and report steps read the same records. Callers treat them as read-only."""
     from tokenatlas import projects, subscriptions
     row=history.connection.execute('SELECT value FROM meta WHERE key=?',(projects.META_KEY,)).fetchone()
-    key=(str(history.path),history.revision,history.revision_token,row[0] if row else None)
+    key=(str(history.path),history.revision,history.revision_token,row[0] if row else None,json.dumps(usage_profiles.load(history.path).get('plans'),sort_keys=True))
     def load():
         records=_resolved(history,history.records())
         records.sort(key=lambda r:(r['ts'],r['harness'],r['id']))  # the report's row order (build_report), so the report can reuse what top derived from this list
-        return (*subscriptions.annotate_with_events(records,history.limit_events()),history.project_resolver)
+        annotated,events=subscriptions.annotate_with_events(records,history.limit_events())
+        subscriptions.apply_profile(annotated,usage_profiles.load(history.path))  # configured plans, like the report (TOKEN-250)
+        return annotated,events,history.project_resolver
     records,events,resolver=shared.history(key,load)
     history.project_resolver=resolver
     return records,events
@@ -854,6 +856,10 @@ def _main(argv=None):
                     claude=_claude_quota(args.db)
                     snaps=quota_share.snapshots_from_records(everything,assigned=assigned,events=events,claude=claude)
                     rows=[r for r in quota_status.collect(everything,events,claude=claude,now=now,snapshots=snaps) if args.harness in (None,r['harness'])]
+                    configured=usage_profiles.load(args.db).get('plans') or {}
+                    for r in rows:  # a meter without an observed plan falls back to the configured one (TOKEN-250)
+                        r['plan_source']='observed' if r.get('plan_type') else ('manual' if configured.get(r['harness']) else 'none')
+                        if r['plan_source']=='manual':r['plan_type']=configured[r['harness']]
                 if not selected and not rows:raise NoData()  # meters are account-wide: with readings, an empty range still shows them
                 local=frozenset(history.local_source_paths()) if args.titles else frozenset()
                 titles_memo={}
@@ -1065,7 +1071,7 @@ def _main(argv=None):
                 selected=[everything[index] for index in selected_indices]
                 if not selected:raise NoData()
                 selected_assigned=[assigned[index] for index in selected_indices]
-                result['subscriptions']=subscriptions.plan_facts(selected,table,assigned=selected_assigned)
+                result['subscriptions']=subscriptions.plan_facts(selected,table,assigned=selected_assigned,no_plan_bucket=True)
                 # Bind evidence to retained collection state, not export time.
                 # This keeps an unchanged history and fixed bounds reproducible.
                 imports=[json.loads(row[0]) for row in history.connection.execute('SELECT data FROM imports')]

@@ -108,11 +108,12 @@ def top_prompts(records, table, k=5, by='cost', keep=None, credit_table=None, as
         from tokenatlas.plan_metadata import plan_of
         plans = {plan_of(r) or 'unknown' for r in rows}
         plan = next(iter(plans)) if len(plans) == 1 else 'mixed'
+        from tokenatlas.subscriptions import plan_source_of
         prompts.append({
             'harness': harness, 'session': session, 'turn_id': turn, 'thread_kind': head['thread_kind'], 'machine': head.get('machine'),
             'project_id': head.get('project_id'), 'project_label': head.get('project_label'),
             'project_path': head.get('project_path', head.get('project_id')), 'project_sub': head.get('project_sub'),
-            'plan': plan,
+            'plan': plan, 'plan_source': plan_source_of(rows),
             'first_ts': first, 'last_ts': last, 'duration_s': (_t(last) - _t(first)).total_seconds(),
             'models': sorted({r['model'] for r in rows if r.get('model')}), 'requests': len(rows),
             'subagent_requests': len(subs), 'subagents': len({(r['session'], r.get('agent')) for r in subs}),
