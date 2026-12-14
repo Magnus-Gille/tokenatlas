@@ -66,6 +66,25 @@ history does, the command exits 4 (`no_data`) with the message `No data in this 
 The `insights` token-efficiency window ends at the latest collection or request (`snapshot`), not at the time of the command. `insights --days 7` means a trailing
 seven-day window ending now, not a calendar week.
 
+## Units and cost shape
+
+Conventions for every `--json` field (TOKEN-251). Additive: old keys keep their names and values.
+
+- **Money:** `cost_usd`, a float in USD list price, `null` when unknown (never 0). Where a result carries only non-USD prices there is no `cost_usd`.
+- **Time:** durations are seconds with an `_s` suffix (`last_snapshot_age_s`, `duration_s`); timestamps are ISO 8601 strings.
+- **Energy:** `*_mwh` is milli-watt-hours (1 mWh = 0.001 Wh, not megawatt-hours); `*_wh` is the same value in watt-hours.
+- **Shares and ratios:** 0-1 (`share`, `*_share`). `*_percent` is an explicit 0-100 percentage (plan meters, `used_percent`).
+
+Deprecated aliases, kept for at least this release (no value changes; removal needs a schema-version bump and a changelog entry):
+
+| Deprecated | Use |
+| --- | --- |
+| `cost` (float in `usage`, `top`, `activity`, `insights`; `{"USD": x}` map in `session`, `rate`, `overhead`) | `cost_usd` |
+| `mid_mwh`, `low_mwh`, `high_mwh`, `parts[].mwh` (milli-watt-hours) | `mid_wh`, `low_wh`, `high_wh`, `parts[].wh` |
+| `doctor.last_snapshot_age` (seconds) | `last_snapshot_age_s` |
+| `show.age_seconds` | `age_s` |
+| `overhead` `fixed_share_of_input.pct`, `.median_session_pct`, `fixed_cost_share.pct` (0-100) | `.share`, `.median_session_share`, `fixed_cost_share.share` (0-1) |
+
 ## Number labels
 
 Labelled commands (`top`, `session`, `report`, `cache`, `insights`, `overhead`) add a top-level `labels` object: `fields` maps each numeric path to its default label
@@ -199,10 +218,10 @@ are not guessed. Limit evidence uses `count` and `limits[]` (`limit`, `harness`,
 and `estimated_turns`.
 
 The energy fact is a proxy, not measured electricity: `mid_mwh`, `low_mwh`,
-`high_mwh`, `parts[]` (`part`, `mwh`, `share`), `unweighted_requests`, and `tiers`.
+`high_mwh`, `parts[]` (`part`, `mwh`, `share`), `unweighted_requests`, `tiers`, and (TOKEN-256) `fallback_requests`, `fallback_share`, `factor_sources` (requests per source) (harness and model names stay out of the fact; the report payload carries `factor_sources` per model). `factor_source` is `tier`, `vendor:<name>:<date>` (Gemini: Google's 0.24 Wh median prompt; GPT: OpenAI's 0.34 Wh average query) or `fallback` (factor 1.0, no published data). All of it is an estimate.
 Its formula parameters `e_in`, `e_out`, `e_cr`, and `e_cw` are the fresh-input,
 output, cache-read, and cache-write coefficients; `factor` expresses the
-uncertainty range. `m_haiku`, `m_sonnet`, and `m_opus` are tier weights;
+uncertainty range. `m_haiku`, `m_sonnet`, and `m_opus` are tier weights, `f_google` and `f_openai` the vendor-derived factors and `ref_mwh` the reference-prompt energy they are scaled against;
 `tiers` counts observed `haiku`, `sonnet`, and `opus` tiers. Other fact `params` include `retrieved`, `ambiguous`, `incomplete`, and
 `lower`. Each `price_assumptions[]` entry has `key`, `text`, and `requests`.
 

@@ -172,6 +172,12 @@ class SessionAndReportLabels(TopLabels):
         self.assertEqual([f.get('labels') for f in out['facts']], [{'values': 'logged'}, {'values': 'estimate'}, {'values': 'lower_bound'}])
         self.assertEqual(labels.lookup('insights', 'facts[].values.mid_mwh'), 'estimate')
 
+    def test_energy_vendor_params_are_estimates_and_source_counts_are_logged(self):
+        for path in ('facts[].params.f_google', 'facts[].params.f_openai', 'facts[].params.ref_mwh'):
+            self.assertEqual(labels.lookup('insights', path), 'estimate', path)
+        for path in ('facts[].values.factor_sources.tier', 'facts[].values.factor_sources.vendor:google:2025-08-21'):
+            self.assertEqual(labels.lookup('insights', path), 'logged', path)
+
     def test_report_numbers_are_unchanged_by_labels(self):
         _, labelled = self.run_cli('report', '--json', '--timezone', 'UTC')
         with mock.patch.object(labels, 'annotate', lambda command, data: data):
