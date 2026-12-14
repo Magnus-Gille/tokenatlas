@@ -66,6 +66,26 @@ history does, the command exits 4 (`no_data`) with the message `No data in this 
 The `insights` token-efficiency window ends at the latest collection or request (`snapshot`), not at the time of the command. `insights --days 7` means a trailing
 seven-day window ending now, not a calendar week.
 
+## Units and cost shape
+
+Conventions for every `--json` field (TOKEN-251). Additive: old keys keep their names and values.
+
+- **Money:** `cost_usd`, a float in USD list price, `null` when unknown (never 0). Where a result carries only non-USD prices there is no `cost_usd`.
+- **Time:** durations are seconds with an `_s` suffix (`last_snapshot_age_s`, `duration_s`); timestamps are ISO 8601 strings.
+- **Energy:** `*_mwh` is milli-watt-hours (1 mWh = 0.001 Wh, not megawatt-hours); `*_wh` is the same value in watt-hours.
+- **Shares and ratios:** 0-1 (`share`, `*_share`). `*_percent` is an explicit 0-100 percentage (plan meters, `used_percent`).
+
+Deprecated aliases, kept for at least this release (no value changes; removal needs a schema-version bump and a changelog entry):
+
+| Deprecated | Use |
+| --- | --- |
+| `cost` (float in `usage`, `top`, `activity`, `insights`; `{"USD": x}` map in `session`, `rate`, `overhead`) | `cost_usd` |
+| `penalty_cost_usd` (`cache`) | `cost_usd` |
+| `mid_mwh`, `low_mwh`, `high_mwh`, `parts[].mwh` (milli-watt-hours) | `mid_wh`, `low_wh`, `high_wh`, `parts[].wh` |
+| `doctor.last_snapshot_age` (seconds) | `last_snapshot_age_s` |
+| `show.age_seconds` | `age_s` |
+| `overhead` `fixed_share_of_input.pct`, `.median_session_pct`, `fixed_cost_share.pct` (0-100) | `.share`, `.median_session_share`, `fixed_cost_share.share` (0-1) |
+
 ## Number labels
 
 Labelled commands (`top`, `session`, `report`, `cache`, `insights`, `overhead`) add a top-level `labels` object: `fields` maps each numeric path to its default label

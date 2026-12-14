@@ -42,6 +42,7 @@ FIELDS = {
         'total_prompts': 'logged',
         'unattributed_observations': 'logged',
         'prompts[].cost': 'derived',
+        'prompts[].cost_usd': 'derived',
         'prompts[].credits': 'derived',
         'prompts[].duration_s': 'derived',
         'prompts[].requests': 'logged',
@@ -72,9 +73,9 @@ def _top_row(row):
     """Overrides for one top prompt: only where the row differs from the defaults."""
     over = {}
     if row.get('cost') is None:
-        over['cost'] = 'unknown'
+        over['cost'] = over['cost_usd'] = 'unknown'
     elif row.get('cost_complete') is False:
-        over['cost'] = 'lower_bound'
+        over['cost'] = over['cost_usd'] = 'lower_bound'
     if row.get('credits') is None:
         over['credits'] = 'unknown'
     elif row.get('credits_lower_bound'):
@@ -99,7 +100,7 @@ PATTERNS = {
         (r'^efficiency\.(?:malformed|skipped)$', 'logged'),
         (r'^records\[\]\.', 'logged'),
         (r'(?:^|[.\]])(?:tokens\.' + _TOKEN_CLASSES + r'|total|observations|priced|cost_status_counts\.[a-z_]+)$', 'logged'),
-        (r'(?:^|[.\]])(?:cost_coverage|cost\.[A-Za-z]+|cost_per_pass\.[A-Za-z]+|tokens_per_pass|pass_units|units_by_outcome\.[a-z_]+)$', 'derived'),
+        (r'(?:^|[.\]])(?:cost_coverage|cost\.[A-Za-z]+|cost_usd|cost_per_pass\.[A-Za-z]+|tokens_per_pass|pass_units|units_by_outcome\.[a-z_]+)$', 'derived'),
     ],
     'report': [
         (r'^(?:totals|buckets\[\]|groups\.[a-z_]+\[\])\.(?:observations|tokens|known_tokens|ambiguous_identity_observations|ambiguous_identity_tokens'
@@ -118,7 +119,7 @@ PATTERNS = {
         (r'^harnesses\..+$', 'estimate'),  # fixed_per_1k_output.value under output_lower_bound is really an upper bound; there is no such label, so it stays an estimate
     ],
     'insights': [  # the facts keep their own `provenance`; the labels follow it (see _insights_fact)
-        (r'(?:^|\.|\])(?:e_in|e_out|e_cr|e_cw|factor|m_haiku|m_sonnet|m_opus|low_mwh|mid_mwh|high_mwh|mwh|tiers\.[a-z]+)$', 'estimate'),
+        (r'(?:^|\.|\])(?:e_in|e_out|e_cr|e_cw|factor|m_haiku|m_sonnet|m_opus|low_mwh|mid_mwh|high_mwh|mwh|low_wh|mid_wh|high_wh|wh|tiers\.[a-z]+)$', 'estimate'),
         (r'(?:^|\.|\])(?:requests|[a-z_]*_requests|tokens|tokens\.[a-z_]+|missing\.[a-z_]+|known_tokens|known_input|observations|priced|unpriced|turns|ambiguous|incomplete|lower|unweighted|directory_count|synthetic_excluded|derived_requests|rolled_up_requests|unlinked_requests|numerator|denominator|top_n|threshold|contributor_limit|context_threshold|schema_version|big_turn)$', 'logged'),
         (r'.+', 'derived'),  # deliberate default: any other insights number is computed from logged inputs
     ],
@@ -131,9 +132,9 @@ def _session_node(node):
     over = {}
     if 'cost' in node:
         if not node['cost']:
-            over['cost'] = 'unknown'
+            over['cost'] = over['cost_usd'] = 'unknown'
         elif node.get('lower_bound') or (node.get('cost_coverage') is not None and node['cost_coverage'] < 1):
-            over['cost'] = 'lower_bound'  # incomplete counters or unpriced requests: the cost is a floor
+            over['cost'] = over['cost_usd'] = 'lower_bound'  # incomplete counters or unpriced requests: the cost is a floor
     if node.get('lower_bound'):
         over['tokens'] = 'lower_bound'
         over['total'] = 'lower_bound'
@@ -174,8 +175,8 @@ def _insights_fact(node):
 
 def _insights_project(node):
     if node.get('cost') is None:
-        return {'cost': 'unknown'}
-    return {} if node.get('cost_complete') else {'cost': 'lower_bound'}
+        return {'cost': 'unknown', 'cost_usd': 'unknown'}
+    return {} if node.get('cost_complete') else {'cost': 'lower_bound', 'cost_usd': 'lower_bound'}
 
 
 def _cache_part(node):

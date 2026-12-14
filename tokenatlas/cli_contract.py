@@ -34,8 +34,8 @@ def payload(command, data):
 
 
 def emit(command, data):
-    from tokenatlas import labels
-    print(json.dumps(payload(command, labels.annotate(command, data)), indent=2, sort_keys=True))
+    from tokenatlas import labels, units
+    print(json.dumps(payload(command, labels.annotate(command, units.add_aliases(data))), indent=2, sort_keys=True))
 
 
 def error(command, exc, json_mode):

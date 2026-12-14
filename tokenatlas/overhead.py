@@ -718,10 +718,10 @@ def _share(num, den, scale=100):
     return num / den * scale if den else None
 
 
-def _cost_shares(pairs):
+def _cost_shares(pairs, scale=100):
     """Fixed share of cost per currency over (recurring map, total map) pairs; only currencies with a total."""
     currencies = sorted({c for _, total in pairs for c in total})
-    shares = {c: _share(sum(f.get(c, 0.0) for f, _ in pairs), sum(t.get(c, 0.0) for _, t in pairs)) for c in currencies}
+    shares = {c: _share(sum(f.get(c, 0.0) for f, _ in pairs), sum(t.get(c, 0.0) for _, t in pairs), scale) for c in currencies}
     return {c: v for c, v in shares.items() if v is not None}
 
 
@@ -769,11 +769,13 @@ def _relative(h, mine, joined, rec_costs):
                            'p10': _pct(floors, 0.1) if floors else None, 'p90': _pct(floors, 0.9) if floors else None,
                            'n': len(floors)},
         'fixed_share_of_input': {'pct': _share(sum(f for f, _ in inp), sum(i for _, i in inp)),
+                                 'share': _share(sum(f for f, _ in inp), sum(i for _, i in inp), 1),
+                                 'median_session_share': statistics.median(f / i for f, i in inp if i) if any(i for _, i in inp) else None,
                                  'median_session_pct': statistics.median(f / i * 100 for f, i in inp if i) if any(i for _, i in inp) else None,
                                  'n': len(inp)},
         'fixed_per_1k_output': {'value': _share(sum(f for f, _ in out), sum(o for _, o in out), 1000),
                                 'output_lower_bound': lower, 'n': len(out)},
-        'fixed_cost_share': {'pct': _cost_shares(cost), 'n': len(cost)},
+        'fixed_cost_share': {'pct': _cost_shares(cost), 'share': _cost_shares(cost, 1), 'n': len(cost)},
         'calls_per_session': {'median': statistics.median(calls) if calls else None,
                               'p90': _pct(calls, 0.9) if calls else None, 'n': len(calls)},
         'excluded': ex, 'subagents': subs}
