@@ -912,6 +912,7 @@ def render(result):
                   key=lambda i: (i[1]['fixed_share_of_input']['pct'] is None, i[1]['fixed_share_of_input']['pct'] or 0, i[0]))
     if rows:
         cols = ('harness', 'floor/call', 'fixed % of input', 'fixed per 1k output', 'fixed % of cost', 'calls/session', 'n')
+        lines.append('floor/call is median (p10-p90) tokens; n is sessions used for input/output/cost measures.')
         table = [cols]
         for h, x in rows:
             lb = '*' if x['fixed_per_1k_output']['output_lower_bound'] else ''
@@ -923,7 +924,6 @@ def render(result):
                           f"{x['fixed_share_of_input']['n']}/{x['fixed_per_1k_output']['n']}/{x['fixed_cost_share']['n']}"))
         widths = [max(len(str(row[i])) for row in table) for i in range(len(cols))]
         lines += ['  '.join(str(c).ljust(w) for c, w in zip(row, widths)).rstrip() for row in table]
-        lines.append('floor/call is median (p10-p90) tokens; n is sessions used for input/output/cost measures.')
         if any(x['fixed_per_1k_output']['output_lower_bound'] for _, x in rows):
             lines.append('* output is a lower bound (output_not_final observations), so fixed per 1k output is an upper bound.')
         for h, x in rows:
@@ -934,7 +934,8 @@ def render(result):
             if x['subagents']['sessions']:
                 lines.append(f"{h} subagents: {x['subagents']['matched']} matched to history by agent id, "
                              f"{x['subagents']['excluded']} excluded from the history join")
-    lines += ['', f"Fixed context overhead; component tokens are estimates at {result['chars_per_token']} characters per token."]
+    lines += ['', f"Fixed context overhead; component tokens are estimates at {result['chars_per_token']} characters per token (~ marks an estimate; "
+                         'a bracketed word on skill rows says how the characters were obtained: exact, or estimated, or heuristic).']
     if not result['harnesses']:
         lines.append(result.get('reason') or 'No overhead data; run with --refresh.')
     for h, r in result['harnesses'].items():
@@ -944,7 +945,9 @@ def render(result):
         if r['components_available'] is None:
             lines.append('  components: not supported for this harness (floor only; its logs do not record them)')
         elif not r['components_available']:
-            lines.append('  components: none found in the scanned sessions (floor only)')
+            looked = (' (looked for GEMINI.md, AGENTS.md, CLAUDE.md in each workspace and the global GEMINI.md; none exist or all are empty)'
+                      if h == 'antigravity' else '')
+            lines.append(f'  components: supported, but none found in the scanned sessions{looked}')
         for kind, c in r['components'].items():
             lines.append(f"  {kind:<20} n={c['n']:<5} median {_n(c['median_chars']):>9} chars  ~{_n(c['estimated_tokens']):>8} tokens (estimate)")
         if r['residual']['median_tokens'] is not None:
@@ -953,9 +956,14 @@ def render(result):
         lines.append(f"  recurring re-read cost (total, depends on usage): {'unknown' if rc['cost'] is None else _by_currency(rc['cost'], lambda v: format(v, ',.2f'))}"
                      f" over {rc['sessions_priced']} priced sessions ({rc['sessions_unpriced']} unpriced); {rc['label']}")
         for u in r['skill_uses']:
-            lines.append(f"  skill {u['name']:<24} uses={u['count']:<4} median {_n(u['median_chars']):>8} chars  ~{_n(u['estimated_tokens']):>7} tokens ({u['source']}, estimate)")
-        for t in (r.get('tool_context') or ())[:8]:
+            lines.append(f"  skill {u['name']:<24} uses={u['count']:<4} median {_n(u['median_chars']):>8} chars  ~{_n(u['estimated_tokens']):>7} tokens ({u['source']})")
+        tool_rows = [t for t in (r.get('tool_context') or ()) if t['total_chars'] > 0]
+        for t in tool_rows[:8]:
             lines.append(f"  tool  {t['tool']:<24} calls={t['calls']:<4} total  {_n(t['total_chars']):>8} chars  ~{_n(t['estimated_tokens']):>7} tokens (estimate)")
+        silent = [t for t in (r.get('tool_context') or ()) if t['total_chars'] <= 0]
+        if silent:
+            lines.append(f"  {len(silent)} tools omitted: their output size is not logged (0 chars), e.g. "
+                         + ', '.join(f"{t['tool']} ({t['calls']} calls)" for t in silent[:3]))
         if r['unidentified_skill_reads']:
             lines.append(f"  unidentified skill reads: {r['unidentified_skill_reads']} (heuristic; not a concrete skill path or body)")
     return '\n'.join(lines)

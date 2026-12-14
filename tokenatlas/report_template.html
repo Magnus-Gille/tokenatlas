@@ -194,11 +194,11 @@ const quotaPercent=value=>Number.isInteger(value)?dec(value,0):dec(value,1);
 const quotaLimitLabel=value=>{const text=loc(value);return typeof text==='string'&&text.charCodeAt(0)===1?text.slice(1):text};
 const quotaValidIso=iso=>iso==null||((typeof iso==='string')&&Number.isFinite(Date.parse(iso)));
 const quotaValidPercent=value=>value==null||(typeof value==='number'&&Number.isFinite(value)&&value>=0);
-function quotaHarnesses(){const c=DATA.capabilities;return c?Object.keys(c).filter(h=>c[h]&&c[h].plan_meter):['codex','claude']}  // from the harness registry (TOKEN-248); old reports lack it
+function quotaHarnessHasMeter(h){const c=DATA.capabilities;return c?!!(c[h]&&c[h].plan_meter):true}  // from the harness registry (TOKEN-248); an old report without it keeps every row the collector wrote (it only writes meter harnesses)
 function quotaRows(){
   const rows=Array.isArray(DATA.quota_status)?DATA.quota_status:[],latest=new Map();
   for(const input of rows){
-    if(!input||!quotaHarnesses().includes(input.harness)||!QUOTA_MINUTES.includes(input.minutes)||
+    if(!input||!quotaHarnessHasMeter(input.harness)||!QUOTA_MINUTES.includes(input.minutes)||
        !(input.account===null||typeof input.account==='string')||!(input.plan_type===null||typeof input.plan_type==='string')||
        !quotaValidPercent(input.used_percent)||!quotaValidIso(input.resets_at)||!quotaValidIso(input.observed_at))continue;
     const row={harness:input.harness,account:input.account,plan_type:input.plan_type,minutes:input.minutes,
@@ -1317,7 +1317,7 @@ function renderEnergy(){$('energy').classList.toggle('hidden',!EN);if(!EN)return
 $('energy-value').textContent=e.rows?lb+fmtE(e.mid):'—';
 $('energy-range').textContent=!e.rows?t('nrg_empty'):e.mid>0?t('nrg_range',{f,lo:lb+fmtE(e.mid/f),hi:lb+fmtE(e.mid*f)}):'';
 $('energy-split').textContent=e.mid>0?t('nrg_split',{parts:ENERGY_PARTS.map(k=>t(pc[k])+' '+pct(e.parts[k]/e.mid*100)).join(' · ')}):'';
-$('energy-unweighted').textContent=e.rows?t('nrg_unw',{u:fmt(e.unweighted),n:fmt(e.rows)}):'';
+$('energy-unweighted').textContent=e.rows?t('nrg_unw',{u:fmt(e.unweighted),n:fmt(e.rows),p:pct(e.unweighted/e.rows*100)}):'';
 $('energy-lower').textContent=e.incomplete?t('nrg_lower',{n:fmt(e.incomplete)}):'';$('energy-lower').classList.toggle('hidden',!e.incomplete);
 const P={f,e_in:fmt(c.fresh_input),e_out:fmt(c.output),e_cr:fmt(c.cache_read),e_cw:fmt(c.cache_write),m_haiku:EN.tier_multipliers.haiku,m_sonnet:EN.tier_multipliers.sonnet,m_opus:EN.tier_multipliers.opus};
 $('energy-proxy').textContent=t('nrg_proxy',P);$('energy-how').textContent=t('nrg_how',P)}

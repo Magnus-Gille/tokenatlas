@@ -106,7 +106,7 @@ class PlansCli(Base):
 
         code, out, err = self.top('--by', 'tokens')
         self.assertEqual(code, 0, err)
-        self.assertIn('plan', out.splitlines()[0])
+        self.assertIn('plan', out.splitlines()[1])  # line 0 is the window header (TOKEN-251)
         self.assertIn('Unknown', out)
 
     def test_insights_plan_partition_is_additive_and_windowed(self):

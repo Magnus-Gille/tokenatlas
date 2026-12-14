@@ -688,10 +688,11 @@ def _lines(f):
                 f"without a complete USD list price: {v['unpriced_requests']:,} of {_rq(v['total_requests'])} ({_pct(v['unpriced_share'])})"]
     if i == 'energy':
         parts = {'fresh_input': 'input (uncached)', 'cache_write': 'cache write', 'cache_read': 'cache read', 'output': 'output'}
-        return [f"mid estimate (order of magnitude, not a measurement): {lb}{energy.fmt(v['mid_mwh'])}",
+        share = f"{100 * v['unweighted_requests'] / v['requests']:.0f}%" if v['requests'] else '0%'
+        return [f"mid estimate (order of magnitude, not a measurement): {lb}{energy.fmt(v['mid_mwh'])}; {share} of requests ({v['unweighted_requests']:,} of {v['requests']:,}) use the default Opus-level factor, not a model-specific one",
                 f"range (mid / {energy.UNCERTAINTY} to mid x {energy.UNCERTAINTY}): {lb}{energy.fmt(v['low_mwh'])} to {lb}{energy.fmt(v['high_mwh'])}"] + \
                [f"{parts[p['part']]}: {_pct(p['share'])} of the mid estimate" for p in v['parts']] + \
-               [f"requests: {v['requests']:,}; without model weighting (counted with multiplier 1): {v['unweighted_requests']:,}"]
+               [f"requests: {v['requests']:,}; without a model factor (non-Claude or no tier name, counted at the default factor 1.0): {v['unweighted_requests']:,}"]
     if i == 'credits':
         out = [f"{m['name']}: {'≥ ' if lb else '≈ '}{credit_rates.fmt(m['credits'])} credits, {_rq(m['requests'])}" for m in v['models']]
         if v['other']:
@@ -715,7 +716,11 @@ def _lines(f):
 def render_text(result):
     """Human-readable English block per fact: the numbers, then the computation and assumptions on indented lines. Aggregates only."""
     w = result['window']
-    span = f"{w['start'] or 'the first request'} to {w['end'] or 'now'}" if w['start'] or w['end'] else 'all history'
+    span = f"{w['start'] or 'the first request'} to {w['end'] or 'the last request'}" if w['start'] or w['end'] else 'all history'
+    if w.get('last_event'):
+        span += f" (data {w['first_event'][:10]} to {w['last_event'][:10]})"
+    if w.get('timezone'):
+        span += f" · {w['timezone']}"
     out = ['Cost facts: list-price USD and an energy estimate, computed locally from saved observations (no language model, no interpretation)',
            f"Window: {span}", f"Requests: {result['requests']:,} ({result['priced_requests']:,} with a complete USD list price, {result['unpriced_requests']:,} without); left out as ambiguous: {result['ambiguous_requests']:,}; incomplete (lower bounds): {result['incomplete_requests']:,}"]
     if not result['facts']:

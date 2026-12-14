@@ -20,9 +20,11 @@ class NotFound(CLIError):
 
 
 class NoData(CLIError):
-    def __init__(self):
-        super().__init__('No observations match the selected range or filters.', 4,
-                         'Run refresh --all, widen --start/--end, or remove filters.')
+    def __init__(self, message=None, hint=None, details=None):
+        super().__init__(message or 'No observations match the selected range or filters.', 4,
+                         hint or 'Run refresh --all, widen --start/--end, or remove filters.')
+        if details:
+            self.details = details  # JSON error.details, e.g. first_event/last_event of the whole history
 
 
 def payload(command, data):

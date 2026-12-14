@@ -19,7 +19,7 @@ Heuristic (documented in the README):
 """
 from collections import defaultdict
 
-from tokenatlas import insights, pricing, prompts
+from tokenatlas import harnesses, insights, pricing, prompts
 
 SCHEMA = 1
 MIN_WRITE, SHARE = 5000, 0.5
@@ -29,6 +29,51 @@ IMPLICIT_DROP_RATIO = 0.2
 CAUSES = ('cold_start', 'idle_over_1h', 'idle_5m_to_1h', 'model_switch', 'effort_switch', 'speed_switch', 'other', 'unknown')
 IMPLICIT_CAUSES = ('idle_gap', 'model_switch', 'mid_turn_eviction', 'unknown')
 IDLE = ('idle_over_1h', 'idle_5m_to_1h')
+# Human labels for the causes (the JSON keeps the stable key; `label` is what a person reads).
+CAUSE_LABELS = {
+    'cold_start': 'cold start (first request of the thread)',
+    'idle_over_1h': 'idle gap, over 1 h',
+    'idle_5m_to_1h': 'idle gap, 5 min to 1 h',
+    'model_switch': 'model switch',
+    'effort_switch': 'effort switch',
+    'speed_switch': 'speed switch',
+    'other': 'other (compaction, edited prefix, ...)',
+    'unknown': 'unknown (previous request outside the scope)',
+    'idle_gap': 'idle gap, 3 min or more',
+    'mid_turn_eviction': 'mid-turn cache eviction',
+}
+NOT_APPLICABLE_REASON = {
+    'none': 'no comparable cache accounting in its logs (no cache-write TTL, no implicit-cache drop signal), so no cache analysis is made',
+}
+
+
+def cause_label(cause):
+    return CAUSE_LABELS.get(cause, cause.replace('_', ' '))
+
+
+CACHE_MODEL_LABEL = {'explicit_ttl': 'explicit 5m/1h cache', 'implicit': 'implicit cache', 'none': 'no cache counters'}
+
+
+def _by_harness(records, inside, causes_by_harness):
+    """One entry per harness: its cache model (from the capability registry), whether `cache` analysed it and why not, and what it logged
+    in the window. `analysed` harnesses carry the requests and re-caches counted; the others only their request and cache counters."""
+    out = []
+    for name in harnesses.NAMES:
+        model = harnesses.HARNESSES[name]['cache_model']
+        mine = [r for r in records if r['harness'] == name and inside(r) and not r.get('id_synthetic')]  # as in `applicable`: ambiguous identities are left out
+        excluded = sum(1 for r in records if r['harness'] == name and inside(r) and r.get('id_synthetic'))
+        analysed = model in ('explicit_ttl', 'implicit')
+        entry = dict(harness=name, label=harnesses.HARNESSES[name]['label'], cache_model=model,
+                     status='analysed' if analysed else 'not_applicable',
+                     reason=None if analysed else NOT_APPLICABLE_REASON['none'],
+                     requests=len(mine), excluded_ambiguous_requests=excluded,
+                     cache_read_tokens=sum(_int((r.get('tokens') or {}).get('cache_read')) for r in mine),
+                     cache_write_tokens=sum(_int((r.get('tokens') or {}).get('cache_write')) for r in mine))
+        if analysed:
+            entry['recache_requests'] = causes_by_harness.get(name, 0)
+            entry['analysis'] = 'ttl_what_if' if model == 'explicit_ttl' else 'implicit_cache'
+        out.append(entry)
+    return out
 
 
 def _int(value):
@@ -227,10 +272,14 @@ def _analyze_implicit(records, table, inside, scoped, min_write, share, top, mem
         'recache_requests': total_recaches,
         'lost_tokens': total_lost,
         'penalty_cost_usd': penalty_total,
+        'recache_cost_usd': penalty_total,  # same key as the Claude block
         'causes': [
             dict(
                 cause=c,
+                label=cause_label(c),
                 share_of_penalty_cost=(v['penalty_cost_usd'] / penalty_total) if penalty_total and v['penalty_cost_usd'] is not None else None,
+                cost_usd=v['penalty_cost_usd'],
+                share_of_cost=(v['penalty_cost_usd'] / penalty_total) if penalty_total and v['penalty_cost_usd'] is not None else None,
                 **v,
             )
             for c, v in causes.items()
@@ -242,6 +291,7 @@ def _analyze_implicit(records, table, inside, scoped, min_write, share, top, mem
                 requests=model_requests[(h, m)],
                 lost_tokens=t,
                 penalty_cost_usd=sum(by_model[(h, m)].values()) if model_priced[(h, m)] else None,
+                cost_usd=sum(by_model[(h, m)].values()) if model_priced[(h, m)] else None,
                 causes=dict(by_model[(h, m)]),
             )
             for (h, m), t in sorted(model_tokens.items(), key=lambda kv: (-sum(by_model[kv[0]].values()), -kv[1], kv[0]))
@@ -254,6 +304,7 @@ def _analyze_implicit(records, table, inside, scoped, min_write, share, top, mem
                 recaches=v['recaches'],
                 lost_tokens=v['lost_tokens'],
                 penalty_cost_usd=None if v['recaches'] and v['recaches'] <= v['unpriced'] else v['penalty_cost_usd'],
+                cost_usd=None if v['recaches'] and v['recaches'] <= v['unpriced'] else v['penalty_cost_usd'],
                 unpriced_requests=v['unpriced'],
                 longest_gap_minutes=round(v['longest_gap'] / 60, 1),
                 **({'project': v.get('project')} if private else {}),
@@ -397,7 +448,9 @@ def analyze(records, table, start=None, end=None, min_write=MIN_WRITE, share=SHA
         'cache_write_cost_usd': write_cost if priced_requests else None, 'total_cost_usd': total_cost if priced_requests else None,
         'cache_write_share': (write_cost / total_cost) if priced_requests and total_cost else None,
         'recache_cost_usd': recached,
-        'causes': [dict(cause=c, share_of_write_cost=(v['cost_usd'] / write_cost) if write_cost and v['cost_usd'] is not None else None, **v) for c, v in causes.items()],
+        'recache_requests': sum(c['requests'] for c in causes.values()),
+        'causes': [dict(cause=c, label=cause_label(c), share_of_write_cost=(v['cost_usd'] / write_cost) if write_cost and v['cost_usd'] is not None else None,
+                        share_of_cost=(v['cost_usd'] / write_cost) if write_cost and v['cost_usd'] is not None else None, **v) for c, v in causes.items()],
         'by_model': [dict(harness=h, model=m, write_tokens=t, cost_usd=sum(by_model[(h, m)].values()) if model_priced[(h, m)] else None, causes=dict(by_model[(h, m)])) for (h, m), t in sorted(model_tokens.items(), key=lambda kv: (-sum(by_model[kv[0]].values()), -kv[1], kv[0]))],
         'resume_tax': [dict(harness=h, session=str(s)[:8], **({'session_id': str(s)} if keep_ids else {}), recaches=v['recaches'], write_tokens=v['write_tokens'], cost_usd=None if v['recaches'] and v['recaches'] <= v['unpriced'] else v['cost_usd'],
                             unpriced_requests=v['unpriced'], longest_gap_hours=round(v['longest_gap'] / 3600, 1),
@@ -408,6 +461,7 @@ def analyze(records, table, start=None, end=None, min_write=MIN_WRITE, share=SHA
                         'cheaper': None if not whatif_priced else ('1h' if saving > 1e-9 else '5m' if saving < -1e-9 else 'equal'),
                         'note': 'Cache read and write cost of the same requests replayed under each TTL; output and fresh input are the same either way.'},
         'implicit_cache': implicit,
+        'by_harness': _by_harness(records, inside, {'claude': sum(c['requests'] for c in causes.values()), 'antigravity': implicit['recache_requests']}),
     }
 
 
@@ -430,7 +484,7 @@ def _render_implicit_text(imp):
         for c in imp['causes']:
             if c['requests']:
                 part = '' if c['share_of_penalty_cost'] is None else f"  {c['share_of_penalty_cost']:.0%} of penalty"
-                lines.append(f"    {c['cause']:<18} {c['requests']:>6,} requests  {c['lost_tokens']:>14,} lost tokens  {_usd(c['penalty_cost_usd']):>10}{part}")
+                lines.append(f"    {c['label']:<24} {c['requests']:>6,} requests  {c['lost_tokens']:>14,} lost tokens  {_usd(c['penalty_cost_usd']):>10}{part}")
         if imp['by_model']:
             lines.append('  Implicit re-caches by model:')
             for m in imp['by_model'][:5]:
@@ -447,7 +501,22 @@ def _render_implicit_text(imp):
     return lines
 
 
+def _render_harnesses(result):
+    rows = [h for h in result.get('by_harness') or () if h['requests']]
+    if not rows:
+        return []
+    lines = ['', 'Cache model by harness']
+    for h in rows:
+        what = 'analysed' if h['status'] == 'analysed' else 'not applicable: ' + h['reason']
+        lines.append(f"  {h['label']:<12} {CACHE_MODEL_LABEL.get(h['cache_model'], h['cache_model']):<22} {h['requests']:>8,} requests  cache read {h['cache_read_tokens']:,} / write {h['cache_write_tokens']:,} tokens  {what}")
+    return lines
+
+
 def render_text(result):
+    return '\n'.join([_render_text(result)] + _render_harnesses(result))
+
+
+def _render_text(result):
     a, w = result['applicable'], result['ttl_what_if']
     imp = result.get('implicit_cache') or {}
     imp_reqs = (imp.get('applicable') or {}).get('requests', 0)
@@ -470,7 +539,7 @@ def render_text(result):
     for c in result['causes']:
         if c['requests']:
             part = '' if c['share_of_write_cost'] is None else f"  {c['share_of_write_cost']:.0%} of write cost"
-            lines.append(f"    {c['cause']:<14} {c['requests']:>6,} requests  {c['write_tokens']:>14,} tokens  {_usd(c['cost_usd']):>10}{part}")
+            lines.append(f"    {c['label']:<44} {c['requests']:>6,} requests  {c['write_tokens']:>14,} tokens  {_usd(c['cost_usd']):>10}{part}")
     if result['by_model']:
         lines.append('  Full re-caches by model:')
         for m in result['by_model'][:5]:

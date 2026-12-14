@@ -199,7 +199,7 @@ class CommandTests(unittest.TestCase):
         self.assertNotIn('PRIVATE', out)
         code, out, _ = self.run_cli('--db', str(db), 'cache')
         self.assertEqual(code, 0)
-        self.assertIn('idle_over_1h', out)
+        self.assertIn('idle gap, over 1 h', out)
         self.assertEqual(self.run_cli('--db', str(db), 'cache', '--share', '2')[0], 2)
         self.assertEqual(self.run_cli('--db', str(db), 'cache', '--start', '2030-01-01')[0], 4)  # no data
 
@@ -237,6 +237,42 @@ class ReviewFindingTests(unittest.TestCase):
         records = [req(1, 0, write=50000), req(2, 200, write=50000)]
         self.assertNotIn('session_id', cache_spend.analyze(records, TABLE)['resume_tax'][0])
         self.assertIn('session_id', cache_spend.analyze(records, TABLE, keep_ids=True)['resume_tax'][0])
+
+
+class ByHarnessTests(unittest.TestCase):
+    def test_by_harness_lists_every_harness_with_status_and_labels(self):
+        result = cache_spend.analyze([req(0, 0, 0, 60000)], TABLE)
+        rows = {h['harness']: h for h in result['by_harness']}
+        self.assertEqual(list(rows), ['claude', 'codex', 'pi', 'opencode', 'antigravity'])
+        self.assertEqual((rows['claude']['status'], rows['claude']['cache_model']), ('analysed', 'explicit_ttl'))
+        self.assertEqual((rows['antigravity']['status'], rows['antigravity']['cache_model']), ('analysed', 'implicit'))
+        self.assertEqual((rows['codex']['status'], rows['codex']['cache_model']), ('not_applicable', 'none'))
+        self.assertTrue(rows['codex']['reason'])
+        self.assertIsNone(rows['claude']['reason'])
+        self.assertEqual(rows['claude']['requests'], 1)
+
+    def test_by_harness_skips_synthetic_ids_like_applicable(self):
+        records = [req(0, 0, 0, 60000), dict(req(1, 10, 0, 60000), id_synthetic=True)]
+        result = cache_spend.analyze(records, TABLE)
+        claude = {h['harness']: h for h in result['by_harness']}['claude']
+        self.assertEqual(claude['requests'], result['applicable']['requests'])
+        self.assertEqual(claude['excluded_ambiguous_requests'], 1)
+        self.assertEqual(claude['cache_write_tokens'], 60000)
+
+    def test_text_uses_human_cache_model_labels(self):
+        text = cache_spend.render_text(cache_spend.analyze([req(0, 0, 0, 60000)], TABLE))
+        self.assertIn('explicit 5m/1h cache', text)
+        self.assertNotIn('explicit_ttl', text)
+
+    def test_cause_labels_and_consistent_keys(self):
+        result = cache_spend.analyze([req(0, 0, 0, 60000)], TABLE)
+        labels = {c['cause']: c['label'] for c in result['causes']}
+        self.assertEqual(labels['idle_5m_to_1h'], 'idle gap, 5 min to 1 h')
+        imp = result['implicit_cache']
+        for block in (result, imp):
+            self.assertIn('recache_cost_usd', block)
+            for c in block['causes']:
+                self.assertTrue({'cause', 'label', 'requests', 'cost_usd', 'share_of_cost'} <= set(c))
 
 
 if __name__ == '__main__':

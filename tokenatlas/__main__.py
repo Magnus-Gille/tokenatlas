@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from tokenatlas import window as window_mod
 from tokenatlas.cli_contract import LOCAL as _LocalZone, EXAMPLES, Parser, CLIError, NotFound, NoData, configure_json, emit, error, iso_date
 from tokenatlas import __version__
 from tokenatlas import harnesses, cloud_sync, progress, shared, statusline, usage_profiles
@@ -190,7 +191,30 @@ def _long_span_note(p):
     return f" · spans {duration/86400:.1f} days, includes {_plural(subs,'child request')} from {_plural(p.get('rolled_up_subagents') or 0,'subagent')}"
 
 
-def render_top(result,texts=None,contexts=None):
+def _scope_bounds(everything,harness=None,project=None):
+    """(first_event, last_event) over the records of the --harness/--project scope (the whole history without them)."""
+    return window_mod.event_bounds(_select_records(everything,None,None,harness,project) if (harness or project) else everything)
+
+
+def _no_data(first,last,zone,hint=None,scope=None):
+    """NoData for an empty range: when the history (within `scope`, a {'harness':..,'project':..} filter) has data elsewhere, say where it is
+    (TOKEN-251) and carry first/last_event in JSON error.details; when the filter itself matches nothing, say so."""
+    if not last:
+        named={k:v for k,v in (scope or {}).items() if v}
+        if named:return NoData('No data for this filter at all ('+', '.join(f'{k} {v}' for k,v in named.items())+').','Remove --harness/--project or check the name.',{'first_event':None,'last_event':None,'filter_matches_nothing':True})
+        return NoData()
+    return NoData(window_mod.empty_message(first,last,zone),hint or 'Pass --start/--end around the dates above, or remove filters.',{'first_event':first,'last_event':last})
+
+
+def top_header(result,window):
+    """One line naming what top ranks over: the range (UTC unless an offset was given), where it sits in the history and the zone the times below use."""
+    span=(f"{window['start'] or 'first request'} to {window['end'] or 'now'}" if window.get('start') or window.get('end') else 'all history')
+    seen=f" (data {window_mod.day(window['first_event'],ZoneInfo('UTC'))} to {window_mod.day(window['last_event'],ZoneInfo('UTC'))})" if window.get('last_event') else ''
+    return (f"Top {len(result['prompts'])} turns by {window['by']} · {span}{seen} · {window['range_timezone']}; times below in {window['display_timezone']} "
+            f"(--start/--end without an offset read as {window['range_timezone']})")
+
+
+def render_top(result,texts=None,contexts=None,window=None):
     """Compact table of ranked turns; cost is list-price, '≥' when some requests could not be priced. Stored context or preview goes on indented lines."""
     from tokenatlas import credits as credit_rates, limits, quota_share, subscriptions
     zone=ZoneInfo(DEFAULT_TIMEZONE)
@@ -215,6 +239,7 @@ def render_top(result,texts=None,contexts=None):
         command=p.get('resume') or resume_command(p['harness'],p['session'],((contexts or {}).get(key) or {}).get('cwd'))
         if command:shown.append('    resume: '+command)
     lines=[lines[0],*shown]
+    if window:lines.insert(0,top_header(result,window))
     if any(p.get('quota_share') or not p.get('cost_complete') or p.get('credits') is not None for p in result['prompts']):lines.append('legend: ≥ lower bound (some requests unpriced or the share is a floor) · ~ observed from a limit reading · ≈ estimate')
     if len(result['prompts'])<result['total_prompts']:lines.append(f"showing {len(result['prompts'])} of {result['total_prompts']} turns")
     return '\n'.join(lines)
@@ -930,19 +955,21 @@ def _main(argv=None):
                         manual=subscriptions.canonical_plan(configured.get(r['harness'])) if r['harness'] in subscriptions.MANUAL_PLAN_HARNESSES else None  # same canonical form and harness set as apply_profile; Codex reads its plan from the logs
                         r['plan_source']='observed' if r.get('plan_type') else ('manual' if manual else 'n/a' if r['harness'] in subscriptions.NO_PLAN_HARNESSES else 'none')
                         if r['plan_source']=='manual':r['plan_type']=manual
-                if not selected and not rows:raise NoData()  # meters are account-wide: with readings, an empty range still shows them
+                zone=ZoneInfo(args.timezone) if args.timezone else _usage.local_zone()  # None: the platform's rules for each date
+                first_event,last_event=_scope_bounds(everything,args.harness,args.project)
+                if not selected and not rows:raise _no_data(first_event,last_event,zone,scope={'harness':args.harness,'project':args.project})  # meters are account-wide: with readings, an empty range still shows them
                 local=frozenset(history.local_source_paths()) if (args.titles or args.activity) else frozenset()
                 titles_memo={}
                 owner={id(r):a for r,a in zip(everything,assigned)}
                 assign=lambda rs:[owner[id(r)] for r in rs]
                 with progress.step('Usage'):
-                    memo={};result=_usage.build(selected,table,rows,start,end,now,memo,assign(selected),max(1,args.threads),quota_events=events)
+                    memo={};result=_usage.build(selected,table,rows,start,end,now,memo,assign(selected),max(1,args.threads),quota_events=events,harness=args.harness)
+                    result['window'].update(timezone=window_mod.tz_label(zone),default_range=not(args.days or args.start or args.end),first_event=first_event,last_event=last_event)
                     if args.titles:
                         with progress.step('Thread titles and outcomes'):_usage.enrich_threads(result['threads'],selected,assign(selected),local,universe=(everything,assigned),memo=titles_memo)
                     if args.window:
                         scope=_select_records(everything,None,None,args.harness,args.project)
                         result['windows'],result['windows_skipped']=_usage.scoped_windows(scope,rows,table,args.window,now,assign,memo,max(1,args.threads),{r['harness'] for r in scope},(lambda view,rs:_usage.enrich_threads(view,rs,assign(rs),local,universe=(everything,assigned),memo=titles_memo)) if args.titles else None)
-                zone=ZoneInfo(args.timezone) if args.timezone else _usage.local_zone()  # None: the platform's rules for each date
                 if args.by:result['trend']=_usage.trend(selected,table,args.by,zone,memo,start,end,now)
                 if args.messages:
                     with progress.step('Messages over time'):
@@ -1114,7 +1141,8 @@ def _main(argv=None):
                     global_ranked=shared.call(prompts.top_prompts,everything,table,args.limit,args.by,assigned=assigned)
                     result=global_ranked if not filtered else prompts.top_prompts(everything,table,args.limit,args.by,keep,assigned=assigned)
                 kept=prompt_store.update(store,everything,table,history.machine,args.limit,args.by,local=history.local_source_paths(),ranked=global_ranked,assigned=assigned,revision=history.revision,history_token=history.revision_token,prices=budget.table_id(table)) if args.keep_text else None
-                if not selected:raise NoData()  # after the store refresh: the stored text follows the global ranking, not the filters
+                first_event,last_event=_scope_bounds(everything,args.harness,args.project)
+                if not selected:raise _no_data(first_event,last_event,ZoneInfo('UTC'),scope={'harness':args.harness,'project':args.project})  # after the store refresh: the stored text follows the global ranking, not the filters
                 with progress.step('Limit hits'):hits=shared.call(limits.limit_hits,everything,events,table,assigned=assigned)  # windows come from the whole history; the CLI filters then pick the hits
                 all_hits=hits
                 if filtered:hits=limits.scope_hits(hits,selected,args.harness,start,end,args.project,universe=everything,assigned=assigned)
@@ -1134,8 +1162,9 @@ def _main(argv=None):
                 shown={k:v for k,v in ctx.items() if v}
                 for key,c in live.items():
                     if key not in shown:shown[key]={'inputs':{'count':(c.get('inputs') or {}).get('count')},'activity':c.get('activity'),'outcomes':c.get('outcomes')}  # counts only: a live-read title or input is text
+                result['window']=window={'start':start.isoformat() if start else None,'end':end.isoformat() if end else None,'by':args.by,'range_timezone':'UTC','display_timezone':DEFAULT_TIMEZONE,'first_event':first_event,'last_event':last_event}
                 if not args.json:
-                    print(render_top(result,texts,shown))
+                    print(render_top(result,texts,shown,window))
                     if kept:print(f"kept text for {kept['kept']+kept['added']} prompts in {kept['path']} ({kept['added']} new, {kept['evicted']} evicted)",file=sys.stderr)
                     return 0
                 for p in result['prompts']:  # what the text view shows, as fields: stored context first, else read now from local logs (never stored, no final message)
@@ -1164,7 +1193,9 @@ def _main(argv=None):
                                   if (start is None or prompts._t(record['ts']) >= start)
                                   and (end is None or prompts._t(record['ts']) < end)]
                 selected=[everything[index] for index in selected_indices]
-                if not selected:raise NoData()
+                first_event,last_event=window_mod.event_bounds(everything)
+                if not selected:raise _no_data(first_event,last_event,ZoneInfo(args.timezone))
+                result['window'].update(timezone=args.timezone,first_event=first_event,last_event=last_event)
                 selected_assigned=[assigned[index] for index in selected_indices]
                 result['subscriptions']=subscriptions.plan_facts(selected,table,assigned=selected_assigned,no_plan_bucket=True)
                 # Bind evidence to retained collection state, not export time.
@@ -1199,7 +1230,8 @@ def _main(argv=None):
                     print(_render_plan_facts(result['subscriptions']))
                     evidence=result['token_efficiency']
                     print('\nToken efficiency (known tokens; not a measure of waste)')
-                    print(f"  Window: {evidence['window']['start']} to {evidence['window']['end']} ({args.timezone}); snapshot {evidence['window']['snapshot']}")
+                    note='' if end else ' (end = latest collection or request, not the time of this command)'
+                    print(f"  Window: {evidence['window']['start']} to {evidence['window']['end']} ({args.timezone}){note}; snapshot {evidence['window']['snapshot']}")
                     for fact in evidence['facts']:
                         print(f"  {fact['id']}: {fact['numerator']:,} / {fact['denominator']:,} tokens; complete={fact['complete']}")
                     if evidence.get('scenario'):print('  Hypothetical input reduction (overlapping populations; not predicted savings): '+str(evidence['scenario']['hypothetical_reduction']))
