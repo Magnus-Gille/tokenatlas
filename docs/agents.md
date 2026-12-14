@@ -219,10 +219,10 @@ are not guessed. Limit evidence uses `count` and `limits[]` (`limit`, `harness`,
 and `estimated_turns`.
 
 The energy fact is a proxy, not measured electricity: `mid_mwh`, `low_mwh`,
-`high_mwh`, `parts[]` (`part`, `mwh`, `share`), `unweighted_requests`, and `tiers`.
+`high_mwh`, `parts[]` (`part`, `mwh`, `share`), `unweighted_requests`, `tiers`, and (TOKEN-256) `fallback_requests`, `fallback_share`, `factor_sources` (requests per source) (harness and model names stay out of the fact; the report payload carries `factor_sources` per model). `factor_source` is `tier`, `vendor:<name>:<date>` (Gemini: Google's 0.24 Wh median prompt; GPT: OpenAI's 0.34 Wh average query) or `fallback` (factor 1.0, no published data). All of it is an estimate.
 Its formula parameters `e_in`, `e_out`, `e_cr`, and `e_cw` are the fresh-input,
 output, cache-read, and cache-write coefficients; `factor` expresses the
-uncertainty range. `m_haiku`, `m_sonnet`, and `m_opus` are tier weights;
+uncertainty range. `m_haiku`, `m_sonnet`, and `m_opus` are tier weights, `f_google` and `f_openai` the vendor-derived factors and `ref_mwh` the reference-prompt energy they are scaled against;
 `tiers` counts observed `haiku`, `sonnet`, and `opus` tiers. Other fact `params` include `retrieved`, `ambiguous`, `incomplete`, and
 `lower`. Each `price_assumptions[]` entry has `key`, `text`, and `requests`.
 
