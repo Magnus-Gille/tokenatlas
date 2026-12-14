@@ -1,15 +1,27 @@
 """Energy estimate: an order-of-magnitude proxy computed from token counts, never a measurement.
 
 The constants are the README's "Energy estimation methodology" mid estimates (mWh per 1,000 tokens); the stated uncertainty is at least a factor of
-3 in each direction. Claude tiers get a multiplier relative to the Opus-anchored constants; a model that is not a Claude tier (provider not
-anthropic, or no tier keyword) is counted with multiplier 1 and marked unweighted, so the page and the facts can state how many requests that is.
-OPEN (needs the owner's decision): there are no per-tier factors for GPT or Gemini, so those requests use the default 1.0 (Opus level) and
-likely overstate; no factor is invented here. Reasoning tokens are a subset of output (as in pricing) and are not counted again.
+3 in each direction. Every request gets a multiplier relative to the Opus-anchored constants and a `factor_source`:
+  'tier'                          Claude haiku / sonnet / opus (project order-of-magnitude multipliers).
+  'vendor:google:2025-08-21'      a Gemini model (provider google): Google's published median Gemini Apps text prompt, 0.24 Wh (comprehensive boundary).
+  'vendor:openai:2025-06-10'      an OpenAI GPT model: OpenAI's published average ChatGPT query, 0.34 Wh (Sam Altman, "The Gentle Singularity").
+  'fallback'                      any other model: factor 1.0 (the Opus level), which likely overstates; no factor is invented.
+A vendor figure is per prompt, the framework is per 1,000 tokens, and neither vendor states the prompt's token count. So the figure is converted to a
+factor RELATIVE to the Opus anchor: factor = vendor Wh per prompt / Opus-anchored energy of a reference prompt (REFERENCE_PROMPT, an assumption of this
+project, not a vendor number). Tiers stay comparable and the token mix of each real request still sets its size. A different reference prompt rescales
+the factor inversely, which sits inside the stated factor-3 uncertainty. Reasoning tokens are a subset of output (as in pricing) and are not counted again.
 """
 import math
 
 PER_1K = dict(fresh_input=390, output=1400, cache_read=15, cache_write=490)  # mWh per 1,000 tokens
 TIERS = dict(haiku=0.3, sonnet=0.6, opus=1.0)
+REFERENCE_PROMPT = dict(fresh_input=500, output=400)  # assumed token mix of the vendors' "typical prompt" (neither vendor states one)
+REFERENCE_MWH = sum(n / 1000 * PER_1K[k] for k, n in REFERENCE_PROMPT.items())  # Opus-anchored energy of that prompt: 755 mWh
+VENDORS = {  # provider -> (model keyword, source id, published mWh per prompt)
+    'google': ('gemini', 'vendor:google:2025-08-21', 240),
+    'openai': ('gpt', 'vendor:openai:2025-06-10', 340),
+}
+VENDOR_FACTORS = {p: round(v[2] / REFERENCE_MWH, 2) for p, v in VENDORS.items()}  # google 0.32, openai 0.45
 UNCERTAINTY = 3  # low = mid / 3, high = mid x 3
 UNITS = ((1e9, 'MWh'), (1e6, 'kWh'), (1e3, 'Wh'), (1, 'mWh'))  # in mWh
 
@@ -20,10 +32,20 @@ def tier(provider, model):
     return next((k for k in TIERS if k in m), None) if (provider or '').lower() == 'anthropic' else None
 
 
+def factor(provider, model):
+    """(multiplier, factor_source): 'tier', a 'vendor:<name>:<date>' id, or 'fallback' (1.0, the Opus level, for a model with no published data)."""
+    if tier(provider, model):
+        return TIERS[tier(provider, model)], 'tier'
+    p, m = (provider or '').lower(), (model or '').lower()
+    if p in VENDORS and VENDORS[p][0] in m:
+        return VENDOR_FACTORS[p], VENDORS[p][1]
+    return 1.0, 'fallback'
+
+
 def multiplier(provider, model):
-    """(multiplier, weighted): the tier's multiplier, or (1.0, False) for a model that is not a Claude tier."""
-    t = tier(provider, model)
-    return (TIERS[t], True) if t else (1.0, False)
+    """(multiplier, weighted): weighted is False only for the fallback (factor 1.0, no tier and no published vendor figure)."""
+    mult, source = factor(provider, model)
+    return mult, source != 'fallback'
 
 
 def parts(tokens, mult=1.0):

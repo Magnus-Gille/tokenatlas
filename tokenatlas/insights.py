@@ -449,15 +449,17 @@ def _subagents(priced, total, k, scope):
 def _energy(inside):
     """Mid estimate over every request in scope (priced or not: energy needs no price), summed per token class with the model multiplier, plus
     the uncertainty range and the requests counted unweighted. The rows carry no price result, so no pricing assumption is attached."""
-    by, unweighted, tiers = dict.fromkeys(energy.PER_1K, 0.0), 0, {}
+    by, unweighted, tiers, sources = dict.fromkeys(energy.PER_1K, 0.0), 0, {}, {}
     for r in inside:
-        mult, weighted = energy.multiplier(r.get('provider'), r.get('model'))
+        mult, src = energy.factor(r.get('provider'), r.get('model'))
+        weighted = src != 'fallback'
+        sources[src] = sources.get(src, 0) + 1  # source ids are public; harness and model names stay out of the fact
         for k, v in energy.parts(r.get('tokens') or {}, mult).items():
             by[k] += v
-        if weighted:
+        if src == 'tier':
             t = energy.tier(r.get('provider'), r.get('model'))
             tiers[t] = tiers.get(t, 0) + 1
-        else:
+        elif not weighted:
             unweighted += 1
     mid = sum(by.values())
     if not inside:
@@ -465,10 +467,12 @@ def _energy(inside):
     low, high = energy.bounds(mid)
     e, m = energy.PER_1K, energy.TIERS
     return [_fact('energy', dict(mid_mwh=mid, low_mwh=low, high_mwh=high, parts=[dict(part=p, mwh=by[p], share=by[p] / mid if mid else 0.0) for p in ('fresh_input', 'cache_write', 'cache_read', 'output')],
-                                 requests=len(inside), unweighted_requests=unweighted, tiers=dict(sorted(tiers.items()))),
-                  'ins_energy_c', ('ins_a_energy_proxy', 'ins_a_energy_constants', 'ins_a_energy_range', 'ins_a_energy_unweighted', 'ins_a_energy_reasoning'),
+                                 requests=len(inside), unweighted_requests=unweighted, fallback_requests=unweighted, fallback_share=unweighted / len(inside), tiers=dict(sorted(tiers.items())),
+                                 factor_sources=dict(sorted(sources.items()))),
+                  'ins_energy_c', ('ins_a_energy_proxy', 'ins_a_energy_constants', 'ins_a_energy_range', 'ins_a_energy_unweighted', 'ins_a_energy_vendor', 'ins_a_energy_reasoning'),
                   used=[(r, {'assumptions': []}, None, {}) for r in inside], e_in=e['fresh_input'], e_out=e['output'], e_cr=e['cache_read'], e_cw=e['cache_write'],
-                  m_haiku=m['haiku'], m_sonnet=m['sonnet'], m_opus=m['opus'], factor=energy.UNCERTAINTY, unweighted=unweighted)]
+                  m_haiku=m['haiku'], m_sonnet=m['sonnet'], m_opus=m['opus'], factor=energy.UNCERTAINTY, unweighted=unweighted,
+                  f_google=energy.VENDOR_FACTORS['google'], f_openai=energy.VENDOR_FACTORS['openai'], ref_mwh=energy.REFERENCE_MWH)]
 
 
 def _credits(inside, ctable, name):
@@ -689,10 +693,11 @@ def _lines(f):
     if i == 'energy':
         parts = {'fresh_input': 'input (uncached)', 'cache_write': 'cache write', 'cache_read': 'cache read', 'output': 'output'}
         share = f"{100 * v['unweighted_requests'] / v['requests']:.0f}%" if v['requests'] else '0%'
-        return [f"mid estimate (order of magnitude, not a measurement): {lb}{energy.fmt(v['mid_mwh'])}; {share} of requests ({v['unweighted_requests']:,} of {v['requests']:,}) use the default Opus-level factor, not a model-specific one",
+        return [f"mid estimate (order of magnitude, not a measurement): {lb}{energy.fmt(v['mid_mwh'])}; {share} of requests ({v['unweighted_requests']:,} of {v['requests']:,}) use the fallback factor 1.0 (Opus level, no tier and no published vendor figure)",
                 f"range (mid / {energy.UNCERTAINTY} to mid x {energy.UNCERTAINTY}): {lb}{energy.fmt(v['low_mwh'])} to {lb}{energy.fmt(v['high_mwh'])}"] + \
                [f"{parts[p['part']]}: {_pct(p['share'])} of the mid estimate" for p in v['parts']] + \
-               [f"requests: {v['requests']:,}; without a model factor (non-Claude or no tier name, counted at the default factor 1.0): {v['unweighted_requests']:,}"]
+               [f"requests: {v['requests']:,}; fallback factor 1.0 (no Claude tier and no published vendor figure): {v['fallback_requests']:,}",
+                "factor sources (requests): " + ', '.join(f"{k} {n:,}" for k, n in v['factor_sources'].items()) + "; all are estimates, not measurements"]
     if i == 'credits':
         out = [f"{m['name']}: {'≥ ' if lb else '≈ '}{credit_rates.fmt(m['credits'])} credits, {_rq(m['requests'])}" for m in v['models']]
         if v['other']:

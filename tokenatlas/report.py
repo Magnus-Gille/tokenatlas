@@ -659,13 +659,14 @@ def build_report(records, source_status, timezone_name='Europe/Stockholm', redac
                     ],
                 }
             cache_windows.append(dict(id=wid, **found))
-    # the page's energy card (filter-following) sums tokens x per-class constant x a multiplier per (provider, model); only Claude tiers have one
-    # (the rest is unweighted, multiplier 1), keyed by the provider and model names as the rows carry them (after redaction)
-    weights = {}
+    # the page's energy card (filter-following) sums tokens x per-class constant x a multiplier per (provider, model); Claude tiers and models with a published
+    # vendor figure have one (the rest is the fallback, multiplier 1), keyed by the provider and model names as the rows carry them (after redaction)
+    weights, factor_sources = {}, {}
     for record, row in zip(records, rows):
-        mult, weighted = energy.multiplier(record.get('provider'), record.get('model'))
-        if weighted:
+        mult, src = energy.factor(record.get('provider'), record.get('model'))
+        if src != 'fallback':
             weights.setdefault(row['provider'], {})[row['model']] = mult
+            factor_sources.setdefault(row['provider'], {})[row['model']] = src
     usage = _usage_payload(records, rows, assigned, shown, prompt_texts, prompt_context, redact, profile, table)
     # Shared reports deliberately omit work context; the client summary uses
     # fixed labels and aggregate row associations only.
@@ -734,7 +735,8 @@ def build_report(records, source_status, timezone_name='Europe/Stockholm', redac
                   timezone=timezone_name, lang=lang, privacy='redacted' if redact else 'local',
                   prices_retrieved=table.get('retrieved_on'),
                   columns=encode_columns(rows), coverage=coverage, analytics_metadata=analytics_metadata,
-                  energy=dict(per_1k=energy.PER_1K, uncertainty=energy.UNCERTAINTY, tier_multipliers=energy.TIERS, multipliers=weights),
+                  energy=dict(per_1k=energy.PER_1K, uncertainty=energy.UNCERTAINTY, tier_multipliers=energy.TIERS, multipliers=weights, factor_sources=factor_sources,
+                              vendor_factors=energy.VENDOR_FACTORS, reference_mwh=energy.REFERENCE_MWH),
                   insights=dict(days=INSIGHT_DAYS, big_turn=insights.BIG_TURN, windows=windows,
                                 plans=plan_facts.get('plans', []), plan_note=plan_facts.get('note')),
                   cache_spend=dict(days=INSIGHT_DAYS, windows=cache_windows),
