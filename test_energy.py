@@ -74,6 +74,13 @@ class VendorFigures(unittest.TestCase):
         self.assertEqual(energy.REFERENCE_MWH, 755)  # 500/1000 x 390 + 400/1000 x 1400 = 195 + 560
         self.assertEqual(energy.VENDOR_FACTORS, dict(google=0.32, openai=0.45))  # 240/755 = 0.318, 340/755 = 0.450
 
+    def test_pi_codex_alias_matches_codex_and_open_weights_do_not(self):
+        vendor = (0.45, 'vendor:openai:2025-06-10')
+        for provider, model in (('openai-codex', 'gpt-5.5'), ('openai', 'gpt-5.5'), ('OpenAI-Codex', 'GPT-5.6-luna'), ('openai-codex', 'openai/gpt-5')):
+            self.assertEqual(energy.factor(provider, model), vendor, (provider, model))
+        for provider, model in (('openai', 'gpt-oss-120b'), ('openai-codex', 'gpt-oss-20b'), ('openai', 'openai/gpt-oss-120b'), ('openai-codex', 'o3'), ('openai', 'codex-mini-latest')):
+            self.assertEqual(energy.factor(provider, model), (1.0, 'fallback'), (provider, model))
+
     def test_factor_sources(self):
         for provider, model, mult, src in (('google', 'gemini-2.5-pro', 0.32, 'vendor:google:2025-08-21'), ('openai', 'gpt-5-codex', 0.45, 'vendor:openai:2025-06-10'),
                                            ('anthropic', 'claude-opus-4-8', 1.0, 'tier'), ('anthropic', 'claude-haiku-4-5', 0.3, 'tier'),

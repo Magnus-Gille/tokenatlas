@@ -26,27 +26,29 @@ def _usd_of(cost, node):
     if isinstance(cost, dict):
         if not cost:
             return True, None
-        if 'USD' in cost and _num(cost['USD']):
+        if 'USD' in cost and (_num(cost['USD']) or cost['USD'] is None):
             return True, cost['USD']
     return False, None
 
 
-def add_aliases(data):
+# Keys whose value is a map that is not money even though it is named `cost` (overhead `excluded.cost`: exclusion-reason counts).
+NOT_MONEY_PARENTS = frozenset({'excluded'})
+
+
+def add_aliases(data, parent=None):
     """A copy of `data` with the convention's new keys next to the old ones. Never alters or removes an existing key."""
     if isinstance(data, list):
-        return [add_aliases(v) for v in data]
+        return [add_aliases(v, parent) for v in data]
     if not isinstance(data, dict):
         return data
-    out = {k: add_aliases(v) for k, v in data.items()}
-    if 'cost' in data and 'cost_usd' not in data:
+    out = {k: add_aliases(v, k) for k, v in data.items()}
+    if 'cost' in data and 'cost_usd' not in data and parent not in NOT_MONEY_PARENTS:
         found, value = _usd_of(data['cost'], data)
         if found:
             out['cost_usd'] = value
-    if 'penalty_cost_usd' in data and 'cost_usd' not in data:
-        out['cost_usd'] = data['penalty_cost_usd']
     for key, value in data.items():
-        if (key == 'mwh' or key.endswith('_mwh')) and _num(value):
-            out.setdefault(key[:-3] + 'wh', value / 1000)
+        if (key == 'mwh' or key.endswith('_mwh')) and (_num(value) or value is None):
+            out.setdefault(key[:-3] + 'wh', None if value is None else value / 1000)
         if key in RENAMES:
             new, factor = RENAMES[key]
             out.setdefault(new, None if value is None else value * factor)

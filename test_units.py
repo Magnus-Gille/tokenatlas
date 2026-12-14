@@ -28,14 +28,24 @@ class UnitsTests(unittest.TestCase):
         self.assertNotIn('cost_usd', units.add_aliases({'cost': 3.0, 'currency': 'EUR'}))
         self.assertEqual(units.add_aliases({'cost': 3.0, 'cost_usd': 9.0})['cost_usd'], 9.0)
 
-    def test_penalty_cost_usd_has_cost_usd(self):
-        self.assertEqual(units.add_aliases({'penalty_cost_usd': 4.0})['cost_usd'], 4.0)
+    def test_penalty_cost_usd_is_not_the_cost(self):
+        self.assertNotIn('cost_usd', units.add_aliases({'penalty_cost_usd': 4.0}))
+        self.assertEqual(units.add_aliases({'cost': 1.0, 'penalty_cost_usd': 4.0})['cost_usd'], 1.0)
+
+    def test_null_usd_in_map_is_null_cost_usd(self):
+        self.assertIsNone(units.add_aliases({'cost': {'USD': None}})['cost_usd'])
+
+    def test_excluded_cost_reason_counts_are_not_money(self):
+        out = units.add_aliases({'excluded': {'cost': {'USD': 3, 'other': 1}, 'requests': 2}})
+        self.assertNotIn('cost_usd', out['excluded'])
+        self.assertEqual(out['excluded']['cost'], {'USD': 3, 'other': 1})
 
     def test_mwh_has_wh_twin(self):
         out = units.add_aliases({'mid_mwh': 2500, 'parts': [{'mwh': 10, 'share': 0.1}], 'low_mwh': None})
         self.assertEqual(out['mid_wh'], 2.5)
         self.assertEqual(out['parts'][0]['wh'], 0.01)
-        self.assertNotIn('low_wh', out)
+        self.assertIn('low_wh', out)
+        self.assertIsNone(out['low_wh'])
 
     def test_age_seconds_twins(self):
         self.assertEqual(units.add_aliases({'last_snapshot_age': 90})['last_snapshot_age_s'], 90)

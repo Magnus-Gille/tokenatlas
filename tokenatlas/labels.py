@@ -119,8 +119,8 @@ PATTERNS = {
         (r'^harnesses\..+$', 'estimate'),  # fixed_per_1k_output.value under output_lower_bound is really an upper bound; there is no such label, so it stays an estimate
     ],
     'insights': [  # the facts keep their own `provenance`; the labels follow it (see _insights_fact)
-        (r'(?:^|\.|\])(?:e_in|e_out|e_cr|e_cw|factor|m_haiku|m_sonnet|m_opus|low_mwh|mid_mwh|high_mwh|mwh|low_wh|mid_wh|high_wh|wh|tiers\.[a-z]+)$', 'estimate'),
-        (r'(?:^|\.|\])(?:requests|[a-z_]*_requests|tokens|tokens\.[a-z_]+|missing\.[a-z_]+|known_tokens|known_input|observations|priced|unpriced|turns|ambiguous|incomplete|lower|unweighted|directory_count|synthetic_excluded|derived_requests|rolled_up_requests|unlinked_requests|numerator|denominator|top_n|threshold|contributor_limit|context_threshold|schema_version|big_turn)$', 'logged'),
+        (r'(?:^|\.|\])(?:e_in|e_out|e_cr|e_cw|factor|m_haiku|m_sonnet|m_opus|low_mwh|mid_mwh|high_mwh|mwh|low_wh|mid_wh|high_wh|wh|f_google|f_openai|ref_mwh|tiers\.[a-z]+)$', 'estimate'),
+        (r'(?:^|\.|\])(?:requests|[a-z_]*_requests|tokens|tokens\.[a-z_]+|factor_sources\..+|missing\.[a-z_]+|known_tokens|known_input|observations|priced|unpriced|turns|ambiguous|incomplete|lower|unweighted|directory_count|synthetic_excluded|derived_requests|rolled_up_requests|unlinked_requests|numerator|denominator|top_n|threshold|contributor_limit|context_threshold|schema_version|big_turn)$', 'logged'),
         (r'.+', 'derived'),  # deliberate default: any other insights number is computed from logged inputs
     ],
 }

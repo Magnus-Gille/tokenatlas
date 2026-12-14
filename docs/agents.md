@@ -80,7 +80,6 @@ Deprecated aliases, kept for at least this release (no value changes; removal ne
 | Deprecated | Use |
 | --- | --- |
 | `cost` (float in `usage`, `top`, `activity`, `insights`; `{"USD": x}` map in `session`, `rate`, `overhead`) | `cost_usd` |
-| `penalty_cost_usd` (`cache`) | `cost_usd` |
 | `mid_mwh`, `low_mwh`, `high_mwh`, `parts[].mwh` (milli-watt-hours) | `mid_wh`, `low_wh`, `high_wh`, `parts[].wh` |
 | `doctor.last_snapshot_age` (seconds) | `last_snapshot_age_s` |
 | `show.age_seconds` | `age_s` |

@@ -4,7 +4,11 @@ The constants are the README's "Energy estimation methodology" mid estimates (mW
 3 in each direction. Every request gets a multiplier relative to the Opus-anchored constants and a `factor_source`:
   'tier'                          Claude haiku / sonnet / opus (project order-of-magnitude multipliers).
   'vendor:google:2025-08-21'      a Gemini model (provider google): Google's published median Gemini Apps text prompt, 0.24 Wh (comprehensive boundary).
-  'vendor:openai:2025-06-10'      an OpenAI GPT model: OpenAI's published average ChatGPT query, 0.34 Wh (Sam Altman, "The Gentle Singularity").
+  'vendor:openai:2025-06-10'      an OpenAI GPT model: OpenAI's published average ChatGPT query, 0.34 Wh (Sam Altman, "The Gentle Singularity": a blog
+                                  statement with no methodology and no stated boundary). The provider goes through credits.json `provider_aliases`
+                                  (Pi's `openai-codex` counts as `openai`, like Codex). Only model names starting `gpt-` (after an optional `vendor/`)
+                                  match; open-weights `gpt-oss*` is excluded, and the o-series / codex-mini names are not (the alias map does not
+                                  treat them as ChatGPT models), so they stay on the fallback.
   'fallback'                      any other model: factor 1.0 (the Opus level), which likely overstates; no factor is invented.
 A vendor figure is per prompt, the framework is per 1,000 tokens, and neither vendor states the prompt's token count. So the figure is converted to a
 factor RELATIVE to the Opus anchor: factor = vendor Wh per prompt / Opus-anchored energy of a reference prompt (REFERENCE_PROMPT, an assumption of this
@@ -12,6 +16,8 @@ project, not a vendor number). Tiers stay comparable and the token mix of each r
 the factor inversely, which sits inside the stated factor-3 uncertainty. Reasoning tokens are a subset of output (as in pricing) and are not counted again.
 """
 import math
+
+from . import credits
 
 PER_1K = dict(fresh_input=390, output=1400, cache_read=15, cache_write=490)  # mWh per 1,000 tokens
 TIERS = dict(haiku=0.3, sonnet=0.6, opus=1.0)
@@ -37,9 +43,18 @@ def factor(provider, model):
     if tier(provider, model):
         return TIERS[tier(provider, model)], 'tier'
     p, m = (provider or '').lower(), (model or '').lower()
-    if p in VENDORS and VENDORS[p][0] in m:
+    p = (credits.packaged().get('provider_aliases') or {}).get(p, p)
+    if p in VENDORS and _is_vendor_model(p, m):
         return VENDOR_FACTORS[p], VENDORS[p][1]
     return 1.0, 'fallback'
+
+
+def _is_vendor_model(p, m):
+    """Gemini: the name contains 'gemini'. OpenAI: the name (after an optional 'vendor/' prefix) starts 'gpt-' and is not open-weights gpt-oss."""
+    if p == 'openai':
+        name = m.rsplit('/', 1)[-1]
+        return name.startswith('gpt-') and not name.startswith('gpt-oss')
+    return VENDORS[p][0] in m
 
 
 def multiplier(provider, model):
