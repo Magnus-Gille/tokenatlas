@@ -29,7 +29,7 @@ function edited(html, change) {
     }
     return {context, page, errors};
   };
-  const lines = async page => ({answer: norm(await page.locator('#answer-coverage').innerText()), energy: norm(await page.locator('#energy-coverage').innerText())});
+  const lines = async page => (await page.evaluate(() => { const d = document.getElementById('energy-more'); if (d) d.open = true; }), {answer: norm(await page.locator('#answer-coverage').innerText()), energy: norm(await page.locator('#energy-coverage').innerText())});
   const files = process.argv.slice(2).filter(Boolean);
   assert.ok(files.length, 'usage: report.html [more reports]');
   for (const file of files) {

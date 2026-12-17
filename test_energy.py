@@ -108,6 +108,10 @@ class VendorFigures(unittest.TestCase):
                 self.assertIn('2025-06-10', TEXTS[lang][key])
             self.assertIn('nrg_src', TEXTS[lang])
         self.assertIn('energy-sources', TEMPLATE)
+        # TOKEN-258: the long explanation sits in a collapsed disclosure; the headline, range and one-line caveat stay visible.
+        self.assertRegex(TEMPLATE, r'<details class="energy-more" id="energy-more"><summary data-t="nrg_more">')
+        self.assertLess(TEMPLATE.index('id="energy-range"'), TEMPLATE.index('id="energy-more"'))
+        self.assertLess(TEMPLATE.index('id="energy-more"'), TEMPLATE.index('id="energy-split"'))
 
     def test_payload_has_vendor_factors_and_sources(self):
         rows = [ob('a', model='gemini-2.5-pro', provider='google', fresh=1000), ob('b', model='claude-sonnet-4-6', fresh=1000, **CLAUDE)]
