@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file. The project fol
 
 ## [Unreleased]
 
+### Changed
+
+- Report on phones (TOKEN-257): the "Usage over time" chart is drawn at the real screen width (taller, 12.5 px axis labels, no empty gap above it) and is redrawn when the window is resized; the long sections (costliest turns, cost facts, energy, sessions, coverage and the rest) start collapsed behind a header toggle on screens up to 640 px wide, which cuts the demo report's phone scroll from about 27,000 px to about 11,700 px. Linking to a section (`#sessions`) opens it. Desktop and print are unchanged.
+
 ## [1.36.0] - 2026-12-14
 
 ### Added

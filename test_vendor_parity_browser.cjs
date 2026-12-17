@@ -130,6 +130,12 @@ async function checkPrivate(browser, file) {
     // 1. Activity section visible with KPIs, chart, and ranked tables
     assert.equal(await page.locator('#activity-section').isVisible(), true, 'activity section should be visible');
     assert.equal(await page.locator('#activity-kpis .act-kpi').count(), 4, '4 activity KPI cards');
+    if (label === 'mobile') {
+      // On phones the section starts collapsed behind its header toggle.
+      assert.equal(await page.locator('#activity-section.sec-collapsed').count(), 1, 'activity section starts collapsed on mobile');
+      await page.locator('#activity-section .sec-toggle').click();
+      assert.equal(await page.locator('#activity-section.sec-collapsed').count(), 0, 'toggle expands the activity section');
+    }
     const actText = await page.locator('#activity-section').innerText();
     assert.match(actText, /munin/);
     assert.match(actText, /ship-it/);
