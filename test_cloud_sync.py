@@ -654,6 +654,31 @@ class CloudSyncTest(unittest.TestCase):
         doctor = run("doctor", "--json")
         self.assertIn("recognizable-session-id", doctor.stdout)
 
+    def test_collect_runs_sync_cloud_when_configured_and_tolerates_unreachable(self):
+        self.serve()
+        env = {**os.environ, "HOME": str(self.tmp), "XDG_STATE_HOME": str(self.tmp / "s"), "TOKENATLAS_NO_BROWSER": "1"}
+        run = lambda *a: subprocess.run([sys.executable, "-m", "tokenatlas", "--db", str(self.db), *a], capture_output=True, text=True, env=env,
+                                        cwd=Path(__file__).parent)
+        out = run("collect", "--no-report", "--json")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        steps = {s["name"]: s for s in json.loads(out.stdout)["steps"]}
+        self.assertIn("sync-cloud", steps)
+        self.assertTrue(steps["sync-cloud"]["ok"])
+        self.assertGreater(cloud_sync.status(self.db)["events"], 0)
+
+        # --no-cloud skips it
+        out_no = run("collect", "--no-report", "--no-cloud", "--json")
+        self.assertEqual(out_no.returncode, 0, out_no.stderr)
+        self.assertNotIn("sync-cloud", {s["name"] for s in json.loads(out_no.stdout)["steps"]})
+
+        # Unreachable cloud service is reported without failing local collect
+        env["TOKENATLAS_CLOUD_PULL_URL"] = "http://127.0.0.1:1/v1/events"
+        out_down = subprocess.run([sys.executable, "-m", "tokenatlas", "--db", str(self.db), "collect", "--no-report", "--json"],
+                                  capture_output=True, text=True, env=env, cwd=Path(__file__).parent)
+        self.assertEqual(out_down.returncode, 0, out_down.stderr)
+        steps_down = {s["name"]: s for s in json.loads(out_down.stdout)["steps"]}
+        self.assertEqual(steps_down["sync-cloud"].get("skipped"), "unreachable")
+
 
 class SessionGapTest(unittest.TestCase):
     def setUp(self):

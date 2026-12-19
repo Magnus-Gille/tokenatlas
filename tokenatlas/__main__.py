@@ -647,6 +647,8 @@ def _main(argv=None):
     collect.add_argument('--remote-sync',type=Path,help='Remote sync script; default the packaged one, or $TOKENATLAS_REMOTE_SYNC.')
     collect.add_argument('--sync-timeout',type=int,default=600,help='Seconds for the whole remote sync before its process group is killed (default 600).')
     collect.add_argument('--no-report',action='store_true',help='Do not build the report.')
+    collect.add_argument('--cloud',action='store_true',default=None,help='Also pull cloud-session usage (sync-cloud). Enabled automatically when cloud env vars are set.')
+    collect.add_argument('--no-cloud',dest='cloud',action='store_false',help='Skip cloud-session pull even when cloud env vars are set.')
     collect.add_argument('--lang',choices=('auto','sv','en'),default='auto',help='Report language.')
     schedule=commands.add_parser('schedule',help='Install, inspect or remove the platform scheduler for collect.')
     schedule.add_argument('--every',default='30m',metavar='DURATION',help='Run interval, for example 30m, 1h or 1d (default 30m).')
