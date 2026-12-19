@@ -48,9 +48,16 @@ def _valid_name(value: object) -> str | None:
     return value if value and len(value) <= 120 and all(ch.isprintable() and ch not in "\x7f" for ch in value) else None
 
 
+def _valid_project_ref(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    return value if value and len(value) <= 512 and all(ch.isprintable() and ch not in "\x7f" for ch in value) else None
+
+
 def _clean(data: object) -> dict:
     if not isinstance(data, dict):
-        return {"plans": {}, "plan_prices": {}, "credits": {}, "local_providers": []}
+        return {"plans": {}, "plan_prices": {}, "credits": {}, "local_providers": [], "project_aliases": {}}
     plans = data.get("plans") if isinstance(data.get("plans"), dict) else {}
     local = data.get("local_providers") if isinstance(data.get("local_providers"), list) else []
     plans = {h: _valid_name(v) for h, v in plans.items() if h in ("claude", "codex", "antigravity") and _valid_name(v)}
@@ -60,7 +67,13 @@ def _clean(data: object) -> dict:
     credits = data.get("credits") if isinstance(data.get("credits"), dict) else {}
     credits = {h: {"balance": float(v["balance"]), "entered_at": v["entered_at"]} for h, v in credits.items()
                if h == "codex" and isinstance(v, dict) and valid_balance(v.get("balance")) and _aware_iso(v.get("entered_at"))}
-    return {"plans": plans, "plan_prices": prices, "credits": credits, "local_providers": local}
+    raw_aliases = data.get("project_aliases") if isinstance(data.get("project_aliases"), dict) else {}
+    project_aliases = {}
+    for k, v in raw_aliases.items():
+        ks, vs = _valid_project_ref(k), _valid_project_ref(v)
+        if ks and vs and ks != vs:
+            project_aliases[ks] = vs
+    return {"plans": plans, "plan_prices": prices, "credits": credits, "local_providers": local, "project_aliases": project_aliases}
 
 
 def _aware_iso(value: object) -> bool:

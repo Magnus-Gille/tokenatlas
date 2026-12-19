@@ -376,7 +376,7 @@ class Resolver:
         return self.labels.get(pid, fallback)
 
 
-def apply(records, roots, homes=None):
+def apply(records, roots, homes=None, project_aliases=None):
     """Resolve every record's project in place: `project_id` and `project_label` become the project's, `project_path` keeps the
     directory id it was saved with and `project_sub` names the worktree, subdirectory or bucket member (None at a project's root).
     Returns the Resolver (its `aliases` map a directory or label to the project id, for --project)."""
@@ -386,6 +386,35 @@ def apply(records, roots, homes=None):
     for pair in pairs:
         pid, label, second = resolver.resolve(*pair)
         resolved[pair] = (pid, resolver.label(pid, label), second)
+    if project_aliases:
+        known_targets = {}
+        for (_, raw), (pid, label, _) in resolved.items():
+            if pid is None:
+                continue
+            known_targets.setdefault(pid, (pid, label))
+            if isinstance(raw, str):
+                known_targets.setdefault(raw, (pid, label))
+            if isinstance(label, str):
+                known_targets.setdefault(label, (pid, label))
+        def _follow(key):
+            cur, seen = key, {key}
+            while cur in project_aliases and project_aliases[cur] not in seen:
+                cur = project_aliases[cur]
+                seen.add(cur)
+            return cur
+        for pair, (pid, label, second) in list(resolved.items()):
+            raw = pair[1]
+            target = None
+            for cand in (raw, pid, label):
+                if isinstance(cand, str) and cand in project_aliases:
+                    target = _follow(cand)
+                    break
+            if target is not None:
+                if target in known_targets:
+                    t_pid, t_label = known_targets[target]
+                else:
+                    t_pid, t_label = target, (_name(target) if ('/' in target or '\\' in target) else target)
+                resolved[pair] = (t_pid, t_label, second)
     for r in records:
         if 'project_path' in r:
             continue  # already resolved
