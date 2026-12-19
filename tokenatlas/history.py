@@ -828,6 +828,7 @@ class History:
                           coverage_complete=False, errors=[])
             expects_file = harness == 'opencode'
             dirty = False
+            skipped_on_change = False
             zstd_state = dict(decoder=None, error=None, skipped=0)
             def walk_error(exc):
                 result['read_errors'] += 1
@@ -962,6 +963,7 @@ class History:
                     if changed:
                         result['changed_during_read'] += 1
                         if not is_sqlite:
+                            skipped_on_change = True
                             continue
                     known = c.execute('SELECT 1 FROM files WHERE harness=? AND path=?', (harness, str(path))).fetchone()
                     file_id = self._file_id(c, harness, str(path))
@@ -1001,7 +1003,7 @@ class History:
             if zstd_state['error']:
                 result['errors'].append(f"{zstd_state['skipped']} compressed Codex rollout(s) could not be read: {zstd_state['error']}")
             if result['status'] == 'ok':
-                if any(result[k] for k in ('malformed_lines','partial_lines','unparsed_usage_lines','schema_errors','stale_parser','read_errors','changed_during_read')):
+                if skipped_on_change or any(result[k] for k in ('malformed_lines','partial_lines','unparsed_usage_lines','schema_errors','stale_parser','read_errors')):
                     result['status'] = 'partial'
                 else:
                     result['last_success'] = utcnow()
