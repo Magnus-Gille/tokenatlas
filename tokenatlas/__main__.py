@@ -698,6 +698,14 @@ def _main(argv=None):
     forget=quota.add_parser('forget',help='Delete readings and budgets (all, or one harness and/or window).')
     forget.add_argument('--harness',choices=('claude','codex'))
     forget.add_argument('--window',choices=('5h','7d'))
+    qsnap=quota.add_parser('snapshot',help='Record a Claude 5h/7d quota snapshot into claude-quota.jsonl without needing an interactive CLI statusline.')
+    qsnap.add_argument('--harness',choices=('claude',),default='claude')
+    qsnap.add_argument('--5h',dest='pct_5h',help='5-hour used percentage, e.g. 7 or 7%%.')
+    qsnap.add_argument('--7d',dest='pct_7d',help='7-day used percentage, e.g. 59 or 59%%.')
+    qsnap.add_argument('--resets-5h',help='When the 5-hour window resets (ISO or YYYY-MM-DD HH:MM).')
+    qsnap.add_argument('--resets-7d',help='When the 7-day window resets (ISO or YYYY-MM-DD HH:MM).')
+    qsnap.add_argument('--session',help='Optional Claude session id to associate with the snapshot.')
+    qsnap.add_argument('--at',help='Observation timestamp (ISO; default now).')
     plan=commands.add_parser('plan',help='Set the plan label used for report summaries; no provider account data is read.')
     plan_sub=plan.add_subparsers(dest='plan_action',required=True)
     plan_set=plan_sub.add_parser('set',help='Set a manually known plan label.')
@@ -877,6 +885,27 @@ def _main(argv=None):
             from tokenatlas import overhead as _overhead
             return _overhead.run(args)
         if args.command=='quota':
+            if args.quota=='snapshot':
+                from tokenatlas import budget as _budget
+                if args.pct_5h is None and args.pct_7d is None:
+                    raise ValueError('provide at least one of --5h or --7d')
+                now=_budget.parse_time(args.at,'--at') if args.at else datetime.now(timezone.utc)
+                limits_payload={}
+                for key,raw_pct,raw_reset in (('five_hour',args.pct_5h,args.resets_5h),('seven_day',args.pct_7d,args.resets_7d)):
+                    if raw_pct is None and raw_reset is None:continue
+                    if raw_pct is None:raise ValueError(f'--resets-{ "5h" if key=="five_hour" else "7d" } requires --{ "5h" if key=="five_hour" else "7d" }')
+                    pct=round(_budget.parse_used(raw_pct,allow_zero=True)*100.0,6)
+                    entry={'used_percentage':pct}
+                    if raw_reset is not None:
+                        entry['resets_at']=_budget.parse_time(raw_reset,'--resets-'+('5h' if key=='five_hour' else '7d')).timestamp()
+                    limits_payload[key]=entry
+                payload={'rate_limits':limits_payload}
+                if args.session:payload['session_id']=args.session
+                recorded=statusline.record_quota(payload,args.db.expanduser(),now)
+                out={'recorded':recorded,'path':str(statusline.quota_path(args.db.expanduser())),'rate_limits':statusline.quota_values(payload)}
+                if args.json:emit('quota',out)
+                else:print(f"{'recorded' if recorded else 'unchanged'}: {out['path']}")
+                return 0
             if args.quota=='history':
                 from tokenatlas import quota_history as _quota_history, usage as _usage
                 if not args.db.expanduser().is_file():raise NotFound('history database does not exist; run refresh first')
