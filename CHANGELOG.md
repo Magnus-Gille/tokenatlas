@@ -4,6 +4,19 @@ All notable changes to this project are documented in this file. The project fol
 
 ## [Unreleased]
 
+## [1.38.0] - 2026-12-19
+
+### Added
+
+- `tokenatlas collect` runs `sync-cloud` automatically when `TOKENATLAS_CLOUD_URL`/`TOKENATLAS_CLOUD_PULL_URL` and `TOKENATLAS_CLOUD_READ_TOKEN` are set (opt out with `--no-cloud`, force with `--cloud`; unreachable cloud services warn without failing local collection), and `tokenatlas schedule` forwards cloud sync env vars (TOKEN-266).
+- `tokenatlas profile project-alias add|remove|show` and `project_aliases` in `usage-profile.json` unify renamed project folders (such as `mariefred-map-analysus` → `mariefred-lidar`) across `usage`, `top`, `report`, and `--project` filters without mutating stored history (TOKEN-269).
+- `tokenatlas quota snapshot --harness claude [--5h PCT] [--7d PCT] [--resets-5h ISO] [--resets-7d ISO]` records Claude 5h/7d quota readings into `claude-quota.jsonl` outside interactive CLI statusline sessions (TOKEN-268).
+
+### Fixed
+
+- OpenCode SQLite WAL `changed_during_read` no longer marks `refresh` as `partial` or fails `collect` (`exit=1`), because `collect_opencode` reads an atomic `BEGIN ... COMMIT` snapshot; `changed_during_read` is still counted and `checkpoint` stays `None` so the next `refresh` re-reads new WAL rows (TOKEN-265).
+- `prices.json` aliases `google-ai-plan` → `google` (`gemini-4-hydrogen`) and `oaikey` → `openai` (`gpt-6-luna`, `gpt-6-astra`), and registers `homebox` in `local_providers` (`qwen4-35b-a3b`) (TOKEN-270).
+
 ## [1.37.0] - 2026-12-18
 
 ### Changed

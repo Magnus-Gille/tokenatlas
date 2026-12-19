@@ -334,7 +334,8 @@ def _resolved(history, records):
     """Records with their project resolved (projects.py, TOKEN-187): one project per repository, buckets for Cowork, subagent and scratch
     directories. The resolver is kept on the history object so a --project value can be mapped to the project id (_project_arg)."""
     from tokenatlas import projects
-    history.project_resolver = projects.apply(records, history.project_roots())
+    aliases = usage_profiles.load(history.path).get('project_aliases')
+    history.project_resolver = projects.apply(records, history.project_roots(), project_aliases=aliases)
     return records
 
 
@@ -349,7 +350,8 @@ def _plan_history(history):
     history is loaded once: collect's top and report steps read the same records. Callers treat them as read-only."""
     from tokenatlas import projects, subscriptions
     row=history.connection.execute('SELECT value FROM meta WHERE key=?',(projects.META_KEY,)).fetchone()
-    key=(str(history.path),history.revision,history.revision_token,row[0] if row else None,json.dumps(usage_profiles.load(history.path).get('plans'),sort_keys=True))
+    profile=usage_profiles.load(history.path)
+    key=(str(history.path),history.revision,history.revision_token,row[0] if row else None,json.dumps(profile.get('plans'),sort_keys=True),json.dumps(profile.get('project_aliases'),sort_keys=True))
     def load():
         records=_resolved(history,history.records())
         records.sort(key=lambda r:(r['ts'],r['harness'],r['id']))  # the report's row order (build_report), so the report can reuse what top derived from this list
@@ -647,6 +649,8 @@ def _main(argv=None):
     collect.add_argument('--remote-sync',type=Path,help='Remote sync script; default the packaged one, or $TOKENATLAS_REMOTE_SYNC.')
     collect.add_argument('--sync-timeout',type=int,default=600,help='Seconds for the whole remote sync before its process group is killed (default 600).')
     collect.add_argument('--no-report',action='store_true',help='Do not build the report.')
+    collect.add_argument('--cloud',action='store_true',default=None,help='Also pull cloud-session usage (sync-cloud). Enabled automatically when cloud env vars are set.')
+    collect.add_argument('--no-cloud',dest='cloud',action='store_false',help='Skip cloud-session pull even when cloud env vars are set.')
     collect.add_argument('--lang',choices=('auto','sv','en'),default='auto',help='Report language.')
     schedule=commands.add_parser('schedule',help='Install, inspect or remove the platform scheduler for collect.')
     schedule.add_argument('--every',default='30m',metavar='DURATION',help='Run interval, for example 30m, 1h or 1d (default 30m).')
@@ -694,6 +698,14 @@ def _main(argv=None):
     forget=quota.add_parser('forget',help='Delete readings and budgets (all, or one harness and/or window).')
     forget.add_argument('--harness',choices=('claude','codex'))
     forget.add_argument('--window',choices=('5h','7d'))
+    qsnap=quota.add_parser('snapshot',help='Record a Claude 5h/7d quota snapshot into claude-quota.jsonl without needing an interactive CLI statusline.')
+    qsnap.add_argument('--harness',choices=('claude',),default='claude')
+    qsnap.add_argument('--5h',dest='pct_5h',help='5-hour used percentage, e.g. 7 or 7%%.')
+    qsnap.add_argument('--7d',dest='pct_7d',help='7-day used percentage, e.g. 59 or 59%%.')
+    qsnap.add_argument('--resets-5h',help='When the 5-hour window resets (ISO or YYYY-MM-DD HH:MM).')
+    qsnap.add_argument('--resets-7d',help='When the 7-day window resets (ISO or YYYY-MM-DD HH:MM).')
+    qsnap.add_argument('--session',help='Optional Claude session id to associate with the snapshot.')
+    qsnap.add_argument('--at',help='Observation timestamp (ISO; default now).')
     plan=commands.add_parser('plan',help='Set the plan label used for report summaries; no provider account data is read.')
     plan_sub=plan.add_subparsers(dest='plan_action',required=True)
     plan_set=plan_sub.add_parser('set',help='Set a manually known plan label.')
@@ -723,6 +735,14 @@ def _main(argv=None):
     provider_remove=provider_sub.add_parser('remove',help='Remove a local provider name.')
     provider_remove.add_argument('name')
     provider_sub.add_parser('show',help='Show configured local provider names.')
+    proj_alias=profile_sub.add_parser('project-alias',help='Map a renamed or old project path/id to a target project.')
+    proj_alias_sub=proj_alias.add_subparsers(dest='project_alias_action',required=True)
+    proj_alias_add=proj_alias_sub.add_parser('add',help='Map an old project path/id to a target project.')
+    proj_alias_add.add_argument('source')
+    proj_alias_add.add_argument('target')
+    proj_alias_remove=proj_alias_sub.add_parser('remove',help='Remove a project alias.')
+    proj_alias_remove.add_argument('source')
+    proj_alias_sub.add_parser('show',help='Show configured project aliases.')
     doctor=commands.add_parser('doctor',help='Show source availability, import errors and known coverage limits.')
     doctor.add_argument('--prices',type=Path,help='Override the price table used for coverage diagnostics.')
     parser.set_defaults(json=False)
@@ -780,6 +800,17 @@ def _main(argv=None):
                     data=usage_profiles.save(args.db,data)
                 elif args.provider_action=='remove':
                     data['local_providers']=[x for x in data.get('local_providers',[]) if x.lower()!=args.name.strip().lower()]
+                    data=usage_profiles.save(args.db,data)
+            elif args.profile_action=='project-alias':
+                if args.project_alias_action=='add':
+                    src=usage_profiles._valid_project_ref(args.source)
+                    dst=usage_profiles._valid_project_ref(args.target)
+                    if not src or not dst or src==dst:
+                        parser.exit(2, 'usage: source and target must be distinct non-empty names (1–512 chars)\n')
+                    data.setdefault('project_aliases',{})[src]=dst
+                    data=usage_profiles.save(args.db,data)
+                elif args.project_alias_action=='remove':
+                    data.get('project_aliases',{}).pop(args.source.strip(),None)
                     data=usage_profiles.save(args.db,data)
         except (OSError,ValueError) as exc:raise
         emit(args.command,data);return 0
@@ -854,6 +885,27 @@ def _main(argv=None):
             from tokenatlas import overhead as _overhead
             return _overhead.run(args)
         if args.command=='quota':
+            if args.quota=='snapshot':
+                from tokenatlas import budget as _budget
+                if args.pct_5h is None and args.pct_7d is None:
+                    raise ValueError('provide at least one of --5h or --7d')
+                now=_budget.parse_time(args.at,'--at') if args.at else datetime.now(timezone.utc)
+                limits_payload={}
+                for key,raw_pct,raw_reset in (('five_hour',args.pct_5h,args.resets_5h),('seven_day',args.pct_7d,args.resets_7d)):
+                    if raw_pct is None and raw_reset is None:continue
+                    if raw_pct is None:raise ValueError(f'--resets-{ "5h" if key=="five_hour" else "7d" } requires --{ "5h" if key=="five_hour" else "7d" }')
+                    pct=round(_budget.parse_used(raw_pct,allow_zero=True)*100.0,6)
+                    entry={'used_percentage':pct}
+                    if raw_reset is not None:
+                        entry['resets_at']=_budget.parse_time(raw_reset,'--resets-'+('5h' if key=='five_hour' else '7d')).timestamp()
+                    limits_payload[key]=entry
+                payload={'rate_limits':limits_payload}
+                if args.session:payload['session_id']=args.session
+                recorded=statusline.record_quota(payload,args.db.expanduser(),now)
+                out={'recorded':recorded,'path':str(statusline.quota_path(args.db.expanduser())),'rate_limits':statusline.quota_values(payload)}
+                if args.json:emit('quota',out)
+                else:print(f"{'recorded' if recorded else 'unchanged'}: {out['path']}")
+                return 0
             if args.quota=='history':
                 from tokenatlas import quota_history as _quota_history, usage as _usage
                 if not args.db.expanduser().is_file():raise NotFound('history database does not exist; run refresh first')

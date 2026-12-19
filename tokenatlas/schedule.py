@@ -26,7 +26,16 @@ MARKER = "tokenatlas schedule"
 LABEL = "com.tokenatlas.collect"
 SYSTEMD_NAME = "tokenatlas-collect"
 WINDOWS_NAME = "TokenAtlas\\Collect"
-HARNESS_VARS = ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_DATA_HOME", "PI_CODING_AGENT_DIR", "ANTIGRAVITY_HOME")
+HARNESS_VARS = (
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "XDG_DATA_HOME",
+    "PI_CODING_AGENT_DIR",
+    "ANTIGRAVITY_HOME",
+    "TOKENATLAS_CLOUD_URL",
+    "TOKENATLAS_CLOUD_PULL_URL",
+    "TOKENATLAS_CLOUD_READ_TOKEN",
+)
 _DURATION = re.compile(r"^(?P<n>[1-9][0-9]*)(?P<u>[smhd])$")
 _TAG = re.compile(r"^[A-Za-z0-9_-]+$")
 _HOST = re.compile(r"^[A-Za-z0-9._@:-]+$")

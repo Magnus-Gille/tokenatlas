@@ -248,6 +248,24 @@ def _run(args,steps=None):
         def report():  # at most one build an hour while only the data changes (an option or privacy change always rebuilds)
             return lambda:_retry_busy(lambda:_quiet(main,'--db',str(db),'report','--html',str(state/'report.html'),'--private','--if-changed','--max-age','1h','--lang',args.lang),'report')
         failed=step('refresh',refresh)!=0
+        from tokenatlas import cloud_sync
+        cloud_flag=getattr(args,'cloud',None)
+        if cloud_flag is True or (cloud_flag is None and cloud_sync.is_configured()):
+            from tokenatlas.__main__ import _sync_cloud
+            def sync_cloud_step():
+                def write_cloud():
+                    with History(db) as history:res=_sync_cloud(history,db)
+                    return 0 if res.get('status')=='ok' else 1
+                try:return _retry_busy(write_cloud,'sync-cloud')
+                except cloud_sync.CloudSyncError as exc:
+                    log(f'sync-cloud: skipped: {terminal_safe(exc)}')
+                    return 2
+            cloud_rc=_step('sync-cloud',sync_cloud_step,db,tolerated=(2,))
+            if steps is not None:
+                item=dict(name='sync-cloud',exit_code=cloud_rc,ok=cloud_rc==0)
+                if cloud_rc==2:item['skipped']='unreachable'
+                steps.append(item)
+            if cloud_rc not in (0,2):failed=True
         if prompt_store.store_path(db).exists():
             choice=_kept_choice(db)
             if choice is None:log(f'top: skipped: {prompt_store.store_path(db)} has no valid recorded k/by; choose one with tokenatlas top --keep-text -n N (or --forget-text)');failed=True

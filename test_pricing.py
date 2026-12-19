@@ -547,6 +547,16 @@ class DoctorCliTests(unittest.TestCase):
         self.assertEqual(pricing['stale_entries'], len(stale['models']))
         self.assertIn('price entries are older than', ' '.join(pricing['warnings']))
 
+    def test_packaged_provider_aliases_and_homebox_local(self):
+        table = load_prices()
+        self.assertIn('homebox', table['local_providers'])
+        for prov, model in (('google-ai-plan', 'gemini-4-hydrogen'), ('oaikey', 'gpt-6-luna'), ('oaikey', 'gpt-6-astra')):
+            priced = price_observation({'provider': prov, 'model': model, 'tokens': {'fresh_input': 1000, 'cache_read': 0, 'cache_write': 0, 'output': 100}}, table)
+            self.assertIn(priced['status'], ('priced', 'assumed'), (prov, model))
+            self.assertIsNotNone(priced['cost'])
+        local = price_observation({'provider': 'homebox', 'model': 'qwen4-35b-a3b', 'tokens': {'fresh_input': 1000, 'cache_read': 0, 'cache_write': 0, 'output': 100}}, table)
+        self.assertEqual(local['status'], 'local')
+
 
 if __name__ == '__main__':
     unittest.main()

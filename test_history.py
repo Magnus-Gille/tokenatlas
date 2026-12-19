@@ -790,6 +790,28 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(second['files_skipped'],1)
         self.assertEqual(second['files_parsed'],0)
 
+    def test_opencode_wal_changed_during_read_is_ok_and_rechecked_next_refresh(self):
+        db=self.root/'opencode-live.db'
+        connection=create_opencode_db(db)
+        connection.execute('PRAGMA journal_mode=WAL')
+        connection.execute('INSERT INTO session VALUES (?,?,?,?,?,?,?)',
+            ('session','project',None,'/work/app','1.18.32',1,2))
+        data={'role':'assistant','providerID':'openai','modelID':'gpt-test','agent':'build',
+              'time':{'created':1788429600000,'completed':1788429601000},
+              'tokens':{'input':10,'output':5,'reasoning':3,'cache':{'read':20,'write':2},'total':37}}
+        connection.execute('INSERT INTO message VALUES (?,?,?,?,?)',
+            ('message','session',1788429600000,1788429601000,json.dumps(data)))
+        connection.commit();connection.close()
+        with History(self.db) as h:
+            with patch.object(h,'fingerprint',side_effect=['before','after']):
+                first=h.refresh('opencode',db)
+            second=h.refresh('opencode',db)
+        self.assertEqual(first['status'],'ok')
+        self.assertIsNotNone(first['last_success'])
+        self.assertEqual(first['changed_during_read'],1)
+        self.assertEqual(first['observations_seen'],1)
+        self.assertEqual(second['files_parsed'],1)
+
     def test_opencode_schema_error_is_reported_as_partial_import(self):
         db=self.root/'unsupported-opencode.db'
         connection=sqlite3.connect(db)

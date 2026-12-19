@@ -139,6 +139,13 @@ def clean_envelope(line):
 
 # --- configuration -----------------------------------------------------------------------------------------------------
 
+def is_configured():
+    """True when a cloud pull URL and read token are both present in the environment."""
+    base = (os.environ.get("TOKENATLAS_CLOUD_PULL_URL") or os.environ.get("TOKENATLAS_CLOUD_URL") or "").strip()
+    token = os.environ.get("TOKENATLAS_CLOUD_READ_TOKEN", "").strip()
+    return bool(base and token)
+
+
 def endpoint():
     """(events URL, read token) from the environment; CloudSyncError when sync is not set up."""
     base = os.environ.get("TOKENATLAS_CLOUD_PULL_URL") or ""

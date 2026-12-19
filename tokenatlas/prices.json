@@ -3,12 +3,15 @@
  "retrieved_on": "2026-11-14",
  "unit": "per_million_tokens",
  "provider_aliases": {
-  "openai-codex": "openai"
+  "openai-codex": "openai",
+  "google-ai-plan": "google",
+  "oaikey": "openai"
  },
  "local_providers": [
   "m5",
   "ollama",
-  "inference-gille"
+  "inference-gille",
+  "homebox"
  ],
  "unpriced_models": [
   {

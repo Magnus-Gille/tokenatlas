@@ -483,6 +483,30 @@ class RecordQuotaTests(Base):
                 self.assertTrue(stat.S_ISFIFO(os.stat(fifo).st_mode))  # nothing replaced or written into it
             fifo.unlink(missing_ok=True)
 
+    def test_quota_snapshot_cli_records_into_claude_quota_jsonl(self):
+        from tokenatlas.__main__ import main
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = main(['--db', str(self.db), 'quota', 'snapshot', '--5h', '7%', '--7d', '59%',
+                       '--resets-5h', '2026-12-19T14:20:00Z', '--resets-7d', '2026-12-24T19:00:00Z',
+                       '--session', 'ses-desktop-1', '--at', '2026-12-19T11:00:00Z', '--json'])
+        self.assertEqual(rc, 0)
+        res = json.loads(out.getvalue())
+        self.assertTrue(res['recorded'])
+        self.assertEqual(res['rate_limits']['five_hour']['used_percent'], 7.0)
+        self.assertEqual(res['rate_limits']['seven_day']['used_percent'], 59.0)
+        rows = [json.loads(line) for line in (self.db.parent / statusline.QUOTA_NAME).read_text().splitlines()]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['session'], 'ses-desktop-1')
+        # Repeating identical values does not append a duplicate line
+        out2 = io.StringIO()
+        with contextlib.redirect_stdout(out2):
+            rc2 = main(['--db', str(self.db), 'quota', 'snapshot', '--5h', '7%', '--7d', '59%',
+                        '--resets-5h', '2026-12-19T14:20:00Z', '--resets-7d', '2026-12-24T19:00:00Z',
+                        '--at', '2026-12-19T11:01:00Z', '--json'])
+        self.assertEqual(rc2, 0)
+        self.assertFalse(json.loads(out2.getvalue())['recorded'])
+
     @unittest.skipUnless(os.path.isdir('/dev/fd'), 'counts open descriptors through /dev/fd')
     def test_no_descriptor_stays_open_after_any_record_path(self):
         """An open handle blocks replacing or deleting the file on Windows, so every path must close what it opens."""

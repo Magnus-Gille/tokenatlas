@@ -234,6 +234,33 @@ class HistoryRootsTest(unittest.TestCase):
         projects.apply(records, merged)
         self.assertEqual({r['project_id'] for r in records if r['project_path'] != gone}, {'git:github.com/me/app'})
 
+    def test_project_aliases_unify_renamed_project_and_cli_config(self):
+        import contextlib, io, json
+        from tokenatlas.__main__ import main
+        db = self.base / 'alias.sqlite3'
+        old_dir = str(self.base / 'mariefred-map-analysus')
+        new_dir = str(self.base / 'mariefred-lidar')
+        self.store(db, [old_dir])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = main(['--db', str(db), 'profile', 'project-alias', 'add', old_dir, new_dir, '--json'])
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out.getvalue())['project_aliases'], {old_dir: new_dir})
+        with History(db, read_only=True) as h:
+            records = h.records()
+            from tokenatlas import usage_profiles
+            resolver = projects.apply(records, h.project_roots(), project_aliases=usage_profiles.load(db)['project_aliases'])
+        self.assertEqual(records[0]['project_id'], new_dir)
+        self.assertEqual(records[0]['project_label'], 'mariefred-lidar')
+        self.assertEqual(records[0]['project_path'], old_dir)
+        self.assertEqual(projects.canonical('mariefred-lidar', resolver), new_dir)
+        self.assertEqual(projects.canonical(old_dir, resolver), new_dir)
+        out2 = io.StringIO()
+        with contextlib.redirect_stdout(out2):
+            rc2 = main(['--db', str(db), 'profile', 'project-alias', 'remove', old_dir, '--json'])
+        self.assertEqual(rc2, 0)
+        self.assertEqual(json.loads(out2.getvalue())['project_aliases'], {})
+
 
 if __name__ == '__main__':
     unittest.main()
