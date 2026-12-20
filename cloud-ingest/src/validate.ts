@@ -13,6 +13,16 @@ const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:
 const REL_PATH = /^(subagents\/(workflows\/wf_[A-Za-z0-9_-]{1,64}\/)?agent-[A-Za-z0-9_-]{1,64}\.jsonl)?$/;
 const PRINTABLE = /^[^\p{C}]*$/u; // no control, format or unassigned characters
 
+const AG_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const AG_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
+const AG_ORIGIN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+const AG_MODEL = /^[A-Za-z0-9][A-Za-z0-9_.:/\-]{0,95}$/;
+const AG_DISPLAY_MODEL = /^[A-Za-z0-9][A-Za-z0-9_.:/\-() ]{0,95}$/;
+const AG_QUOTA_ERROR =
+  /^429 RESOURCE_EXHAUSTED \((individual quota|daily quota|weekly quota|quota)\)( resets at \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2}))?$/;
+const AG_COUNTERS = ["input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens", "reasoning_tokens"] as const;
+const AG_PRIMARY = ["input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens"] as const;
+
 const ROW_IDS = ["uuid", "sessionId", "requestId", "parentSessionId", "agentId", "turn_id", "turnId"] as const;
 const ROW_TAGS = ["entrypoint", "version", "effort", "attributionAgent"] as const;
 const ROW_FREE = ["cwd", "gitBranch"] as const;
@@ -22,13 +32,17 @@ const COUNTERS = ["input_tokens", "output_tokens", "cache_read_input_tokens", "c
 const CACHE_SPLIT = ["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"] as const;
 const LABELS = ["service_tier", "speed", "inference_geo", "type"] as const;
 
+export type Harness = "claude" | "antigravity";
 export type Json = null | boolean | number | string | Json[] | { [k: string]: Json };
 export type Row = Record<string, Json>;
 
 export interface Valid {
   ok: true;
+  harness: Harness;
   session: string;
   relPath: string;
+  timestamp: string;
+  requestId: string | null;
   row: Row;
 }
 export interface Invalid {
@@ -112,9 +126,68 @@ export function validateUsage(u: unknown): Record<string, Json> {
   return out;
 }
 
+function agSessionId(v: unknown, name: string): string {
+  if (typeof v !== "string" || v.includes("..") || !AG_SESSION_ID.test(v)) fail(name);
+  return v as string;
+}
+
+function validateAntigravityRow(input: Record<string, unknown>): Valid | Invalid {
+  const session = agSessionId(input.session, "bad_session");
+  if (input._path !== undefined && input._path !== "") fail("bad_path");
+  const row: Row = { harness: "antigravity" };
+  const rowType = input.type;
+  if (rowType !== "USER_INPUT" && rowType !== "PLANNER_RESPONSE" && rowType !== "ERROR_MESSAGE") fail("bad_field:type");
+  row.type = rowType;
+  if (input.step_index !== undefined) row.step_index = counter(input.step_index, "step_index");
+  if (input.source !== undefined) {
+    if (input.source !== "USER_EXPLICIT" && input.source !== "USER" && input.source !== "MODEL") fail("bad_field:source");
+    row.source = input.source;
+  }
+  const ts = timestamp(input.created_at ?? input.timestamp);
+  row.created_at = ts;
+  if (input.origin !== undefined) row.origin = str(input.origin, AG_ORIGIN, "origin");
+  if (input.cwd !== undefined) row.cwd = free(input.cwd, "cwd");
+  if (input.parent_conversation_id !== undefined) {
+    row.parent_conversation_id = agSessionId(input.parent_conversation_id, "bad_field:parent_conversation_id");
+  }
+  if (input.model !== undefined) row.model = str(input.model, AG_MODEL, "model");
+  if (input.display_model !== undefined) row.display_model = str(input.display_model, AG_DISPLAY_MODEL, "display_model");
+  if (input.turn_id !== undefined) row.turn_id = str(input.turn_id, AG_ID, "turn_id");
+  let requestId: string | null = null;
+  if (input.response_id !== undefined) {
+    const rid = str(input.response_id, AG_ID, "response_id");
+    row.response_id = rid;
+    requestId = rid;
+  }
+  if (rowType === "PLANNER_RESPONSE") {
+    let primarySum = 0;
+    let hasPrimary = false;
+    for (const k of AG_COUNTERS) {
+      if (input[k] !== undefined) {
+        const val = counter(input[k], k);
+        row[k] = val;
+        if ((AG_PRIMARY as readonly string[]).includes(k)) {
+          hasPrimary = true;
+          primarySum += val;
+        }
+      }
+    }
+    if (!hasPrimary || primarySum <= 0) fail("bad_field:tokens");
+  } else if (rowType === "ERROR_MESSAGE") {
+    if (typeof input.error !== "string" || !AG_QUOTA_ERROR.test(input.error)) fail("bad_field:error");
+    row.error = input.error;
+  }
+  if (new TextEncoder().encode(JSON.stringify(row)).length > MAX_ROW_BYTES) return { ok: false, code: "row_too_large" };
+  return { ok: true, harness: "antigravity", session, relPath: "", timestamp: ts, requestId, row };
+}
+
 export function validateWireRow(input: unknown): Valid | Invalid {
   try {
     if (!isObject(input)) return { ok: false, code: "not_object" };
+    if (input.harness !== undefined && input.harness !== "claude" && input.harness !== "antigravity") {
+      return { ok: false, code: "bad_field:harness" };
+    }
+    if (input.harness === "antigravity") return validateAntigravityRow(input);
     const session = typeof input.session === "string" && ID.test(input.session) ? input.session : fail("bad_session");
     const relPath = input._path === undefined ? "" : typeof input._path === "string" && input._path.length <= 200 && REL_PATH.test(input._path) ? input._path : fail("bad_path");
     const row: Row = {};
@@ -125,7 +198,8 @@ export function validateWireRow(input: unknown): Valid | Invalid {
       if (typeof input.isSidechain !== "boolean") fail("bad_field:isSidechain");
       row.isSidechain = input.isSidechain as boolean;
     }
-    row.timestamp = timestamp(input.timestamp);
+    const ts = timestamp(input.timestamp);
+    row.timestamp = ts;
     if (input.type !== "assistant" && input.type !== "user") fail("bad_field:type");
     row.type = input.type as string;
     const m = input.message;
@@ -136,7 +210,15 @@ export function validateWireRow(input: unknown): Valid | Invalid {
     if (row.type === "assistant") msg.usage = validateUsage((m as any).usage);
     row.message = msg;
     if (new TextEncoder().encode(JSON.stringify(row)).length > MAX_ROW_BYTES) return { ok: false, code: "row_too_large" };
-    return { ok: true, session: session as string, relPath, row };
+    return {
+      ok: true,
+      harness: "claude",
+      session: session as string,
+      relPath,
+      timestamp: ts,
+      requestId: typeof row.requestId === "string" ? row.requestId : null,
+      row,
+    };
   } catch (e) {
     if (e instanceof Reject) return { ok: false, code: e.message };
     throw e;

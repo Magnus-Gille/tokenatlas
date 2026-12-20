@@ -36,6 +36,7 @@ OPENCODE_DB = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
 ANTIGRAVITY_DIR = Path.home() / ".gemini" / "antigravity"
 ANTIGRAVITY_CLI_DIR = Path.home() / ".gemini" / "antigravity-cli"
 ANTIGRAVITY_IDE_DIR = Path.home() / ".gemini" / "antigravity-ide"
+GEMINI_CLI_DIR = Path.home() / ".gemini"
 # Claude desktop Cowork (macOS only): local_*/.claude/projects hold ordinary Claude Code transcripts.
 # Never read the sibling audit.jsonl: it is an SDK stream copy of the same calls under other id keys.
 COWORK_SESSIONS = Path.home() / "Library" / "Application Support" / "Claude" / "local-agent-mode-sessions"
@@ -65,7 +66,8 @@ def harness_root(name):
             ('CODEX_HOME', 'codex', ('sessions',), CODEX_SESSIONS, False),
             ('PI_CODING_AGENT_DIR', 'pi', ('sessions',), PI_SESSIONS, True),
             ('XDG_DATA_HOME', 'opencode', ('opencode', 'opencode.db'), OPENCODE_DB, False),
-            ('ANTIGRAVITY_HOME', 'antigravity', (), ANTIGRAVITY_DIR, True)):
+            ('ANTIGRAVITY_HOME', 'antigravity', (), ANTIGRAVITY_DIR, True),
+            ('GEMINI_CLI_HOME', 'gemini', ('tmp',), GEMINI_CLI_DIR / 'tmp', True)):
         if harness == name:
             base = _env_dir(var, tilde)
             return (base.joinpath(*tail), var) if base else (default, 'default')
@@ -1006,7 +1008,15 @@ def collect_claude(
             derived_turn = None if is_subagent_path else last_user_turn
             cwd_value = _meta_text(row.get("cwd"), limit=4096)
             turn = explicit_turn or derived_turn
-            latest = timestamp >= existing["timestamp"]
+            incoming_ep = _meta_text(row.get("entrypoint"))
+            existing_ep = existing.get("entrypoint")
+            incoming_is_otel = incoming_ep == "claude-otel"
+            existing_is_otel = existing_ep == "claude-otel"
+            # Local/transcript rows win cleanly over OTEL-derived rows on requestId merge,
+            # regardless of file order or slight timestamp skew.
+            local_wins_over_otel = incoming_is_otel and existing_ep is not None and not existing_is_otel
+            otel_replaced_by_local = existing_is_otel and incoming_ep is not None and not incoming_is_otel
+            latest = (timestamp >= existing["timestamp"] or otel_replaced_by_local) and not local_wins_over_otel
             for name, value in {
                 "model": None if quota is not None else _meta_text(message.get("model")),
                 "effort": _meta_text(row.get("effort")),
@@ -1017,7 +1027,7 @@ def collect_claude(
                 "turn_id": turn,
                 "turn_confidence": None if turn is None else "observed" if explicit_turn else "derived",
                 "harness_version": _meta_text(row.get("version"), message.get("version")),
-                "entrypoint": _meta_text(row.get("entrypoint")),
+                "entrypoint": incoming_ep,
                 "thread_kind": "subagent" if agent_id or is_subagent_path else None,
                 "agent": _meta_text(row.get("attributionAgent"), agent_id),
             }.items():
@@ -3151,4 +3161,334 @@ def collect_antigravity(
             records.extend(_antigravity_from_db(path, start, end, summaries, diagnostics))
         elif path.name == "transcript.jsonl":
             records.extend(_antigravity_from_transcript(path, start, end, summaries, diagnostics, strict=strict))
+    return sorted(records, key=lambda item: (item.timestamp, item.session_id, item.call_id))
+
+
+# --- Standalone Gemini CLI collector (TOKEN-284) ------------------------------------------------------------------------
+
+def _is_antigravity_path(path: Path) -> bool:
+    """True when any path component belongs to an Antigravity data dir (never double-count under ~/.gemini)."""
+    return any(part.lower().startswith("antigravity") for part in path.parts)
+
+
+def gemini_sources(root: Path, onerror=None) -> list[Path]:
+    """Discover standalone Gemini CLI ``session-*.json`` chat logs under ``root``.
+
+    Expected layouts:
+    - ``~/.gemini`` -> ``tmp/*/chats/session-*.json``
+    - ``~/.gemini/tmp`` -> ``*/chats/session-*.json``
+    - ``<dir>/chats`` -> ``session-*.json``
+    - Direct ``session-*.json`` file
+
+    Strictly excludes any path containing a component starting with ``antigravity``
+    (case-insensitive) so Antigravity transcripts/DBs are never double-counted.
+    """
+    root = Path(root).expanduser()
+    if _is_antigravity_path(root):
+        return []
+    if root.is_file():
+        return [root] if root.suffix == ".json" and root.name.startswith("session-") else []
+    if not root.is_dir():
+        return []
+    found: set[Path] = set()
+    for directory, dirnames, names in os.walk(root, onerror=onerror):
+        dirnames[:] = sorted(d for d in dirnames if not d.lower().startswith("antigravity"))
+        dpath = Path(directory)
+        if _is_antigravity_path(dpath):
+            continue
+        for name in sorted(names):
+            if name.startswith("session-") and name.endswith(".json"):
+                candidate = dpath / name
+                if candidate.parent.name == "chats" or dpath == root:
+                    found.add(candidate)
+    return sorted(found)
+
+
+def _gemini_int(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int) and value >= 0:
+        return value
+    return None
+
+
+def _gemini_usage(tokens: object) -> tuple[dict, int, int, int, int, int] | None:
+    """Normalize Gemini CLI / Gemini API token counts into TokenAtlas semantics.
+
+    Gemini API semantics (https://ai.google.dev/gemini-api/docs/tokens):
+    - ``promptTokenCount`` (Gemini CLI: ``input``) **includes** ``cachedContentTokenCount`` (``cached``).
+      Therefore ``fresh_input = max(0, promptTokenCount - cachedContentTokenCount)``.
+    - ``thoughtsTokenCount`` (Gemini CLI: ``thoughts``) is **separate** from ``candidatesTokenCount``
+      (``output``) in Gemini 2.5+. To preserve TokenAtlas's invariant that reasoning is a subset of
+      output and never added twice, ``output = candidatesTokenCount + thoughtsTokenCount`` and
+      ``reasoning = thoughtsTokenCount``.
+    - Total stays exact: ``fresh_input + cache_read + 0 + output == promptTokenCount + candidatesTokenCount + thoughtsTokenCount``.
+    """
+    if not isinstance(tokens, dict):
+        return None
+    prompt_total = _gemini_int(tokens.get("promptTokenCount"))
+    if prompt_total is None:
+        prompt_total = _gemini_int(tokens.get("input"))
+    cached = _gemini_int(tokens.get("cachedContentTokenCount"))
+    if cached is None:
+        cached = _gemini_int(tokens.get("cached"))
+    candidates = _gemini_int(tokens.get("candidatesTokenCount"))
+    if candidates is None:
+        candidates = _gemini_int(tokens.get("output"))
+    thoughts = _gemini_int(tokens.get("thoughtsTokenCount"))
+    if thoughts is None:
+        thoughts = _gemini_int(tokens.get("thoughts"))
+    if prompt_total is None and cached is None and candidates is None and thoughts is None:
+        return None
+    prompt_val = 0 if prompt_total is None else prompt_total
+    cached_val = 0 if cached is None else cached
+    candidates_val = 0 if candidates is None else candidates
+    thoughts_val = 0 if thoughts is None else thoughts
+    fresh = max(0, prompt_val - cached_val)
+    output = candidates_val + thoughts_val
+    raw_usage = {
+        "promptTokenCount": prompt_val,
+        "cachedContentTokenCount": cached_val,
+        "candidatesTokenCount": candidates_val,
+        "thoughtsTokenCount": thoughts_val,
+    }
+    return raw_usage, fresh, cached_val, 0, output, thoughts_val
+
+
+def collect_gemini(
+    root: Path,
+    start: datetime,
+    end: datetime,
+    paths: Iterable[Path] | None = None,
+    strict: bool = False,
+    diagnostics: dict | None = None,
+) -> list[AttributionRecord]:
+    """Collect per-message usage from standalone Gemini CLI ``session-*.json`` files."""
+    diagnostics = {} if diagnostics is None else diagnostics
+    for key in ("malformed_lines", "unparsed_usage_lines", "schema_errors", "stale_parser", "orphan_rows", "checks_skipped"):
+        diagnostics.setdefault(key, 0)
+    target_paths = list(paths) if paths is not None else gemini_sources(root)
+    records: list[AttributionRecord] = []
+    seen_ids: set[str] = set()
+    for path in target_paths:
+        if _is_antigravity_path(path):
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            diagnostics["malformed_lines"] += 1
+            if strict:
+                continue
+            continue
+        if not isinstance(data, dict):
+            diagnostics["malformed_lines"] += 1
+            continue
+        session_id = _meta_text(data.get("sessionId"), default=path.stem)
+        project_hash = _meta_text(data.get("projectHash"))
+        project_dir = path.parent.parent.name if path.parent.name == "chats" else path.parent.name
+        project_label = project_hash or project_dir or "unknown"
+        session_started = parse_iso_timestamp(data.get("startTime"))
+        messages = data.get("messages")
+        if not isinstance(messages, list):
+            diagnostics["schema_errors"] += 1
+            continue
+        current_turn: str | None = None
+        for idx, msg in enumerate(messages):
+            if not isinstance(msg, dict):
+                continue
+            mtype = msg.get("type")
+            if mtype == "user":
+                current_turn = _meta_text(msg.get("id")) or f"{session_id}:turn:{idx}"
+                continue
+            if mtype != "gemini":
+                continue
+            tokens_raw = msg.get("tokens") if isinstance(msg.get("tokens"), dict) else msg.get("usageMetadata")
+            if tokens_raw is None:
+                continue
+            ts = parse_iso_timestamp(msg.get("timestamp")) or session_started
+            if ts is None:
+                diagnostics["unparsed_usage_lines"] += 1
+                continue
+            parsed_usage = _gemini_usage(tokens_raw)
+            if parsed_usage is None:
+                diagnostics["unparsed_usage_lines"] += 1
+                continue
+            raw_usage, fresh, cache_read, cache_write, output, reasoning = parsed_usage
+            if fresh + cache_read + cache_write + output <= 0:
+                continue
+            raw_id = _meta_text(msg.get("id"))
+            if raw_id:
+                call_id, synthetic = f"{session_id}:{raw_id}", False
+            else:
+                call_id = "synthetic:" + _stable_hash({"session": session_id, "idx": idx, "ts": ts.isoformat(), "usage": raw_usage})
+                synthetic = True
+            if call_id in seen_ids:
+                continue
+            seen_ids.add(call_id)
+            if not (start <= ts < end):
+                continue
+            model = _meta_text(msg.get("model"), default="unknown")
+            records.append(AttributionRecord(
+                harness="gemini",
+                provider="google",
+                timestamp=ts,
+                session_id=session_id,
+                call_id=call_id,
+                model=model,
+                effort="unknown",
+                project=project_label,
+                project_id=f"gemini:{project_label}",
+                cwd=None,
+                entrypoint="gemini-cli",
+                thread_kind="main",
+                agent="main",
+                fresh_input=fresh,
+                cache_read=cache_read,
+                cache_write=cache_write,
+                output=output,
+                reasoning=reasoning,
+                turn_id=current_turn,
+                turn_confidence="observed" if current_turn else "absent",
+                session_started_at=session_started,
+                raw_usage=raw_usage,
+                id_synthetic=synthetic,
+            ))
+    return sorted(records, key=lambda item: (item.timestamp, item.session_id, item.call_id))
+
+
+# --- Codex Cloud text-free digest schema & importer (TOKEN-267) ---------------------------------------------------------
+
+_CODEX_CLOUD_COUNTERS = (
+    "input_tokens",
+    "cached_input_tokens",
+    "cache_write_input_tokens",
+    "output_tokens",
+    "reasoning_output_tokens",
+)
+_CODEX_CLOUD_IDS = ("session_id", "task_id", "turn_id", "request_id", "response_id")
+
+
+def codex_cloud_dedupe_key(row: dict) -> str:
+    """Deterministic SHA-256 dedupe key for a normalized Codex Cloud digest row."""
+    identity = [
+        "codex-cloud",
+        row.get("session_id") or row.get("task_id") or "",
+        row.get("request_id") or row.get("response_id") or row.get("timestamp") or "",
+        row.get("turn_id") or "",
+        row.get("model") or "",
+        *(int(row.get(k, 0)) for k in _CODEX_CLOUD_COUNTERS),
+    ]
+    return hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def codex_cloud_digest_row(row: object) -> dict | None:
+    """Reduce a Codex Cloud usage row to a strictly text-free allowlist with ``origin='codex-cloud'``."""
+    if not isinstance(row, dict):
+        return None
+    ts_raw = row.get("timestamp")
+    ts = parse_iso_timestamp(ts_raw)
+    if ts is None:
+        return None
+    counters: dict[str, int] = {}
+    for key in _CODEX_CLOUD_COUNTERS:
+        val = row.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            counters[key] = val
+    if not counters or sum(counters.values()) <= 0:
+        return None
+    out: dict = {
+        "harness": "codex",
+        "origin": "codex-cloud",
+        "timestamp": ts_raw,
+        **counters,
+    }
+    for key in _CODEX_CLOUD_IDS:
+        val = _meta_text(row.get(key), limit=128)
+        if val is not None:
+            out[key] = val
+    for key in ("model", "effort", "service_tier"):
+        val = _meta_text(row.get(key), limit=96)
+        if val is not None:
+            out[key] = val
+    cwd = _meta_text(row.get("cwd"), limit=256)
+    if cwd is not None:
+        leaf = re.sub(r"[^\w.\-]", "_", cwd.rstrip("/").rsplit("/", 1)[-1])[:64] or "unknown"
+        out["cwd"] = f"cloud:{leaf}"
+    out["dedupe_key"] = codex_cloud_dedupe_key(out)
+    return out
+
+
+def collect_codex_cloud_digest(
+    source: Path | Iterable[object],
+    start: datetime | None = None,
+    end: datetime | None = None,
+    diagnostics: dict | None = None,
+) -> list[AttributionRecord]:
+    """Import text-free Codex Cloud digest rows (JSONL file or iterable of dicts) as ``origin='codex-cloud'`` records."""
+    diagnostics = {} if diagnostics is None else diagnostics
+    for key in ("malformed_lines", "unparsed_usage_lines"):
+        diagnostics.setdefault(key, 0)
+    if isinstance(source, (str, Path)):
+        raw_rows: list[object] = []
+        path = Path(source)
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                raw_rows.append(json.loads(line))
+            except ValueError:
+                diagnostics["malformed_lines"] += 1
+    else:
+        raw_rows = list(source)
+
+    seen: set[str] = set()
+    records: list[AttributionRecord] = []
+    for raw in raw_rows:
+        digest = codex_cloud_digest_row(raw)
+        if digest is None:
+            diagnostics["unparsed_usage_lines"] += 1
+            continue
+        dkey = digest["dedupe_key"]
+        if dkey in seen:
+            continue
+        seen.add(dkey)
+        ts = parse_iso_timestamp(digest["timestamp"])
+        if ts is None:
+            continue
+        if (start is not None and ts < start) or (end is not None and ts >= end):
+            continue
+        total_in = int(digest.get("input_tokens", 0))
+        cache_read = int(digest.get("cached_input_tokens", 0))
+        cache_write = int(digest.get("cache_write_input_tokens", 0))
+        fresh = max(0, total_in - cache_read - cache_write)
+        output = int(digest.get("output_tokens", 0))
+        reasoning = int(digest.get("reasoning_output_tokens", 0))
+        session_id = digest.get("session_id") or digest.get("task_id") or f"codex-cloud:{dkey[:16]}"
+        call_id = digest.get("request_id") or digest.get("response_id") or f"{session_id}:{dkey[:16]}"
+        cwd = digest.get("cwd")
+        raw_usage = {k: int(digest.get(k, 0)) for k in _CODEX_CLOUD_COUNTERS}
+        records.append(AttributionRecord(
+            harness="codex",
+            provider="openai",
+            timestamp=ts,
+            session_id=session_id,
+            call_id=f"{session_id}:{call_id}",
+            model=digest.get("model") or "unknown",
+            effort=digest.get("effort") or "unknown",
+            project=_project_name(cwd),
+            project_id=cwd or "cloud:codex",
+            cwd=cwd,
+            entrypoint="codex-cloud",
+            thread_kind="main",
+            agent="main",
+            fresh_input=fresh,
+            cache_read=cache_read,
+            cache_write=cache_write,
+            output=output,
+            reasoning=reasoning,
+            turn_id=digest.get("turn_id"),
+            turn_confidence="observed" if digest.get("turn_id") else "absent",
+            raw_usage=raw_usage,
+            id_synthetic=not bool(digest.get("request_id") or digest.get("response_id")),
+        ))
     return sorted(records, key=lambda item: (item.timestamp, item.session_id, item.call_id))

@@ -641,6 +641,7 @@ class CliTests(unittest.TestCase):
         none = Path(tmp) / 'none'
         roots = {'CLAUDE_PROJECTS': none, 'CODEX_SESSIONS': none, 'PI_SESSIONS': none, 'OPENCODE_DB': Path(tmp) / 'none.db',
                  'ANTIGRAVITY_DIR': none, 'ANTIGRAVITY_CLI_DIR': none, 'ANTIGRAVITY_IDE_DIR': none,
+                 'GEMINI_CLI_DIR': none,
                  **(roots or {})}
         out, err = io.StringIO(), io.StringIO()
         with patch.multiple('tokenatlas.why', **roots), redirect_stdout(out), redirect_stderr(err):

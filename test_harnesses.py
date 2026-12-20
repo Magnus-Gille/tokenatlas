@@ -8,7 +8,7 @@ from tokenatlas import cli_contract, harnesses, insights, overhead, prompts, res
 
 class RegistryTests(unittest.TestCase):
     def test_single_source_of_truth(self):
-        self.assertEqual(harnesses.NAMES, ('claude', 'codex', 'pi', 'opencode', 'antigravity'))
+        self.assertEqual(harnesses.NAMES, ('claude', 'codex', 'pi', 'opencode', 'antigravity', 'gemini'))
         self.assertEqual(overhead.HARNESSES, harnesses.NAMES)
         self.assertEqual(sessions.HARNESSES, harnesses.NAMES)
         self.assertEqual(set(resume.COMMANDS), set(harnesses.NAMES))
@@ -71,7 +71,7 @@ class BehaviourTests(unittest.TestCase):
             rows = subscriptions.apply_profile(subscriptions.annotate([ob('b', '01', turn='t2', harness=h, fresh=5)]), {'plans': {h: 'pro'}})
             self.assertEqual((rows[0]['plan'], rows[0]['plan_source']), ('unknown', 'n/a'))
         self.assertEqual(subscriptions.MANUAL_PLAN_HARNESSES, ('claude', 'antigravity'))
-        self.assertEqual(subscriptions.NO_PLAN_HARNESSES, frozenset(('pi', 'opencode')))
+        self.assertEqual(subscriptions.NO_PLAN_HARNESSES, frozenset(('pi', 'opencode', 'gemini')))
 
     def test_overhead_not_supported_vs_none_found(self):
         import sqlite3

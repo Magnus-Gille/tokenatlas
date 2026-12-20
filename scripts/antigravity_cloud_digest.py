@@ -16,11 +16,17 @@ swallows all errors, and always exits 0. Standard library only.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
+import math
 import os
 import re
 import sys
 import time
+import urllib.error
+import urllib.request
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 try:
@@ -32,6 +38,18 @@ DEFAULT_ORIGIN = "antigravity-web"
 MAX_COUNTER = 2**53 - 1
 MAX_SCAN_BYTES = 8 * 1024 * 1024  # cap memory per hook run; remainder is picked up on subsequent runs
 LOCK_WAIT = 1.0
+STATE_LOCK_WAIT = 1.0
+_hook_deadline: float | None = None
+CLIENT_PROTOCOL = "2"  # X-TokenAtlas-Client: matches cloud-ingest/src/handler.ts
+USER_AGENT = f"tokenatlas-antigravity-digest/{CLIENT_PROTOCOL}"
+MAX_ROWS = 200
+MAX_BODY = 250 * 1024
+MAX_ROW = 16 * 1024
+BUDGET = 4.5
+POST_TIMEOUT = 3.0
+QUARANTINE_CAP = 1024 * 1024
+MAX_RETRY_AFTER = 24 * 3600
+PERMANENT = ("conflict", "rejected", "row_too_large", "suppressed")
 CONVERSATION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", re.ASCII)
 ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", re.ASCII)
 ORIGIN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", re.ASCII)
@@ -334,9 +352,313 @@ def _chmod_quiet(path: Path, mode: int) -> None:
         pass
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None  # a redirected POST would silently become a GET with no body
+
+
+class PostResult:
+    """Outcome of one POST. Truthy only for a 2xx; ``status`` is None when no HTTP answer arrived at all."""
+
+    def __init__(self, status=None, retry_after=None, body=b""):
+        self.status, self.retry_after, self.body = status, retry_after, body
+
+    def __bool__(self):
+        return self.status is not None and 200 <= self.status < 300
+
+
+def _retry_seconds(value) -> int | None:
+    """Retry-After as seconds from now: delta-seconds or an HTTP-date."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    value = value.strip()
+    if value.isascii() and value.isdigit():
+        return int(value) if len(value) <= 10 else MAX_RETRY_AFTER
+    try:
+        when = parsedate_to_datetime(value)
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        return max(0, math.ceil(when.timestamp() - time.time()))
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
+def _post(url: str, token: str, body: bytes, timeout: float = POST_TIMEOUT) -> PostResult:
+    local = re.match(r"http://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?/", url)
+    if not url.startswith("https://") and not local:
+        return PostResult()  # never send a bearer token in clear text
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/x-ndjson",
+            "Authorization": f"Bearer {token}",
+            "X-TokenAtlas-Client": CLIENT_PROTOCOL,
+            "User-Agent": USER_AGENT,
+        },
+    )
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect).open(
+            req, timeout=max(0.2, timeout)
+        ) as resp:
+            return PostResult(resp.status, None, resp.read(1024 * 1024))
+    except urllib.error.HTTPError as exc:
+        retry = _retry_seconds(exc.headers.get("Retry-After") if exc.headers else None)
+        try:
+            return PostResult(exc.code, retry, exc.read(1024 * 1024))
+        except (OSError, http.client.HTTPException):
+            return PostResult(exc.code, retry)
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
+        return PostResult()
+
+
+def _load_send_state(state: Path) -> dict:
+    try:
+        data = json.loads((state / "send-state.json").read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _mutate_state(state: Path, change) -> bool:
+    try:
+        with (state / ".state.lock").open("w", encoding="utf-8") as lock:
+            end = time.monotonic() + STATE_LOCK_WAIT
+            if _hook_deadline is not None:
+                end = min(end, _hook_deadline)
+            while fcntl:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    if time.monotonic() >= end:
+                        return False
+                    time.sleep(0.02)
+            now = _load_send_state(state)
+            change(now)
+            tmp = state / f"send-state.json.{os.getpid()}.tmp"
+            tmp.write_text(json.dumps(now, separators=(",", ":")), encoding="utf-8")
+            _chmod_quiet(tmp, 0o600)
+            os.replace(tmp, state / "send-state.json")
+        return True
+    except OSError:
+        return False
+
+
+def _save_send_state(state: Path, data: dict, before: dict, session: str) -> bool:
+    def change(now: dict) -> None:
+        for key in ("backoff_until", "failures", "disabled_for", "last_ok"):
+            if data.get(key) != before.get(key):
+                if data.get(key) is None:
+                    now.pop(key, None)
+                else:
+                    now[key] = data[key]
+        if data.get("retry_until") != before.get("retry_until"):
+            now["retry_until"] = max(float(now.get("retry_until", 0)), float(data["retry_until"]))
+        now["quarantined"] = int(now.get("quarantined", 0)) + int(data.get("quarantined", 0)) - int(before.get("quarantined", 0))
+        if session in data.get("queued", {}):
+            now.setdefault("queued", {})[session] = data["queued"][session]
+
+    return _mutate_state(state, change)
+
+
+def _token_tag(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()[:16]
+
+
+def _warn(state: Path, text: str) -> None:
+    try:
+        path = state / "WARNING.txt"
+        path.write_text(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {text}\n", encoding="utf-8")
+        _chmod_quiet(path, 0o600)
+    except OSError:
+        pass
+
+
+def _quarantine(state: Path, send: dict, line: bytes, status: str, code: str | None = None) -> None:
+    send["quarantined"] = int(send.get("quarantined", 0)) + 1
+    path = state / "quarantine.jsonl"
+    try:
+        if path.exists() and path.stat().st_size > QUARANTINE_CAP:
+            return
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"status": status, "code": code, "row": line.decode("utf-8", "replace").strip()}, separators=(",", ":")) + "\n")
+        _chmod_quiet(path, 0o600)
+    except OSError:
+        pass
+
+
+def _backoff(send: dict, retry_after: int | None, fixed: int | None = None) -> None:
+    send["failures"] = int(send.get("failures", 0)) + 1
+    if retry_after is not None:
+        send["retry_until"] = max(float(send.get("retry_until", 0)), time.time() + min(max(retry_after, 1), MAX_RETRY_AFTER))
+        return
+    send["backoff_until"] = time.time() + (fixed if fixed is not None else min(30 * 2 ** (send["failures"] - 1), 3600))
+
+
+def _from_worker(res: PostResult) -> bool:
+    try:
+        return isinstance(json.loads(res.body).get("error"), dict)
+    except (ValueError, AttributeError, TypeError):
+        return False
+
+
+def _take(lines: list[bytes], max_rows: int) -> int:
+    count, size = 0, 0
+    for line in lines[:max_rows]:
+        if count and size + len(line) > MAX_BODY:
+            break
+        count, size = count + 1, size + len(line)
+    return max(count, 1)
+
+
+def _write_queue(pending: Path, lines: list[bytes]) -> None:
+    if not lines:
+        pending.write_bytes(b"")
+        _chmod_quiet(pending, 0o600)
+        return
+    tmp = pending.with_name(pending.name + ".tmp")
+    tmp.write_bytes(b"".join(lines))
+    _chmod_quiet(tmp, 0o600)
+    os.replace(tmp, pending)
+
+
+def _count_rows(path: Path) -> int:
+    count = 0
+    try:
+        with path.open("rb") as fh:
+            while chunk := fh.read(1 << 20):
+                count += chunk.count(b"\n")
+    except OSError:
+        pass
+    return count
+
+
+def _fallback_floor(state: Path) -> float:
+    try:
+        return float((state / "retry_until.fallback").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0.0
+
+
+def _keep_fallback(state: Path, until: float) -> None:
+    try:
+        tmp = state / f"retry_until.fallback.{os.getpid()}.tmp"
+        tmp.write_text(str(max(until, _fallback_floor(state))), encoding="utf-8")
+        _chmod_quiet(tmp, 0o600)
+        os.replace(tmp, state / "retry_until.fallback")
+    except OSError:
+        pass
+
+
+def _retry_deadline(state: Path, send: dict) -> float:
+    return max(float(send.get("retry_until", 0)), float(_load_send_state(state).get("retry_until", 0) or 0), _fallback_floor(state))
+
+
+def _with_wire_meta(line: bytes, cid: str) -> bytes:
+    try:
+        row = json.loads(line)
+    except ValueError:
+        return line
+    if isinstance(row, dict):
+        changed = False
+        if row.get("harness") != "antigravity":
+            row["harness"] = "antigravity"
+            changed = True
+        if "session" not in row:
+            row["session"] = cid
+            changed = True
+        if changed:
+            return json.dumps(row, separators=(",", ":")).encode("utf-8") + b"\n"
+    return line
+
+
+def _send_queue(pending: Path, cid: str, url: str, token: str, state: Path, deadline: float, last_chance: bool = False) -> None:
+    send = _load_send_state(state)
+    before = json.loads(json.dumps(send))
+    lines: list[bytes] = []
+    queued = _count_rows(pending)
+    read = False
+    try:
+        if send.get("disabled_for") in (_token_tag(token), f"426:{CLIENT_PROTOCOL}"):
+            return
+        if time.time() < _retry_deadline(state, send):
+            return
+        if time.time() < float(send.get("backoff_until", 0)) and not last_chance:
+            return
+        lines = [l for l in pending.read_bytes().splitlines(keepends=True) if l.endswith(b"\n") and l.strip()]
+        read = True
+        max_rows = MAX_ROWS
+        while lines and deadline - time.monotonic() > 0.5:
+            if len(lines[0]) > MAX_ROW:
+                _quarantine(state, send, lines.pop(0), "row_too_large", "client_size_check")
+                _write_queue(pending, lines)
+                continue
+            if time.time() < _retry_deadline(state, send):
+                break
+            n = _take(lines, max_rows)
+            batch = [_with_wire_meta(l, cid) for l in lines[:n]]
+            res = _post(url, token, b"".join(batch), min(POST_TIMEOUT, deadline - time.monotonic() - 0.2))
+            if res.status == 200:
+                try:
+                    by_line = {}
+                    for r in json.loads(res.body)["results"]:
+                        number = r["line"]
+                        if type(number) is not int or number in by_line:
+                            raise ValueError("bad or repeated line number")
+                        by_line[number] = (r["status"], r.get("code"))
+                    if sorted(by_line) != list(range(1, len(batch) + 1)):
+                        raise ValueError("incomplete receipt")
+                    statuses = [by_line[i] for i in range(1, len(batch) + 1)]
+                except (ValueError, KeyError, TypeError):
+                    _backoff(send, None)
+                    break
+                kept = []
+                for line, (status, code) in zip(batch, statuses):
+                    if status in ("accepted", "duplicate"):
+                        continue
+                    if status in PERMANENT:
+                        _quarantine(state, send, line, status, code)
+                    else:
+                        kept.append(line)
+                lines = kept + lines[n:]
+                _write_queue(pending, lines)
+                if kept:
+                    _backoff(send, None, fixed=300)
+                    break
+                send["failures"], send["last_ok"] = 0, time.time()
+            elif res.status == 413:
+                if n > 1:
+                    max_rows = max(1, n // 2)
+                    continue
+                _quarantine(state, send, lines.pop(0), "row_too_large", "http_413")
+                _write_queue(pending, lines)
+            elif res.status in (401, 403, 426) and not _from_worker(res):
+                _backoff(send, None)
+                break
+            elif res.status in (401, 403):
+                send["disabled_for"] = _token_tag(token)
+                _warn(state, f"ingest token rejected (HTTP {res.status}); sending is off until TOKENATLAS_CLOUD_TOKEN changes")
+                break
+            elif res.status == 426:
+                send["disabled_for"] = f"426:{CLIENT_PROTOCOL}"
+                _warn(state, "ingest endpoint requires a newer antigravity_cloud_digest.py (HTTP 426); sending is off until it is updated")
+                break
+            else:
+                _backoff(send, res.retry_after if res.status in (429, 503) else None)
+                break
+    finally:
+        send.setdefault("queued", {})[cid] = len(lines) if read else queued
+        if send != before and not _save_send_state(state, send, before, cid) and send.get("retry_until") != before.get("retry_until"):
+            _keep_fallback(state, float(send["retry_until"]))
+
+
 def _run(payload: object, state: Path) -> int:
+    global _hook_deadline
     if not isinstance(payload, dict):
         return 0
+    deadline = _hook_deadline = time.monotonic() + BUDGET
     raw_transcript = payload.get("transcriptPath") or payload.get("transcript_path")
     if not isinstance(raw_transcript, str) or not raw_transcript.strip():
         return 0
@@ -360,40 +682,54 @@ def _run(payload: object, state: Path) -> int:
         or payload.get("workspace_path")
         or payload.get("cwd")
     )
+    event = payload.get("hook_event_name") or payload.get("hookEventName")
+    url, token = os.getenv("TOKENATLAS_CLOUD_URL"), os.getenv("TOKENATLAS_CLOUD_TOKEN", "")
 
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     _chmod_quiet(state, 0o700)
-
-    if not transcript.is_file():
-        return 0
 
     lock = _locked(state, cid)
     if lock is None:
         return 0
 
+    pending = state / f"{cid}.pending.jsonl"
+    digested_count = 0
     with lock:
-        offset_file = state / f"{cid}.offset"
         try:
-            saved = json.loads(offset_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            saved = None
+            if transcript.is_file():
+                offset_file = state / f"{cid}.offset"
+                try:
+                    saved = json.loads(offset_file.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    saved = None
 
-        rows, new_offset, head, hashed = _scan(transcript, saved, origin=origin, cwd=cwd)
-        if rows:
-            spool = state / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
-            spool.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            with spool.open("a", encoding="utf-8") as fh:
-                fh.write("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows))
-            _chmod_quiet(spool, 0o600)
-
-        tmp_offset = state / f"{cid}.offset.{os.getpid()}.tmp"
-        tmp_offset.write_text(
-            json.dumps({"offset": new_offset, "head": head, "hashed": hashed}, separators=(",", ":")),
-            encoding="utf-8",
-        )
-        _chmod_quiet(tmp_offset, 0o600)
-        os.replace(tmp_offset, offset_file)
-        return len(rows)
+                rows, new_offset, head, hashed = _scan(transcript, saved, origin=origin, cwd=cwd)
+                if rows:
+                    spool = state / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+                    spool.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    with spool.open("a", encoding="utf-8") as fh:
+                        fh.write("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows))
+                    _chmod_quiet(spool, 0o600)
+                    wire_rows = [{**r, "harness": "antigravity", "session": cid} for r in rows if r.get("created_at")]
+                    if wire_rows:
+                        with pending.open("a", encoding="utf-8") as fh:
+                            fh.write("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in wire_rows))
+                        _chmod_quiet(pending, 0o600)
+                tmp_offset = state / f"{cid}.offset.{os.getpid()}.tmp"
+                tmp_offset.write_text(
+                    json.dumps({"offset": new_offset, "head": head, "hashed": hashed}, separators=(",", ":")),
+                    encoding="utf-8",
+                )
+                _chmod_quiet(tmp_offset, 0o600)
+                os.replace(tmp_offset, offset_file)
+                digested_count = len(rows)
+        finally:
+            if url and pending.exists() and pending.stat().st_size:
+                try:
+                    _send_queue(pending, cid, url, token, state, deadline, event == "SessionEnd")
+                except Exception:  # noqa: BLE001 - offline or refused: keep the lines queued
+                    pass
+    return digested_count
 
 
 def run(payload: object, state: Path | None = None) -> int:
@@ -404,6 +740,7 @@ def run(payload: object, state: Path | None = None) -> int:
         return _run(payload, target)
     finally:
         os.umask(old_umask)
+        globals()["_hook_deadline"] = None
 
 
 def main() -> int:

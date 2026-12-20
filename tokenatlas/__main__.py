@@ -117,14 +117,28 @@ def _refresh_roots(history,name,found):
 
 
 def _sync_cloud(history,db):
-    """Pull the cloud service and import what came; the cloud copy is one more Claude root. Raises CloudSyncError when it cannot."""
+    """Pull the cloud service and import what came; Claude, Antigravity and Codex Cloud roots are imported when present. Raises CloudSyncError when it cannot."""
     from tokenatlas import cloud_sync
+    order=('ok','partial','missing','error')
+    rank=lambda s:order.index(s) if s in order else len(order)
     with progress.step('Pull cloud sessions'):
         pulled=cloud_sync.pull(db)
     with progress.step('Refresh cloud root'):
         imported=history.refresh('claude',Path(pulled['root']))
+    extra={}
+    status=imported['status']
+    if pulled.get('antigravity_root') and Path(pulled['antigravity_root']).is_dir():
+        with progress.step('Refresh Antigravity cloud root'):
+            ag_imported=history.refresh('antigravity',Path(pulled['antigravity_root']))
+        extra['antigravity_refresh']=ag_imported
+        status=max(status,ag_imported['status'],key=rank)
+    if pulled.get('codex_root') and Path(pulled['codex_root']).is_dir():
+        with progress.step('Refresh Codex cloud root'):
+            cx_imported=history.refresh('codex',Path(pulled['codex_root']))
+        extra['codex_refresh']=cx_imported
+        status=max(status,cx_imported['status'],key=rank)
     with progress.step('Update statusline cache'):statusline.refresh_cache(history)
-    return dict(pulled,status=imported['status'],refresh=imported)
+    return dict(pulled,status=status,refresh=imported,**extra)
 
 
 def refresh_all(history):
