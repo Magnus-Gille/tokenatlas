@@ -1012,10 +1012,10 @@ def collect_claude(
             existing_ep = existing.get("entrypoint")
             incoming_is_otel = incoming_ep == "claude-otel"
             existing_is_otel = existing_ep == "claude-otel"
-            # Local/transcript rows win cleanly over OTEL-derived rows on requestId merge,
-            # regardless of file order or slight timestamp skew.
-            local_wins_over_otel = incoming_is_otel and existing_ep is not None and not existing_is_otel
-            otel_replaced_by_local = existing_is_otel and incoming_ep is not None and not incoming_is_otel
+            # Any non-OTEL row (including entrypoint=None) is treated as local and wins cleanly
+            # over OTEL-derived rows on requestId merge, regardless of file order or timestamp skew.
+            local_wins_over_otel = incoming_is_otel and not existing_is_otel
+            otel_replaced_by_local = existing_is_otel and not incoming_is_otel
             latest = (timestamp >= existing["timestamp"] or otel_replaced_by_local) and not local_wins_over_otel
             for name, value in {
                 "model": None if quota is not None else _meta_text(message.get("model")),
@@ -1031,6 +1031,8 @@ def collect_claude(
                 "thread_kind": "subagent" if agent_id or is_subagent_path else None,
                 "agent": _meta_text(row.get("attributionAgent"), agent_id),
             }.items():
+                if name == "entrypoint" and local_wins_over_otel:
+                    continue
                 if value is not None and (latest or existing.get(name) is None):
                     existing[name] = value
             if (tariff := _claude_tariff(usage)) is not None:

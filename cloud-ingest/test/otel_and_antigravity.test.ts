@@ -215,6 +215,138 @@ describe("Claude Code OTEL /v1/otel ingest", () => {
     });
     assert.equal(proto.status, 415);
   });
+
+  it("converges metric+log with same request_id, forces claude-otel entrypoint, skips missing timeUnixNano and cumulative sums", async () => {
+    const s = await setup();
+    const sharedMetric = {
+      resourceMetrics: [
+        {
+          resource: { attributes: [{ key: "session.id", value: { stringValue: "sess-conv" } }] },
+          scopeMetrics: [
+            {
+              metrics: [
+                {
+                  name: "claude_code.token.usage",
+                  sum: {
+                    aggregationTemporality: 1,
+                    dataPoints: [
+                      {
+                        timeUnixNano: "1797768000000000000",
+                        asInt: "100",
+                        attributes: [
+                          { key: "type", value: { stringValue: "input" } },
+                          { key: "model", value: { stringValue: "claude-sonnet-5-5" } },
+                          { key: "request_id", value: { stringValue: "req-converge-1" } },
+                          { key: "entrypoint", value: { stringValue: "cli" } }, // spoof attempt
+                        ],
+                      },
+                      {
+                        timeUnixNano: "1797768000000000000",
+                        asInt: "20",
+                        attributes: [
+                          { key: "type", value: { stringValue: "output" } },
+                          { key: "model", value: { stringValue: "claude-sonnet-5-5" } },
+                          { key: "request_id", value: { stringValue: "req-converge-1" } },
+                        ],
+                      },
+                      {
+                        // missing timeUnixNano -> must be skipped
+                        asInt: "999",
+                        attributes: [
+                          { key: "type", value: { stringValue: "input" } },
+                          { key: "model", value: { stringValue: "claude-sonnet-5-5" } },
+                        ],
+                      },
+                    ],
+                  },
+                },
+                {
+                  name: "claude_code.token.usage",
+                  sum: {
+                    aggregationTemporality: 2, // CUMULATIVE -> must be skipped
+                    dataPoints: [
+                      {
+                        timeUnixNano: "1797768000000000000",
+                        asInt: "5000",
+                        attributes: [
+                          { key: "type", value: { stringValue: "input" } },
+                          { key: "model", value: { stringValue: "claude-sonnet-5-5" } },
+                        ],
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const mRes = await handle(s.deps, {
+      method: "POST",
+      path: "/v1/otel/v1/metrics",
+      query: {},
+      headers: { authorization: `Bearer ${s.ingest}`, "content-type": "application/json" },
+      body: JSON.stringify(sharedMetric),
+    });
+    assert.equal(mRes.status, 200);
+    const mBody = JSON.parse(mRes.body);
+    assert.equal(mBody.counts.accepted, 1);
+    assert.equal(mBody.skipped, 2); // missing timeUnixNano + cumulative datapoint
+
+    // Matching log with same (session, request_id, model, counters) converges to duplicate
+    const sharedLog = {
+      resourceLogs: [
+        {
+          resource: { attributes: [{ key: "session.id", value: { stringValue: "sess-conv" } }] },
+          scopeLogs: [
+            {
+              logRecords: [
+                {
+                  timeUnixNano: "1797768000000000000",
+                  body: { stringValue: "claude_code.api_request" },
+                  attributes: [
+                    { key: "model", value: { stringValue: "claude-sonnet-5-5" } },
+                    { key: "request_id", value: { stringValue: "req-converge-1" } },
+                    { key: "entrypoint", value: { stringValue: "cli" } }, // spoof attempt
+                    { key: "input_tokens", value: { intValue: "100" } },
+                    { key: "output_tokens", value: { intValue: "20" } },
+                    { key: "cache_read_tokens", value: { intValue: "0" } },
+                    { key: "cache_creation_tokens", value: { intValue: "0" } },
+                  ],
+                },
+                {
+                  // missing timeUnixNano -> must be skipped
+                  body: { stringValue: "claude_code.api_request" },
+                  attributes: [
+                    { key: "model", value: { stringValue: "claude-sonnet-5-5" } },
+                    { key: "input_tokens", value: { intValue: "10" } },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const lRes = await handle(s.deps, {
+      method: "POST",
+      path: "/v1/otel/v1/logs",
+      query: {},
+      headers: { authorization: `Bearer ${s.ingest}`, "content-type": "application/json" },
+      body: JSON.stringify(sharedLog),
+    });
+    assert.equal(lRes.status, 200);
+    const lBody = JSON.parse(lRes.body);
+    assert.equal(lBody.counts.duplicate, 1);
+    assert.equal(lBody.skipped, 1);
+
+    const rows = s.raw.prepare("SELECT row_json FROM events").all() as any[];
+    assert.equal(rows.length, 1);
+    assert.equal(JSON.parse(rows[0].row_json).entrypoint, "claude-otel");
+  });
 });
 
 describe("Antigravity cloud digest validation and ingest", () => {

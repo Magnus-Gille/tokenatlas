@@ -161,6 +161,46 @@ class OtelMergePrecedenceTests(unittest.TestCase):
             self.assertEqual(recs[0].output, 25)
             self.assertTrue(recs[0].output_final)
 
+    def test_local_row_with_none_entrypoint_not_overwritten_by_claude_otel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            local_no_ep = {
+                "type": "assistant",
+                "uuid": "loc_none",
+                "requestId": "req-none-ep",
+                "sessionId": "s1",
+                "cwd": "/repo/local",
+                "timestamp": "2026-12-20T12:00:05Z",
+                "message": {
+                    "id": "msg_none",
+                    "model": "claude-sonnet-5-5",
+                    "role": "assistant",
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 10, "output_tokens": 25, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+                },
+            }
+            otel_row = {
+                "type": "assistant",
+                "uuid": "otel_none",
+                "requestId": "req-none-ep",
+                "sessionId": "s1",
+                "entrypoint": "claude-otel",
+                "timestamp": "2026-12-20T12:00:10Z",
+                "message": {
+                    "id": "req-none-ep",
+                    "model": "claude-opus-5-5",
+                    "role": "assistant",
+                    "usage": {"input_tokens": 10, "output_tokens": 20, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+                },
+            }
+            (root / "a_local.jsonl").write_text(json.dumps(local_no_ep) + "\n", encoding="utf-8")
+            (root / "z_otel.jsonl").write_text(json.dumps(otel_row) + "\n", encoding="utf-8")
+            recs = why.collect_claude(root, START, END)
+            self.assertEqual(len(recs), 1)
+            self.assertEqual(recs[0].entrypoint, "unknown")  # not clobbered to claude-otel
+            self.assertEqual(recs[0].model, "claude-sonnet-5-5")
+            self.assertEqual(recs[0].cwd, "/repo/local")
+
 
 class CodexCloudDigestTests(unittest.TestCase):
     def test_text_free_allowlist_and_idempotent_dedupe_key(self):
@@ -196,6 +236,43 @@ class CodexCloudDigestTests(unittest.TestCase):
 
 
 class AntigravityCloudDigestShippingTests(unittest.TestCase):
+    def test_refuses_symlinks_and_main_exits_zero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            target_dir = base / "real_dir"
+            target_dir.mkdir()
+            secret_file = base / "secret.txt"
+            secret_file.write_text("KEEP", encoding="utf-8")
+
+            tr = base / "transcript.jsonl"
+            tr.write_text(json.dumps({
+                "step_index": 0,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-20T12:00:00Z",
+                "model": "gemini-4-neon",
+                "input_tokens": 100,
+                "output_tokens": 20,
+            }) + "\n", encoding="utf-8")
+
+            # Symlinked state directory must be refused without writing into target_dir.
+            sym_state = base / "sym_state"
+            sym_state.symlink_to(target_dir)
+            self.assertEqual(ag_digest.run({"conversationId": "c1", "transcriptPath": str(tr)}, state=sym_state), 0)
+            self.assertEqual(list(target_dir.iterdir()), [])
+
+            # Symlinked pending/spool/offset/lock files must be refused.
+            state = base / "state"
+            state.mkdir(mode=0o700)
+            (state / "c2.pending.jsonl").symlink_to(secret_file)
+            (state / "c2.offset").symlink_to(secret_file)
+            self.assertEqual(ag_digest.run({"conversationId": "c2", "transcriptPath": str(tr)}, state=state), 0)
+            self.assertEqual(secret_file.read_text(encoding="utf-8"), "KEEP")
+
+            import io
+            with mock.patch.dict(os.environ, {"TOKENATLAS_ANTIGRAVITY_CLOUD_STATE": str(sym_state)}), \
+                 mock.patch.object(sys, "stdin", io.StringIO(json.dumps({"conversationId": "c3", "transcriptPath": str(tr)}))):
+                self.assertEqual(ag_digest.main(), 0)
+
     def test_ships_batches_handles_413_429_and_401(self):
         responses = []
         received_batches = []
@@ -240,15 +317,28 @@ class AntigravityCloudDigestShippingTests(unittest.TestCase):
                 tr.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
 
                 url = f"http://127.0.0.1:{port}/v1/ingest"
-                # 1st attempt: 413 -> halves batch from 2 to 1; next 2 calls return 200 accepted
-                responses.extend([
-                    (413, {"Content-Type": "application/json"}, b'{"error":{"code":"payload_too_large","message":"too big"}}'),
-                    (200, {"Content-Type": "application/json"}, b'{"results":[{"line":1,"status":"accepted"}]}'),
-                    (200, {"Content-Type": "application/json"}, b'{"results":[{"line":1,"status":"accepted"}]}'),
-                ])
+                # Proxy 413 (no X-TokenAtlas-Api header) must back off without halving/quarantining.
+                responses.append((413, {"Content-Type": "text/html"}, b"<html>proxy too large</html>"))
                 with mock.patch.dict(os.environ, {"TOKENATLAS_CLOUD_URL": url, "TOKENATLAS_CLOUD_TOKEN": "tka_ingest_test"}):
                     count = ag_digest.run({"conversationId": "conv-1", "transcriptPath": str(tr)}, state=state)
                 self.assertEqual(count, 2)
+                self.assertEqual(len(received_batches[0]), 2)
+                send_state = json.loads((state / "send-state.json").read_text(encoding="utf-8"))
+                self.assertGreater(send_state["backoff_until"], 0)
+                self.assertEqual(send_state.get("quarantined", 0), 0)
+                # Clear backoff for worker 413 halving check.
+                send_state.pop("backoff_until", None)
+                (state / "send-state.json").write_text(json.dumps(send_state), encoding="utf-8")
+                received_batches.clear()
+
+                # Worker 413 (with X-TokenAtlas-Api header) -> halves batch from 2 to 1; next 2 calls return 200 accepted
+                responses.extend([
+                    (413, {"Content-Type": "application/json", "X-TokenAtlas-Api": "1"}, b'{"error":{"code":"payload_too_large","message":"too big"}}'),
+                    (200, {"Content-Type": "application/json", "X-TokenAtlas-Api": "1"}, b'{"results":[{"line":1,"status":"accepted"}]}'),
+                    (200, {"Content-Type": "application/json", "X-TokenAtlas-Api": "1"}, b'{"results":[{"line":1,"status":"accepted"}]}'),
+                ])
+                with mock.patch.dict(os.environ, {"TOKENATLAS_CLOUD_URL": url, "TOKENATLAS_CLOUD_TOKEN": "tka_ingest_test"}):
+                    ag_digest.run({"conversationId": "conv-1", "transcriptPath": str(tr)}, state=state)
                 self.assertEqual(len(received_batches[0]), 2)
                 self.assertEqual(len(received_batches[1]), 1)
                 self.assertEqual(len(received_batches[2]), 1)
@@ -265,7 +355,7 @@ class AntigravityCloudDigestShippingTests(unittest.TestCase):
                         "input_tokens": 300,
                         "output_tokens": 30,
                     }) + "\n")
-                responses.append((429, {"Retry-After": "120"}, b'{"error":{"code":"rate_limited","message":"wait"}}'))
+                responses.append((429, {"Retry-After": "120", "X-TokenAtlas-Api": "1"}, b'{"error":{"code":"rate_limited","message":"wait"}}'))
                 with mock.patch.dict(os.environ, {"TOKENATLAS_CLOUD_URL": url, "TOKENATLAS_CLOUD_TOKEN": "tka_ingest_test"}):
                     ag_digest.run({"conversationId": "conv-1", "transcriptPath": str(tr)}, state=state)
                 send_state = json.loads((state / "send-state.json").read_text(encoding="utf-8"))
@@ -275,7 +365,7 @@ class AntigravityCloudDigestShippingTests(unittest.TestCase):
                 # Reset retry_until and test 401 circuit breaker from Worker
                 send_state["retry_until"] = 0
                 (state / "send-state.json").write_text(json.dumps(send_state), encoding="utf-8")
-                responses.append((401, {"Content-Type": "application/json"}, b'{"error":{"code":"unauthorized","message":"bad token"}}'))
+                responses.append((401, {"Content-Type": "application/json", "X-TokenAtlas-Api": "1"}, b'{"error":{"code":"unauthorized","message":"bad token"}}'))
                 with mock.patch.dict(os.environ, {"TOKENATLAS_CLOUD_URL": url, "TOKENATLAS_CLOUD_TOKEN": "tka_ingest_bad"}):
                     ag_digest.run({"conversationId": "conv-1", "transcriptPath": str(tr)}, state=state)
                 send_state = json.loads((state / "send-state.json").read_text(encoding="utf-8"))

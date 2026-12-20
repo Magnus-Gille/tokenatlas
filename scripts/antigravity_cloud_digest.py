@@ -15,12 +15,14 @@ swallows all errors, and always exits 0. Standard library only.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import http.client
 import json
 import math
 import os
 import re
+import stat
 import sys
 import time
 import urllib.error
@@ -45,6 +47,7 @@ USER_AGENT = f"tokenatlas-antigravity-digest/{CLIENT_PROTOCOL}"
 MAX_ROWS = 200
 MAX_BODY = 250 * 1024
 MAX_ROW = 16 * 1024
+MAX_PENDING_BYTES = 16 * 1024 * 1024
 BUDGET = 4.5
 POST_TIMEOUT = 3.0
 QUARANTINE_CAP = 1024 * 1024
@@ -330,8 +333,127 @@ def _infer_cid_from_path(transcript: Path) -> str | None:
     return _valid_cid(transcript.parent.name)
 
 
+def _ensure_private_dir(path: Path) -> None:
+    """Create (0700) or verify directory chain without following symlinks."""
+    parts: list[Path] = []
+    cur = path
+    while True:
+        parts.append(cur)
+        try:
+            st = os.lstat(cur)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise PermissionError(errno.EPERM, f"{cur} is a symlink or not a directory")
+            break
+        except FileNotFoundError:
+            parent = cur.parent
+            if parent == cur:
+                raise
+            cur = parent
+    for target in reversed(parts[:-1]):
+        try:
+            os.mkdir(target, 0o700)
+        except FileExistsError:
+            pass
+        st = os.lstat(target)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise PermissionError(errno.EPERM, f"{target} is a symlink or not a directory")
+        _chmod_quiet(target, 0o700)
+    _chmod_quiet(path, 0o700)
+
+
+def _open_private_append(path: Path):
+    """Open a regular file for append without following symlinks (0600)."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(errno.EPERM, f"{path} is not a regular file")
+        if os.name != "nt" and hasattr(os, "fchmod"):
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+        return os.fdopen(fd, "a", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _open_private_lock(path: Path):
+    """Open a regular lock file without following symlinks (0600)."""
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(errno.EPERM, f"{path} is not a regular file")
+        if os.name != "nt" and hasattr(os, "fchmod"):
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+        return os.fdopen(fd, "r+", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _read_private_bytes(path: Path, max_bytes: int | None = None) -> bytes:
+    """Read a regular file without following symlinks (bounded by max_bytes when set)."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(errno.EPERM, f"{path} is not a regular file")
+        with os.fdopen(fd, "rb") as fh:
+            return fh.read() if max_bytes is None else fh.read(max_bytes)
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def _write_private_atomic(path: Path, data: bytes | str) -> None:
+    """Atomically write bytes/text to a regular file (0600) without following symlinks."""
+    try:
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise PermissionError(errno.EPERM, f"{path} is a symlink or not a regular file")
+    except FileNotFoundError:
+        pass
+    raw = data.encode("utf-8") if isinstance(data, str) else data
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp, flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(errno.EPERM, f"{tmp} is not a regular file")
+        if os.name != "nt" and hasattr(os, "fchmod"):
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def _locked(state: Path, cid: str):
-    lock = (state / f"{cid}.lock").open("w")
+    try:
+        lock = _open_private_lock(state / f"{cid}.lock")
+    except OSError:
+        return None
     end = time.monotonic() + LOCK_WAIT
     while fcntl:
         try:
@@ -360,8 +482,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 class PostResult:
     """Outcome of one POST. Truthy only for a 2xx; ``status`` is None when no HTTP answer arrived at all."""
 
-    def __init__(self, status=None, retry_after=None, body=b""):
-        self.status, self.retry_after, self.body = status, retry_after, body
+    def __init__(self, status=None, retry_after=None, body=b"", api_header=None):
+        self.status, self.retry_after, self.body, self.api_header = status, retry_after, body, api_header
 
     def __bool__(self):
         return self.status is not None and 200 <= self.status < 300
@@ -402,20 +524,22 @@ def _post(url: str, token: str, body: bytes, timeout: float = POST_TIMEOUT) -> P
         with urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect).open(
             req, timeout=max(0.2, timeout)
         ) as resp:
-            return PostResult(resp.status, None, resp.read(1024 * 1024))
+            api_hdr = resp.headers.get("X-TokenAtlas-Api") if resp.headers else None
+            return PostResult(resp.status, None, resp.read(1024 * 1024), api_hdr)
     except urllib.error.HTTPError as exc:
         retry = _retry_seconds(exc.headers.get("Retry-After") if exc.headers else None)
+        api_hdr = exc.headers.get("X-TokenAtlas-Api") if exc.headers else None
         try:
-            return PostResult(exc.code, retry, exc.read(1024 * 1024))
+            return PostResult(exc.code, retry, exc.read(1024 * 1024), api_hdr)
         except (OSError, http.client.HTTPException):
-            return PostResult(exc.code, retry)
+            return PostResult(exc.code, retry, b"", api_hdr)
     except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
         return PostResult()
 
 
 def _load_send_state(state: Path) -> dict:
     try:
-        data = json.loads((state / "send-state.json").read_text(encoding="utf-8"))
+        data = json.loads(_read_private_bytes(state / "send-state.json", 256 * 1024).decode("utf-8"))
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
@@ -423,7 +547,7 @@ def _load_send_state(state: Path) -> dict:
 
 def _mutate_state(state: Path, change) -> bool:
     try:
-        with (state / ".state.lock").open("w", encoding="utf-8") as lock:
+        with _open_private_lock(state / ".state.lock") as lock:
             end = time.monotonic() + STATE_LOCK_WAIT
             if _hook_deadline is not None:
                 end = min(end, _hook_deadline)
@@ -437,10 +561,7 @@ def _mutate_state(state: Path, change) -> bool:
                     time.sleep(0.02)
             now = _load_send_state(state)
             change(now)
-            tmp = state / f"send-state.json.{os.getpid()}.tmp"
-            tmp.write_text(json.dumps(now, separators=(",", ":")), encoding="utf-8")
-            _chmod_quiet(tmp, 0o600)
-            os.replace(tmp, state / "send-state.json")
+            _write_private_atomic(state / "send-state.json", json.dumps(now, separators=(",", ":")))
         return True
     except OSError:
         return False
@@ -469,9 +590,7 @@ def _token_tag(token: str) -> str:
 
 def _warn(state: Path, text: str) -> None:
     try:
-        path = state / "WARNING.txt"
-        path.write_text(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {text}\n", encoding="utf-8")
-        _chmod_quiet(path, 0o600)
+        _write_private_atomic(state / "WARNING.txt", f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {text}\n")
     except OSError:
         pass
 
@@ -480,11 +599,12 @@ def _quarantine(state: Path, send: dict, line: bytes, status: str, code: str | N
     send["quarantined"] = int(send.get("quarantined", 0)) + 1
     path = state / "quarantine.jsonl"
     try:
-        if path.exists() and path.stat().st_size > QUARANTINE_CAP:
-            return
-        with path.open("a", encoding="utf-8") as fh:
+        if path.exists():
+            st = os.lstat(path)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > QUARANTINE_CAP:
+                return
+        with _open_private_append(path) as fh:
             fh.write(json.dumps({"status": status, "code": code, "row": line.decode("utf-8", "replace").strip()}, separators=(",", ":")) + "\n")
-        _chmod_quiet(path, 0o600)
     except OSError:
         pass
 
@@ -498,6 +618,8 @@ def _backoff(send: dict, retry_after: int | None, fixed: int | None = None) -> N
 
 
 def _from_worker(res: PostResult) -> bool:
+    if not res.api_header:
+        return False
     try:
         return isinstance(json.loads(res.body).get("error"), dict)
     except (ValueError, AttributeError, TypeError):
@@ -514,22 +636,14 @@ def _take(lines: list[bytes], max_rows: int) -> int:
 
 
 def _write_queue(pending: Path, lines: list[bytes]) -> None:
-    if not lines:
-        pending.write_bytes(b"")
-        _chmod_quiet(pending, 0o600)
-        return
-    tmp = pending.with_name(pending.name + ".tmp")
-    tmp.write_bytes(b"".join(lines))
-    _chmod_quiet(tmp, 0o600)
-    os.replace(tmp, pending)
+    _write_private_atomic(pending, b"".join(lines))
 
 
 def _count_rows(path: Path) -> int:
     count = 0
     try:
-        with path.open("rb") as fh:
-            while chunk := fh.read(1 << 20):
-                count += chunk.count(b"\n")
+        data = _read_private_bytes(path, MAX_PENDING_BYTES)
+        count = data.count(b"\n")
     except OSError:
         pass
     return count
@@ -537,17 +651,14 @@ def _count_rows(path: Path) -> int:
 
 def _fallback_floor(state: Path) -> float:
     try:
-        return float((state / "retry_until.fallback").read_text(encoding="utf-8"))
+        return float(_read_private_bytes(state / "retry_until.fallback", 256).decode("utf-8"))
     except (OSError, ValueError):
         return 0.0
 
 
 def _keep_fallback(state: Path, until: float) -> None:
     try:
-        tmp = state / f"retry_until.fallback.{os.getpid()}.tmp"
-        tmp.write_text(str(max(until, _fallback_floor(state))), encoding="utf-8")
-        _chmod_quiet(tmp, 0o600)
-        os.replace(tmp, state / "retry_until.fallback")
+        _write_private_atomic(state / "retry_until.fallback", str(max(until, _fallback_floor(state))))
     except OSError:
         pass
 
@@ -587,7 +698,7 @@ def _send_queue(pending: Path, cid: str, url: str, token: str, state: Path, dead
             return
         if time.time() < float(send.get("backoff_until", 0)) and not last_chance:
             return
-        lines = [l for l in pending.read_bytes().splitlines(keepends=True) if l.endswith(b"\n") and l.strip()]
+        lines = [l for l in _read_private_bytes(pending, MAX_PENDING_BYTES).splitlines(keepends=True) if l.endswith(b"\n") and l.strip()]
         read = True
         max_rows = MAX_ROWS
         while lines and deadline - time.monotonic() > 0.5:
@@ -629,6 +740,9 @@ def _send_queue(pending: Path, cid: str, url: str, token: str, state: Path, dead
                     break
                 send["failures"], send["last_ok"] = 0, time.time()
             elif res.status == 413:
+                if not _from_worker(res):
+                    _backoff(send, None)
+                    break
                 if n > 1:
                     max_rows = max(1, n // 2)
                     continue
@@ -685,8 +799,10 @@ def _run(payload: object, state: Path) -> int:
     event = payload.get("hook_event_name") or payload.get("hookEventName")
     url, token = os.getenv("TOKENATLAS_CLOUD_URL"), os.getenv("TOKENATLAS_CLOUD_TOKEN", "")
 
-    state.mkdir(parents=True, exist_ok=True, mode=0o700)
-    _chmod_quiet(state, 0o700)
+    try:
+        _ensure_private_dir(state)
+    except OSError:
+        return 0
 
     lock = _locked(state, cid)
     if lock is None:
@@ -699,32 +815,41 @@ def _run(payload: object, state: Path) -> int:
             if transcript.is_file():
                 offset_file = state / f"{cid}.offset"
                 try:
-                    saved = json.loads(offset_file.read_text(encoding="utf-8"))
+                    saved = json.loads(_read_private_bytes(offset_file, 64 * 1024).decode("utf-8"))
                 except (OSError, ValueError):
                     saved = None
 
                 rows, new_offset, head, hashed = _scan(transcript, saved, origin=origin, cwd=cwd)
                 if rows:
                     spool = state / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
-                    spool.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                    with spool.open("a", encoding="utf-8") as fh:
+                    _ensure_private_dir(spool.parent)
+                    with _open_private_append(spool) as fh:
                         fh.write("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows))
-                    _chmod_quiet(spool, 0o600)
                     wire_rows = [{**r, "harness": "antigravity", "session": cid} for r in rows if r.get("created_at")]
                     if wire_rows:
-                        with pending.open("a", encoding="utf-8") as fh:
-                            fh.write("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in wire_rows))
-                        _chmod_quiet(pending, 0o600)
-                tmp_offset = state / f"{cid}.offset.{os.getpid()}.tmp"
-                tmp_offset.write_text(
+                        try:
+                            cur_size = os.lstat(pending).st_size if pending.exists() else 0
+                        except OSError:
+                            cur_size = MAX_PENDING_BYTES
+                        if cur_size < MAX_PENDING_BYTES:
+                            payload_text = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in wire_rows)
+                            if cur_size + len(payload_text.encode("utf-8")) <= MAX_PENDING_BYTES:
+                                with _open_private_append(pending) as fh:
+                                    fh.write(payload_text)
+                _write_private_atomic(
+                    offset_file,
                     json.dumps({"offset": new_offset, "head": head, "hashed": hashed}, separators=(",", ":")),
-                    encoding="utf-8",
                 )
-                _chmod_quiet(tmp_offset, 0o600)
-                os.replace(tmp_offset, offset_file)
                 digested_count = len(rows)
+        except OSError:
+            return digested_count
         finally:
-            if url and pending.exists() and pending.stat().st_size:
+            try:
+                pst = os.lstat(pending)
+                has_pending = stat.S_ISREG(pst.st_mode) and pst.st_size > 0
+            except OSError:
+                has_pending = False
+            if url and has_pending:
                 try:
                     _send_queue(pending, cid, url, token, state, deadline, event == "SessionEnd")
                 except Exception:  # noqa: BLE001 - offline or refused: keep the lines queued

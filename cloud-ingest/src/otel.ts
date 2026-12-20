@@ -101,7 +101,7 @@ function safeLabel(raw: string | undefined): string | undefined {
   return raw && LABEL.test(raw) ? raw : undefined;
 }
 
-function nanoToIso(raw: unknown, fallbackIso: string): string {
+function nanoToIso(raw: unknown): string | null {
   if (typeof raw === "string" || typeof raw === "number") {
     const text = String(raw);
     if (/^\d{10,22}$/.test(text)) {
@@ -111,7 +111,11 @@ function nanoToIso(raw: unknown, fallbackIso: string): string {
       }
     }
   }
-  return fallbackIso;
+  return null;
+}
+
+function isDeltaTemporality(value: unknown): boolean {
+  return value === undefined || value === null || value === 1 || value === "AGGREGATION_TEMPORALITY_DELTA";
 }
 
 function safeSession(raw: string | undefined): string {
@@ -133,7 +137,6 @@ async function buildClaudeRow(input: {
   timestamp: string;
   model?: string;
   requestId?: string;
-  entrypoint?: string;
   serviceTier?: string;
   speed?: string;
   usage: {
@@ -151,24 +154,38 @@ async function buildClaudeRow(input: {
     (counters.cache_creation_input_tokens ?? 0);
   if (total <= 0) return null;
 
-  const idSeed = JSON.stringify([
-    "otel",
-    input.kind,
-    input.session,
-    input.requestId ?? input.timestamp,
-    input.model ?? "",
-    counters.input_tokens ?? 0,
-    counters.output_tokens ?? 0,
-    counters.cache_read_input_tokens ?? 0,
-    counters.cache_creation_input_tokens ?? 0,
-  ]);
+  // Omit `kind` when requestId is present so a metric and log carrying the same
+  // (session, request_id) converge to the same uuid / dedupe_key.
+  const idSeed = input.requestId
+    ? JSON.stringify([
+        "otel",
+        input.session,
+        input.requestId,
+        input.model ?? "",
+        counters.input_tokens ?? 0,
+        counters.output_tokens ?? 0,
+        counters.cache_read_input_tokens ?? 0,
+        counters.cache_creation_input_tokens ?? 0,
+      ])
+    : JSON.stringify([
+        "otel",
+        input.kind,
+        input.session,
+        input.timestamp,
+        input.model ?? "",
+        counters.input_tokens ?? 0,
+        counters.output_tokens ?? 0,
+        counters.cache_read_input_tokens ?? 0,
+        counters.cache_creation_input_tokens ?? 0,
+      ]);
   const uuid = `otel_${(await sha256Hex(idSeed)).slice(0, 32)}`;
 
-  const usage: Record<string, string | number> = {};
-  if (counters.input_tokens !== undefined) usage.input_tokens = counters.input_tokens;
-  if (counters.output_tokens !== undefined) usage.output_tokens = counters.output_tokens;
-  if (counters.cache_read_input_tokens !== undefined) usage.cache_read_input_tokens = counters.cache_read_input_tokens;
-  if (counters.cache_creation_input_tokens !== undefined) usage.cache_creation_input_tokens = counters.cache_creation_input_tokens;
+  const usage: Record<string, string | number> = {
+    input_tokens: counters.input_tokens ?? 0,
+    output_tokens: counters.output_tokens ?? 0,
+    cache_read_input_tokens: counters.cache_read_input_tokens ?? 0,
+    cache_creation_input_tokens: counters.cache_creation_input_tokens ?? 0,
+  };
   if (input.serviceTier) usage.service_tier = input.serviceTier;
   if (input.speed) usage.speed = input.speed;
 
@@ -186,7 +203,7 @@ async function buildClaudeRow(input: {
     uuid,
     timestamp: input.timestamp,
     type: "assistant",
-    entrypoint: input.entrypoint ?? "claude-otel",
+    entrypoint: "claude-otel",
     message: msg,
   };
   if (input.requestId) wire.requestId = input.requestId;
@@ -195,7 +212,7 @@ async function buildClaudeRow(input: {
   return validated.ok ? validated : null;
 }
 
-export async function parseOtelPayload(body: string, receivedAt: string): Promise<OtelParseResult | OtelParseError> {
+export async function parseOtelPayload(body: string, _receivedAt: string): Promise<OtelParseResult | OtelParseError> {
   if (!body.trim()) {
     return { ok: false, status: 400, code: "empty", message: "empty OTLP payload" };
   }
@@ -220,7 +237,6 @@ export async function parseOtelPayload(body: string, receivedAt: string): Promis
       timestamp: string;
       model?: string;
       requestId?: string;
-      entrypoint?: string;
       usage: {
         input_tokens?: number;
         output_tokens?: number;
@@ -239,10 +255,20 @@ export async function parseOtelPayload(body: string, receivedAt: string): Promis
         if (!isObject(sm) || !Array.isArray(sm.metrics)) continue;
         for (const metric of sm.metrics) {
           if (!isObject(metric) || metric.name !== "claude_code.token.usage") continue;
-          const dataObj = isObject(metric.sum) ? metric.sum : isObject(metric.gauge) ? metric.gauge : null;
+          const isSum = isObject(metric.sum);
+          const dataObj = isSum ? (metric.sum as Record<string, unknown>) : isObject(metric.gauge) ? (metric.gauge as Record<string, unknown>) : null;
           if (!dataObj || !Array.isArray(dataObj.dataPoints)) continue;
+          if (isSum && !isDeltaTemporality(dataObj.aggregationTemporality)) {
+            skipped += dataObj.dataPoints.length;
+            continue;
+          }
           for (const dp of dataObj.dataPoints) {
             if (!isObject(dp)) {
+              skipped++;
+              continue;
+            }
+            const timestamp = nanoToIso(dp.timeUnixNano);
+            if (!timestamp) {
               skipped++;
               continue;
             }
@@ -257,12 +283,10 @@ export async function parseOtelPayload(body: string, receivedAt: string): Promis
             const session = await deriveSession(attrs, resAttrs);
             const model = safeTag(attrStr(attrs, "model"));
             const requestId = safeId(attrStr(attrs, "request_id", "request.id", "requestId"));
-            const entrypoint = safeTag(attrStr(attrs, "entrypoint")) ?? "claude-otel";
-            const timestamp = nanoToIso(dp.timeUnixNano, receivedAt);
-            const gKey = JSON.stringify([session, requestId ?? timestamp, model ?? "", entrypoint]);
+            const gKey = JSON.stringify([session, requestId ?? timestamp, model ?? ""]);
             let group = metricGroups.get(gKey);
             if (!group) {
-              group = { session, timestamp, model, requestId, entrypoint, usage: {} };
+              group = { session, timestamp, model, requestId, usage: {} };
               metricGroups.set(gKey, group);
             }
             group.usage[field] = (group.usage[field] ?? 0) + value;
@@ -306,13 +330,16 @@ export async function parseOtelPayload(body: string, receivedAt: string): Promis
           if (rows.length >= MAX_OTEL_ROWS) {
             return { ok: false, status: 413, code: "too_many_rows", message: `at most ${MAX_OTEL_ROWS} normalized rows per request` };
           }
+          const timestamp = nanoToIso(lr.timeUnixNano ?? lr.observedTimeUnixNano);
+          if (!timestamp) {
+            skipped++;
+            continue;
+          }
           const session = await deriveSession(attrs, resAttrs);
           const model = safeTag(attrStr(attrs, "model"));
           const requestId = safeId(attrStr(attrs, "request_id", "request.id", "requestId"));
-          const entrypoint = safeTag(attrStr(attrs, "entrypoint")) ?? "claude-otel";
           const serviceTier = safeLabel(attrStr(attrs, "service_tier", "service.tier"));
           const speed = safeLabel(attrStr(attrs, "speed"));
-          const timestamp = nanoToIso(lr.timeUnixNano ?? lr.observedTimeUnixNano, receivedAt);
           const usage = {
             input_tokens: attrCounter(attrs, "input_tokens"),
             output_tokens: attrCounter(attrs, "output_tokens"),
@@ -325,7 +352,6 @@ export async function parseOtelPayload(body: string, receivedAt: string): Promis
             timestamp,
             model,
             requestId,
-            entrypoint,
             serviceTier,
             speed,
             usage,

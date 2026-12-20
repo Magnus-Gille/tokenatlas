@@ -133,12 +133,28 @@ Claude Code telemetry directly on:
 - `POST /v1/otel/v1/metrics`
 - `POST /v1/otel/v1/logs`
 
-Configure Claude Code with an `ingest` bearer token (`tka_ingest_...`):
+Configure Claude Code with an `ingest` bearer token (`tka_ingest_...`). **Enable only one exporter** — do **not**
+enable both `OTEL_LOGS_EXPORTER=otlp` and `OTEL_METRICS_EXPORTER=otlp` against `/v1/otel` simultaneously, or requests
+without a shared `request_id` can be counted twice:
+
+**Option A — Logs (preferred, carries `request_id` per API request):**
+
+```bash
+export CLAUDE_CODE_ENABLE_TELEMETRY=1
+export OTEL_LOGS_EXPORTER=otlp
+export OTEL_METRICS_EXPORTER=none
+export OTEL_EXPORTER_OTLP_PROTOCOL=http/json
+export OTEL_EXPORTER_OTLP_ENDPOINT="https://<your-worker-host>/v1/otel"
+export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer tka_ingest_..."
+```
+
+**Option B — Delta metrics:**
 
 ```bash
 export CLAUDE_CODE_ENABLE_TELEMETRY=1
 export OTEL_METRICS_EXPORTER=otlp
-export OTEL_LOGS_EXPORTER=otlp
+export OTEL_LOGS_EXPORTER=none
+export OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta
 export OTEL_EXPORTER_OTLP_PROTOCOL=http/json
 export OTEL_EXPORTER_OTLP_ENDPOINT="https://<your-worker-host>/v1/otel"
 export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer tka_ingest_..."
@@ -147,14 +163,18 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer tka_ingest_..."
 Notes:
 
 - `OTEL_EXPORTER_OTLP_PROTOCOL=http/json` is required (`application/x-protobuf` is rejected with HTTP 415).
+- Cumulative sum metrics (`aggregationTemporality: 2`) and records missing a valid `timeUnixNano` are skipped so retries
+  and flushes are never double-counted or given nondeterministic dedupe keys.
 - Only `claude_code.token.usage` metric data points (`type`: `input`, `output`, `cacheRead`, `cacheCreation`, `model`,
   `session.id`) and `claude_code.api_request` log records (`model`, `input_tokens`, `output_tokens`, `cache_read_tokens`,
   `cache_creation_tokens`, `session.id`, `request_id`) are accepted. No prompt, response, or arbitrary text attributes
   are stored.
-- Rows are normalized into Claude-compatible digest rows (`entrypoint: "claude-otel"`) with deterministic `dedupe_key`s,
-  so exporter retries are idempotent and do not double-count.
+- Rows are normalized into Claude-compatible digest rows with `entrypoint: "claude-otel"` (any incoming `entrypoint`
+  attribute is ignored) and deterministic `dedupe_key`s. When `request_id` is present, metrics and logs for the same
+  `(session, request_id)` omit `kind` from their seed so they converge to the same `uuid`/`dedupe_key`.
 - When `tokenatlas sync-cloud` imports OTEL rows alongside local transcripts, matching `request_id` rows merge cleanly
-  and local transcript metadata wins over `claude-otel` regardless of file order or slight timestamp skew.
+  and local transcript metadata (including `entrypoint: None`) wins over `claude-otel` regardless of file order or
+  slight timestamp skew.
 
 ## Antigravity cloud digest shipping (TOKEN-234)
 

@@ -178,15 +178,28 @@ def clean_codex_cloud_row(row):
     return out
 
 
-def clean_row(row):
-    """The row reduced to what a digest may carry, or None when it is not a digest row at all."""
+def _row_harness(row):
+    """Canonical harness name for a raw cloud event row, or None when unsupported."""
     if not isinstance(row, dict):
         return None
-    if row.get("harness") == "antigravity":
+    h = row.get("harness")
+    if h == "antigravity":
+        return "antigravity"
+    if h == "codex" or row.get("origin") == "codex-cloud" or row.get("entrypoint") == "codex-cloud":
+        return "codex"
+    if h in (None, "claude"):
+        return "claude"
+    return None
+
+
+def clean_row(row):
+    """The row reduced to what a digest may carry, or None when it is not a digest row at all."""
+    harness = _row_harness(row)
+    if harness == "antigravity":
         return clean_antigravity_row(row)
-    if row.get("harness") == "codex" or row.get("origin") == "codex-cloud" or row.get("entrypoint") == "codex-cloud":
+    if harness == "codex":
         return clean_codex_cloud_row(row)
-    if row.get("harness") not in (None, "claude"):
+    if harness != "claude":
         return None
     if row.get("type") not in ("assistant", "user"):
         return None
@@ -215,13 +228,15 @@ def clean_envelope(line):
     if not (isinstance(seq, int) and not isinstance(seq, bool) and 0 <= seq < INT_LIMIT and isinstance(key, str) and DEDUPE_KEY.fullmatch(key)):
         return None
     raw_row = env.get("row")
-    harness = raw_row.get("harness") if isinstance(raw_row, dict) else None
+    harness = _row_harness(raw_row)
     if harness in ("antigravity", "codex"):
         if not (isinstance(session, str) and ".." not in session and AG_SESSION_ID.fullmatch(session) and path == ""):
             return None
-    else:
+    elif harness == "claude":
         if not (isinstance(session, str) and SESSION_ID.fullmatch(session) and isinstance(path, str) and REL_PATH.fullmatch(path)):
             return None
+    else:
+        return None
     row = clean_row(raw_row)
     if row is None:
         return None
