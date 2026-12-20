@@ -333,16 +333,31 @@ def _infer_cid_from_path(transcript: Path) -> str | None:
     return _valid_cid(transcript.parent.name)
 
 
+def _is_link_or_reparse(st: os.stat_result) -> bool:
+    """True for POSIX symlinks or Windows reparse points (symlinks, junctions, mount points)."""
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)
+
+
+def _reject_symlink_file(path: Path) -> None:
+    """Refuse symlinks/reparse points and non-regular files via lstat before open (needed on Windows where O_NOFOLLOW is absent)."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if _is_link_or_reparse(st) or not stat.S_ISREG(st.st_mode):
+        raise PermissionError(errno.EPERM, f"{path} is a symlink, a reparse point or not a regular file")
+
+
 def _ensure_private_dir(path: Path) -> None:
-    """Create (0700) or verify directory chain without following symlinks."""
+    """Create (0700 on POSIX) or verify directory chain without following symlinks or Windows reparse points."""
     parts: list[Path] = []
     cur = path
     while True:
         parts.append(cur)
         try:
             st = os.lstat(cur)
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-                raise PermissionError(errno.EPERM, f"{cur} is a symlink or not a directory")
+            if _is_link_or_reparse(st) or not stat.S_ISDIR(st.st_mode):
+                raise PermissionError(errno.EPERM, f"{cur} is a symlink, a reparse point or not a directory")
             break
         except FileNotFoundError:
             parent = cur.parent
@@ -355,14 +370,17 @@ def _ensure_private_dir(path: Path) -> None:
         except FileExistsError:
             pass
         st = os.lstat(target)
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-            raise PermissionError(errno.EPERM, f"{target} is a symlink or not a directory")
-        _chmod_quiet(target, 0o700)
-    _chmod_quiet(path, 0o700)
+        if _is_link_or_reparse(st) or not stat.S_ISDIR(st.st_mode):
+            raise PermissionError(errno.EPERM, f"{target} is a symlink, a reparse point or not a directory")
+        if os.name != "nt":
+            _chmod_quiet(target, 0o700)
+    if os.name != "nt":
+        _chmod_quiet(path, 0o700)
 
 
 def _open_private_append(path: Path):
-    """Open a regular file for append without following symlinks (0600)."""
+    """Open a regular file for append without following symlinks (0600 on POSIX)."""
+    _reject_symlink_file(path)
     flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path, flags, 0o600)
     try:
@@ -381,7 +399,8 @@ def _open_private_append(path: Path):
 
 
 def _open_private_lock(path: Path):
-    """Open a regular lock file without following symlinks (0600)."""
+    """Open a regular lock file without following symlinks (0600 on POSIX)."""
+    _reject_symlink_file(path)
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path, flags, 0o600)
     try:
@@ -401,6 +420,7 @@ def _open_private_lock(path: Path):
 
 def _read_private_bytes(path: Path, max_bytes: int | None = None) -> bytes:
     """Read a regular file without following symlinks (bounded by max_bytes when set)."""
+    _reject_symlink_file(path)
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path, flags)
     try:
@@ -418,15 +438,11 @@ def _read_private_bytes(path: Path, max_bytes: int | None = None) -> bytes:
 
 
 def _write_private_atomic(path: Path, data: bytes | str) -> None:
-    """Atomically write bytes/text to a regular file (0600) without following symlinks."""
-    try:
-        st = os.lstat(path)
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            raise PermissionError(errno.EPERM, f"{path} is a symlink or not a regular file")
-    except FileNotFoundError:
-        pass
+    """Atomically write bytes/text to a regular file (0600 on POSIX) without following symlinks."""
+    _reject_symlink_file(path)
     raw = data.encode("utf-8") if isinstance(data, str) else data
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    _reject_symlink_file(tmp)
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(tmp, flags, 0o600)
     try:
