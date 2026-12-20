@@ -59,9 +59,9 @@ def _has_git(directory):
 def child_git_repos(directory):
     """For a multi-repo workspace parent directory, return {child_name: child_path} for immediate child git repos.
 
-    A multi-repo workspace parent is an existing local absolute directory with no `.git` of its own, no non-git
-    `_SOURCE_DIRS` immediate child directories, and at least 2 immediate child directories containing `.git`.
-    Returns {} otherwise. Never raises and never runs git.
+    A multi-repo workspace parent is an existing local absolute directory with no `.git` of its own and at least 2
+    immediate non-symlink child directories containing `.git` (helper folders like `scripts/` or `docs/` are allowed
+    when >= 2 child git repos exist). Returns {} otherwise. Never raises and never runs git.
     """
     if not isinstance(directory, str) or not directory or len(directory) > 4096 or not os.path.isabs(directory):
         return {}
@@ -75,14 +75,12 @@ def child_git_repos(directory):
                 if entry.name.startswith('.'):
                     continue
                 try:
-                    if not entry.is_dir(follow_symlinks=True):
+                    if not entry.is_dir(follow_symlinks=False):
                         continue
                 except OSError:
                     continue
                 if _has_git(entry.path):
                     repos[entry.name] = os.path.normpath(entry.path)
-                elif entry.name in _SOURCE_DIRS:
-                    return {}
     except (OSError, ValueError):
         return {}
     return repos if len(repos) >= 2 else {}

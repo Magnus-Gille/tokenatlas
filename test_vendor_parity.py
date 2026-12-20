@@ -334,6 +334,37 @@ class QuotaHistoryTests(unittest.TestCase):
         view_one = quota_history.build_window_history(records[2:], table=self.table, now=NOW)
         self.assertNotIn('unlogged_usage_likely', view_one['five_hour'][0])
 
+    def test_unlogged_usage_gap_hint_scopes_median_by_plan_type(self):
+        # Switching Codex plans (Plus -> Pro): large Pro windows must not falsely flag full Plus windows.
+        records = [
+            make_rec(1, '2026-12-01T10:00:00+00:00', harness='codex', provider='openai', model='gpt-6-sol',
+                     session='s1', turn_id='t1', fresh_input=0, output=100_000,
+                     quota={'status': 'allowed', 'limit_id': None, 'plan_type': 'plus',
+                            'windows': [{'minutes': 300, 'used_percent': 100.0, 'resets_at': '2026-12-01T14:00:00+00:00'}]}),
+            make_rec(2, '2026-12-02T10:00:00+00:00', harness='codex', provider='openai', model='gpt-6-sol',
+                     session='s2', turn_id='t2', fresh_input=0, output=80_000,
+                     quota={'status': 'rejected', 'reached': 'five_hour', 'limit_id': None, 'plan_type': 'plus',
+                            'windows': [{'minutes': 300, 'used_percent': 100.0, 'resets_at': '2026-12-02T14:00:00+00:00'}]}),
+            make_rec(3, '2026-12-03T10:00:00+00:00', harness='codex', provider='openai', model='gpt-6-sol',
+                     session='s3', turn_id='t3', fresh_input=0, output=2_000_000,
+                     quota={'status': 'allowed', 'limit_id': None, 'plan_type': 'pro',
+                            'windows': [{'minutes': 300, 'used_percent': 100.0, 'resets_at': '2026-12-03T14:00:00+00:00'}]}),
+            make_rec(4, '2026-12-04T10:00:00+00:00', harness='codex', provider='openai', model='gpt-6-sol',
+                     session='s4', turn_id='t4', fresh_input=0, output=2_000_000,
+                     quota={'status': 'allowed', 'limit_id': None, 'plan_type': 'pro',
+                            'windows': [{'minutes': 300, 'used_percent': 100.0, 'resets_at': '2026-12-04T14:00:00+00:00'}]}),
+        ]
+        view = quota_history.build_window_history(records, table=self.table, now=NOW)
+        plus_hit = {w['resets_at']: w for w in view['five_hour']}['2026-12-02T14:00:00+00:00']
+        self.assertEqual(plus_hit['plan_type'], 'plus')
+        self.assertEqual(plus_hit['status'], 'rejected_hit')
+        self.assertNotIn('unlogged_usage_likely', plus_hit)
+
+        # Even a single full Plus rejected_hit beside two large Pro windows is not flagged.
+        view_single_plus = quota_history.build_window_history(records[1:], table=self.table, now=NOW)
+        plus_only = {w['resets_at']: w for w in view_single_plus['five_hour']}['2026-12-02T14:00:00+00:00']
+        self.assertNotIn('unlogged_usage_likely', plus_only)
+
     def test_quota_history_titles_cli_and_enrichment(self):
         import contextlib, io
         from tokenatlas.__main__ import main

@@ -521,19 +521,24 @@ def build_window_history(
 
 def _annotate_unlogged_gaps(rows):
     """Flag rejected_hit windows whose locally logged cost is below 25% of the median full-window cost
-    for the same (harness, minutes), given >= 2 full windows with positive cost."""
-    full_costs: dict[tuple[str, int], list[float]] = {}
+    for the same (harness, minutes, plan_type) (or (harness, minutes) when plan_type is None),
+    given >= 2 full windows with positive cost."""
+    def _gap_key(w):
+        plan = w.get('plan_type')
+        return (w['harness'], w['minutes'], plan) if plan is not None else (w['harness'], w['minutes'])
+
+    full_costs: dict[tuple, list[float]] = {}
     for w in rows:
         is_full = w.get('status') == 'rejected_hit' or (
             w.get('peak_used_percent') is not None and w['peak_used_percent'] >= 100
         )
         cost = w.get('cost')
         if is_full and isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost > 0:
-            full_costs.setdefault((w['harness'], w['minutes']), []).append(float(cost))
+            full_costs.setdefault(_gap_key(w), []).append(float(cost))
     for w in rows:
         if w.get('status') != 'rejected_hit':
             continue
-        samples = full_costs.get((w['harness'], w['minutes']), ())
+        samples = full_costs.get(_gap_key(w), ())
         if len(samples) < 2:
             continue
         med = float(median(samples))

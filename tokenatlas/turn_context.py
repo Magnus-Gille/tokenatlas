@@ -1516,42 +1516,36 @@ def _session_title_codex(sources: object, session: str, index: Path, limit: int)
 def _session_title_opencode(sources: object, session: str, limit: int) -> tuple[str | None, str | None]:
     for path in _first_file(sources, parent_only=False):
         try:
-            db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
-        except (sqlite3.Error, OSError):
-            continue
-        try:
-            db.execute("PRAGMA query_only=ON")
-            db.row_factory = sqlite3.Row
-            ses = db.execute("SELECT title FROM session WHERE id=?", (session,)).fetchone()
-            if ses is not None and isinstance(ses["title"], str) and ses["title"].strip():
-                got = sanitize(ses["title"], limit)
-                if got:
-                    return got, "session.title"
-            msgs = db.execute("SELECT id, data FROM message WHERE session_id=? ORDER BY time_created, id", (session,)).fetchall()
-            for m in msgs:
-                try:
-                    data = _load(m["data"])
-                except ValueError:
-                    continue
-                if data.get("role") != "user":
-                    continue
-                parts = db.execute("SELECT data FROM part WHERE message_id=? AND session_id=? ORDER BY time_created, id",
-                                   (m["id"], session)).fetchall()
-                texts = []
-                for p in parts:
+            with _open_sqlite_readonly(path) as db:
+                db.row_factory = sqlite3.Row
+                ses = db.execute("SELECT title FROM session WHERE id=?", (session,)).fetchone()
+                if ses is not None and isinstance(ses["title"], str) and ses["title"].strip():
+                    got = sanitize(ses["title"], limit)
+                    if got:
+                        return got, "session.title"
+                msgs = db.execute("SELECT id, data FROM message WHERE session_id=? ORDER BY time_created, id", (session,)).fetchall()
+                for m in msgs:
                     try:
-                        pdata = _load(p["data"])
+                        data = _load(m["data"])
                     except ValueError:
                         continue
-                    if pdata.get("type") == "text" and isinstance(pdata.get("text"), str) and not pdata.get("synthetic"):
-                        texts.append(pdata["text"])
-                got = sanitize("\n".join(texts), limit)
-                if got:
-                    return got, "first_prompt"
-        except sqlite3.Error:
+                    if data.get("role") != "user":
+                        continue
+                    parts = db.execute("SELECT data FROM part WHERE message_id=? AND session_id=? ORDER BY time_created, id",
+                                       (m["id"], session)).fetchall()
+                    texts = []
+                    for p in parts:
+                        try:
+                            pdata = _load(p["data"])
+                        except ValueError:
+                            continue
+                        if pdata.get("type") == "text" and isinstance(pdata.get("text"), str) and not pdata.get("synthetic"):
+                            texts.append(pdata["text"])
+                    got = sanitize("\n".join(texts), limit)
+                    if got:
+                        return got, "first_prompt"
+        except (sqlite3.Error, OSError):
             continue
-        finally:
-            db.close()
     return None, None
 
 

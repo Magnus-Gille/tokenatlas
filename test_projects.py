@@ -284,12 +284,26 @@ class MultiRepoParentTest(unittest.TestCase):
         single = self.base / 'single'
         repo(single, 'only')
         self.assertFalse(projects.is_multi_repo_parent(str(single)))
-        # A non-git _SOURCE_DIRS child disqualifies it as a workspace parent.
+        # A helper directory like scripts/ or docs/ is allowed when >= 2 direct child git repos exist.
         mixed = self.base / 'mixed'
-        repo(mixed, 'a')
-        repo(mixed, 'b')
-        (mixed / 'src').mkdir()
-        self.assertFalse(projects.is_multi_repo_parent(str(mixed)))
+        ma = repo(mixed, 'a')
+        mb = repo(mixed, 'b')
+        (mixed / 'scripts').mkdir()
+        (mixed / 'docs').mkdir()
+        self.assertEqual(projects.child_git_repos(str(mixed)), {'a': str(ma), 'b': str(mb)})
+        # A source-tree root with < 2 child git repos is still disqualified.
+        source_root = self.base / 'source_root'
+        repo(source_root, 'a')
+        (source_root / 'src').mkdir()
+        self.assertFalse(projects.is_multi_repo_parent(str(source_root)))
+        # Symlinks pointing outside the parent workspace are ignored.
+        outside = repo(self.base, 'outside')
+        with_link = self.base / 'with_link'
+        wl_a = repo(with_link, 'real-a')
+        os.symlink(outside, with_link / 'linked-outside')
+        self.assertEqual(projects.child_git_repos(str(with_link)), {})
+        wl_b = repo(with_link, 'real-b')
+        self.assertEqual(projects.child_git_repos(str(with_link)), {'real-a': str(wl_a), 'real-b': str(wl_b)})
         # A git repo whose name happens to be in _SOURCE_DIRS (e.g. docs/app) is still a repo.
         named = self.base / 'named'
         app = repo(named, 'app')
