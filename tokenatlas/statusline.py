@@ -35,6 +35,9 @@ CLASSES = ('fresh_input', 'cache_read', 'cache_write', 'output')
 QUOTA_NAME = 'claude-quota.jsonl'
 QUOTA_LAST = 'claude-quota.last'
 QUOTA_LOCK = 'claude-quota.lock'
+SNAPSHOT_NAME = 'quota-snapshots.jsonl'
+SNAPSHOT_LAST = 'quota-snapshots.last'
+SNAPSHOT_LOCK = 'quota-snapshots.lock'
 QUOTA_MAX_BYTES = 5 * 1024 * 1024  # prune above this size ...
 QUOTA_KEEP_DAYS = 60  # ... to the last this many days
 COUNTERS = CLASSES + ('mwh', 'requests', 'unweighted', 'incomplete')
@@ -61,6 +64,11 @@ def cache_path(db):
 def quota_path(db):
     """The quota snapshot file next to the history database."""
     return Path(db).expanduser().absolute().with_name(QUOTA_NAME)
+
+
+def snapshot_path(db):
+    """The non-Claude quota snapshot sidecar next to the history database."""
+    return Path(db).expanduser().absolute().with_name(SNAPSHOT_NAME)
 
 
 def build_cache(history, now=None):
@@ -287,6 +295,52 @@ def record_quota(payload, db, now):
         try:os.write(fd, line.encode('utf-8'))
         finally:os.close(fd)
         write_atomic(last, values)
+        _prune_quota(path, now)
+    return True
+
+
+def record_snapshot(harness, payload, db, now, *, account=None, plan_type=None):
+    """Append a non-Claude quota snapshot to quota-snapshots.jsonl (mode 0600, symlink-safe).
+
+    Deduplicates per (harness, account, plan_type) via quota-snapshots.last under
+    quota-snapshots.lock. Raises ValueError if the sidecar is a symlink or permissive.
+    """
+    values = quota_values(payload)
+    if values is None:
+        return False
+    path = snapshot_path(db)
+    last = path.with_name(SNAPSHOT_LAST)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    scope_key = f"{harness}|{account or ''}|{plan_type or ''}"
+    with _lock(path.with_name(SNAPSHOT_LOCK)) as held:
+        if not held:
+            return False
+        seen_map = {}
+        try:
+            loaded = json.loads(_read_small(last))
+            if isinstance(loaded, dict):
+                seen_map = loaded
+        except (OSError, ValueError):
+            pass
+        if seen_map.get(scope_key) == values:
+            return False
+        session = payload.get('session_id')
+        row = dict(
+            ts=now.astimezone(timezone.utc).isoformat(),
+            harness=harness,
+            account=account,
+            plan_type=plan_type,
+            session=session if isinstance(session, str) else None,
+            **values,
+        )
+        line = json.dumps(row, sort_keys=True) + '\n'
+        fd = _open_private_append(path)
+        try:
+            os.write(fd, line.encode('utf-8'))
+        finally:
+            os.close(fd)
+        seen_map[scope_key] = values
+        write_atomic(last, seen_map)
         _prune_quota(path, now)
     return True
 

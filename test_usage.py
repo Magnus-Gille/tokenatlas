@@ -501,3 +501,26 @@ class ReviewFixTests(unittest.TestCase):
         c = {'codex': {'balance': 250.75, 'entered_at': '2026-12-01T00:00:00+00:00'}}
         self.assertIn('250.75', '\n'.join(usage.render_credits(c, NOW, timezone.utc)))
         self.assertEqual(usage.render_credits(c, NOW, timezone.utc, 'claude'), [])
+
+
+class StaleMeterPruningTests(unittest.TestCase):
+    def test_expired_scopes_older_than_7_days_move_to_stale_meters_when_newer_exists(self):
+        rows = [
+            dict(harness='codex', account=None, plan_type='legacy', minutes=300, used_percent=50.0,
+                 resets_at='2026-11-20T10:00:00+00:00', observed_at='2026-11-20T09:00:00+00:00'),
+            dict(harness='codex', account=None, plan_type='recent_expired', minutes=300, used_percent=40.0,
+                 resets_at='2026-12-05T10:00:00+00:00', observed_at='2026-12-05T09:00:00+00:00'),
+            dict(harness='codex', account=None, plan_type='team', minutes=300, used_percent=20.0,
+                 resets_at='2026-12-08T15:00:00+00:00', observed_at='2026-12-08T11:55:00+00:00'),
+            # Single expired scope for another harness must remain visible in meters
+            dict(harness='claude', account=None, plan_type=None, minutes=10080, used_percent=80.0,
+                 resets_at='2026-11-01T00:00:00+00:00', observed_at='2026-10-31T12:00:00+00:00'),
+        ]
+        out = usage.build([rec(fresh_input=1)], pricing.load_prices(), rows, now=NOW)
+        active = {(m['harness'], m['plan_type']) for m in out['meters']}
+        stale = {(m['harness'], m['plan_type']) for m in out['stale_meters']}
+        self.assertEqual(active, {('codex', 'recent_expired'), ('codex', 'team'), ('claude', None)})
+        self.assertEqual(stale, {('codex', 'legacy')})
+        text = usage.render_text(out, timezone.utc)
+        self.assertIn('1 older expired scope hidden', text)
+        self.assertNotIn('legacy', text)

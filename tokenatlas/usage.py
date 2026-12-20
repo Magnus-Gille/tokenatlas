@@ -16,6 +16,7 @@ KINDS = ('fresh_input', 'cache_write', 'cache_read', 'output')
 KIND_LABEL = {'fresh_input': 'input', 'cache_write': 'cache write', 'cache_read': 'cache read', 'output': 'output'}
 WINDOW_LABEL = {300: '5h', 10080: '7d'}
 STALE_AFTER = timedelta(minutes=30)  # as in docs/quota.md: older readings are labelled as the last known value
+STALE_SCOPE_AFTER = timedelta(days=7)  # expired awaiting scopes older than this move to stale_meters when a newer scope exists for the harness
 
 
 def _t(value):
@@ -57,6 +58,44 @@ def meters(rows, now):
                         used_percent=None if state == 'awaiting' else used, last_used_percent=used if state == 'awaiting' else None,
                         remaining_percent=None if used is None or state == 'awaiting' else max(0, 100 - used), resets_at=resets, observed_at=seen, state=state))
     return out
+
+
+def partition_meters(meter_rows, now):
+    """Split meter rows into (active, stale).
+
+    Expired `awaiting` scopes whose reset passed more than STALE_SCOPE_AFTER ago
+    move to `stale` when another meter exists for the same harness that is
+    non-awaiting or more recently observed.
+    """
+    active, stale = [], []
+    rows = list(meter_rows or ())
+    seen_times = [_t(m['observed_at']) if m.get('observed_at') else None for m in rows]
+    for i, m in enumerate(rows):
+        is_old_expired = False
+        if m.get('state') == 'awaiting':
+            resets_t = _t(m['resets_at']) if m.get('resets_at') else None
+            seen_t = seen_times[i]
+            minutes = m.get('minutes')
+            if resets_t is not None and now - resets_t > STALE_SCOPE_AFTER:
+                is_old_expired = True
+            elif (resets_t is None and seen_t is not None
+                  and isinstance(minutes, int) and not isinstance(minutes, bool)
+                  and seen_t + timedelta(minutes=minutes) + STALE_SCOPE_AFTER <= now):
+                is_old_expired = True
+        if is_old_expired:
+            has_newer = any(
+                j != i and other['harness'] == m['harness'] and (
+                    other.get('state') in ('current', 'last_known')
+                    or (seen_times[j] is not None and seen_times[i] is not None and seen_times[j] > seen_times[i])
+                    or (seen_times[j] is not None and seen_times[i] is None)
+                )
+                for j, other in enumerate(rows)
+            )
+            if has_newer:
+                stale.append(m)
+                continue
+        active.append(m)
+    return active, stale
 
 
 CLASS_OF = {'fresh_input': 'input', 'cache_write': 'cache_write', 'cache_read': 'cache_read', 'output': 'output'}
@@ -343,11 +382,25 @@ def antigravity_buckets(records, table, now=None, quota_events=(), memo=None):
     if not ag_records and not resets:
         return None
     cost_of = insights.memo_cost(table, memo if memo is not None else {})
-    spans = {'5h': now - timedelta(hours=5), '7d': now - timedelta(days=7)}
+    spans = {'5h': timedelta(hours=5), '7d': timedelta(days=7)}
     out = {'now': now.isoformat()}
-    for win, lo in spans.items():
+    for win, span in spans.items():
         buckets = {}
         for name in ('gemini', 'third_party'):
+            rinfo = resets.get((win, name))
+            anchored = False
+            if rinfo is not None:
+                rdt = rinfo[0]
+                if now - span < rdt <= now:
+                    lo = rdt
+                    anchored = True
+                elif rdt > now:
+                    lo = rdt - span
+                    anchored = True
+                else:
+                    lo = now - span
+            else:
+                lo = now - span
             reqs = toks = priced = unpriced = incomplete = 0
             cost_sum = 0.0
             for r in ag_records:
@@ -365,7 +418,6 @@ def antigravity_buckets(records, table, now=None, quota_events=(), memo=None):
                 else:
                     cost_sum += c
                     priced += 1
-            rinfo = resets.get((win, name))
             buckets[name] = dict(
                 requests=reqs,
                 total_tokens=toks,
@@ -373,6 +425,8 @@ def antigravity_buckets(records, table, now=None, quota_events=(), memo=None):
                 cost=cost_sum if priced > 0 else (0.0 if reqs == 0 else None),
                 cost_complete=unpriced == 0 and incomplete == 0,
                 latest_reset_at=rinfo[1] if rinfo else None,
+                window_start=lo.isoformat(),
+                anchored_to_reset=anchored,
             )
         out[win] = buckets
     return out
@@ -503,7 +557,8 @@ def build(records, table, quota_rows=(), start=None, end=None, now=None, memo=No
     for g in rows:
         for k, n in g['price_status_counts'].items():
             total_status_counts[k] += n
-    meter_rows = meters(quota_rows, now)
+    all_meter_rows = meters(quota_rows, now)
+    meter_rows, stale_meter_rows = partition_meters(all_meter_rows, now)
     has_active_claude_meter = any(m['harness'] == 'claude' and m['state'] == 'current' for m in meter_rows)
     claude_silent = (
         latest_claude_ts is not None
@@ -521,6 +576,7 @@ def build(records, table, quota_rows=(), start=None, end=None, now=None, memo=No
         threads=thread_view,
         window=dict(start=start.isoformat() if start else None, end=end.isoformat() if end else None, now=now.isoformat()),
         meters=meter_rows,
+        stale_meters=stale_meter_rows,
         totals=dict(requests=len(records) - synthetic, total_tokens=total, tokens=kinds, token_shares={k: _share(v, total) for k, v in kinds.items()},
                     cost=cost if priced else None, cost_complete=unpriced == 0 and incomplete == 0, tokens_complete=incomplete == 0, unpriced_requests=unpriced, incomplete_requests=incomplete,
                     synthetic_identity_requests=synthetic, cost_by_class=_cost_by_class(total_class_acc),
@@ -991,6 +1047,9 @@ def render_text(result, tz=None):
             continue
         reset = f"resets {_local(m['resets_at'], tz)} ({_in(m['resets_at'], now)})" if m['resets_at'] and m['state'] != 'awaiting' else ''
         out.append(f"  {label:<24} {bar(m['used_percent'] / 100)} {m['used_percent']:>3.0f}%  {reset}{STATE_NOTE.get(m['state'], '')}")
+    stale_meters = result.get('stale_meters') or ()
+    if stale_meters:
+        out.append(f"  ({len(stale_meters)} older expired scope{'s' if len(stale_meters) != 1 else ''} hidden; pass --json to inspect stale_meters)")
     for n in result.get('meter_notes') or ():
         out.append(f"  {n['harness']}: {n['note']}")
     if result.get('claude_statusline_silent'):
@@ -1007,7 +1066,11 @@ def render_text(result, tz=None):
                     continue
                 seg = f"{title}: {_tok(b)} ({b['requests']:,} req, {_money(b.get('cost'), b.get('cost_complete'))})"
                 if b.get('latest_reset_at'):
-                    seg += f" [reset {_local(b['latest_reset_at'], tz)}]"
+                    rdt = _t(b['latest_reset_at'])
+                    if b.get('anchored_to_reset') and rdt <= now:
+                        seg += f" [since reset {_local(b['latest_reset_at'], tz)}]"
+                    else:
+                        seg += f" [reset {_local(b['latest_reset_at'], tz)}]"
                 parts.append(seg)
             if parts:
                 ag_lines.append(f"  {win:<3} " + ' · '.join(parts))

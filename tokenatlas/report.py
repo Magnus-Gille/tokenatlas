@@ -493,7 +493,7 @@ def _public_environment(value, redact):
 
 
 def build_report(records, source_status, timezone_name='Europe/Stockholm', redact=True, prompt_texts=None, table=None, lang='auto',
-                 prompt_context=None, prompt_inputs=None, now=None, credit_table=None, demo=False, limit_hits=None, universe=None, quota=True, all_hits=None, quota_events=None, claude_quota=None, budgets=None, assigned=None, whole_assigned=None, profile=None, view=None, local_sources=None, include_activity=True, activity_max_turns=120):
+                 prompt_context=None, prompt_inputs=None, now=None, credit_table=None, demo=False, limit_hits=None, universe=None, quota=True, all_hits=None, quota_events=None, claude_quota=None, quota_snapshots=None, budgets=None, assigned=None, whole_assigned=None, profile=None, view=None, local_sources=None, include_activity=True, activity_max_turns=120):
     """prompt_texts ({(harness, session, turn_id): text or None} from prompt_store) and prompt_context ({key: turn_context dict}) are for
     prompt_inputs ({key: input count or None}) are for private reports only (any of them with redact=True raises);
     credit_table is the ChatGPT credit rate card behind `credit_classes` and the credits fact (None = packaged credits.json); table is the price table behind the `price_classes` unit prices (None = packaged prices). `insights` holds the cost facts (insights.py) for the
@@ -627,7 +627,7 @@ def build_report(records, source_status, timezone_name='Europe/Stockholm', redac
     with progress.step('Quota shares and cost insights'):
         snapshots = shared.call(quota_share.snapshots_from_records, whole, whole_assigned, quota_events or (), claude=claude_quota) if quota else []  # one per window per request that carries a quota
         if quota:
-            status_rows = quota_status.collect(whole, quota_events or (), claude=claude_quota, now=now, snapshots=snapshots)
+            status_rows = quota_status.collect(whole, quota_events or (), claude=claude_quota, now=now, snapshots=snapshots, extra_snapshots=quota_snapshots)
         else:
             status_rows = None
         shares = quota_share.turn_shares(whole, snapshots, table, cost_of) if snapshots else None

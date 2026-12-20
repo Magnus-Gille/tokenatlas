@@ -857,6 +857,42 @@ class Automatic(unittest.TestCase):
         four = budget.derive_auto(self.pts(10.0, 40.0, 20.0))[key]  # exactly 4x is still consistent
         self.assertTrue(four['used'])
 
+    def test_low_limit_hit_outliers_are_excluded_when_upper_cluster_agrees(self):
+        key = ('claude', 300, None)
+        base = [
+            dict(harness='claude', minutes=300, plan=None, source='limit_hit', usd=u, cost=u, percent=100.0,
+                 at=self.T + timedelta(days=d), window_end=self.T + timedelta(days=d, hours=5))
+            for u, d in ((6.73, 0), (99.0, 1), (105.0, 2), (110.44, 3))
+        ]
+        auto = budget.derive_auto(base)
+        entry = auto[key]
+        self.assertTrue(entry['used'])
+        self.assertIsNone(entry['not_used'])
+        self.assertEqual(entry['points'], 3)
+        self.assertEqual(entry['windows'], 3)
+        self.assertAlmostEqual(entry['budget_usd'], 105.0, places=2)
+        self.assertEqual(entry['spread'], [99.0, 110.44])
+        self.assertEqual(entry['excluded_low_limit_hits'], {'count': 1, 'min_usd': 6.73})
+        rendered = budget.render({'readings': [], 'budgets': []}, {}, self.T + timedelta(days=4), 8, auto)
+        self.assertIn('1 low limit hit from $6.73 excluded as partial coverage', rendered)
+
+        # Low-side statusline point is NOT dropped as a limit_hit outlier
+        mixed = [
+            dict(harness='claude', minutes=300, plan=None, source='statusline', usd=6.73, cost=1.0, percent=15.0,
+                 at=self.T + timedelta(days=0), window_end=self.T + timedelta(days=0, hours=5)),
+            *base[1:],
+        ]
+        m_entry = budget.derive_auto(mixed)[key]
+        self.assertFalse(m_entry['used'])
+        self.assertNotIn('excluded_low_limit_hits', m_entry)
+        self.assertIn('points disagree too much', m_entry['not_used'])
+
+        # Dropping low limit_hit leaving fewer than AUTO_MIN_POINTS stays not_used
+        too_few = [base[0], base[1], base[2]]
+        f_entry = budget.derive_auto(too_few)[key]
+        self.assertFalse(f_entry['used'])
+        self.assertNotIn('excluded_low_limit_hits', f_entry)
+
     def test_an_automatic_budget_says_how_many_windows_old_its_newest_point_is(self):
         key = ('claude', 10080, None)
         pts = self.pts(90.0, 100.0, 95.0, days=(0, 1, 1))

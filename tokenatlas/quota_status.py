@@ -191,7 +191,42 @@ def _claude_readings(found, path, now, counters=None, excluded=frozenset()):
                           observed=observed, inferred=(counters or {}).get(key))
 
 
-def collect(records=(), events=(), claude=None, now=None, snapshots=None):
+def _extra_snapshot_readings(found, path, now):
+    """Read manual non-Claude (or explicit) quota snapshots from quota-snapshots.jsonl."""
+    if not path:
+        return
+    try:
+        stream = Path(path).open(encoding="utf-8", errors="replace")
+    except (OSError, TypeError, ValueError):
+        return
+    with stream:
+        for text in stream:
+            try:
+                row = json.loads(text)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                continue
+            if not isinstance(row, dict):
+                continue
+            harness = row.get("harness")
+            if harness not in ("claude", "codex", "antigravity"):
+                continue
+            observed = _time(row.get("ts"))
+            if observed is None or observed > now:
+                continue
+            raw_account = row.get("account")
+            account = raw_account.strip() if isinstance(raw_account, str) and raw_account.strip() else None
+            raw_plan = row.get("plan_type")
+            plan = raw_plan.strip().lower() if isinstance(raw_plan, str) and raw_plan.strip() else None
+            for name, minutes in _WINDOW_NAMES:
+                window = row.get(name)
+                if not isinstance(window, dict):
+                    continue
+                _consider(found, harness=harness, account=account, plan=plan, minutes=minutes,
+                          used=window.get("used_percent"), resets=window.get("resets_at"),
+                          observed=observed)
+
+
+def collect(records=(), events=(), claude=None, now=None, snapshots=None, extra_snapshots=None):
     """Return latest raw quota rows keyed by provider scope and duration.
 
     ``records`` and ``events`` must be the account-wide universe selected by
@@ -230,6 +265,7 @@ def collect(records=(), events=(), claude=None, now=None, snapshots=None):
     _record_readings(found, records, now, counters['record'], excluded['record'])
     _record_readings(found, events, now, counters['event'], excluded['event'])
     _claude_readings(found, claude, now, counters['claude'], excluded['claude'])
+    _extra_snapshot_readings(found, extra_snapshots, now)
     # Earlier unsplit readings are superseded by the proven current counters.
     # A newer unreadable/unassigned reading stays visible as unknown scope.
     for key, value in list(found.items()):
