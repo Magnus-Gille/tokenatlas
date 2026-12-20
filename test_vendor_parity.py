@@ -419,7 +419,7 @@ class MessagesTrendAndUsageParityTests(unittest.TestCase):
             make_rec(9, '2026-12-13T11:30:00+00:00', harness='antigravity', provider='google',
                      model='gemini-4-neon', session='ag1', fresh_input=0, output=0,
                      quota={'status': 'rejected', 'reached': 'individual_quota', 'limit_id': 'gemini',
-                            'resets_at': '2026-12-13T14:30:00+00:00', 'windows': []}),
+                            'resets_at': '2026-12-13T16:30:00+00:00', 'windows': []}),
         ]
         thread_shares = {('antigravity', 'ag1'): {300: 14.0, 10080: 3.0}}
         built = usage.build(
@@ -443,7 +443,7 @@ class MessagesTrendAndUsageParityTests(unittest.TestCase):
         self.assertIsNotNone(ag)
         self.assertEqual(ag['5h']['gemini']['requests'], 1)
         self.assertEqual(ag['5h']['gemini']['total_tokens'], 15000)
-        self.assertEqual(ag['5h']['gemini']['latest_reset_at'], '2026-12-13T14:30:00+00:00')
+        self.assertEqual(ag['5h']['gemini']['latest_reset_at'], '2026-12-13T16:30:00+00:00')
         self.assertEqual(ag['5h']['third_party']['requests'], 1)
         self.assertEqual(ag['5h']['third_party']['total_tokens'], 5500)
         self.assertEqual(ag['7d']['gemini']['requests'], 2)

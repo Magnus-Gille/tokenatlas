@@ -389,16 +389,9 @@ def antigravity_buckets(records, table, now=None, quota_events=(), memo=None):
         for name in ('gemini', 'third_party'):
             rinfo = resets.get((win, name))
             anchored = False
-            if rinfo is not None:
-                rdt = rinfo[0]
-                if now - span < rdt <= now:
-                    lo = rdt
-                    anchored = True
-                elif rdt > now:
-                    lo = rdt - span
-                    anchored = True
-                else:
-                    lo = now - span
+            if rinfo is not None and now - span < rinfo[0] <= now:
+                lo = rinfo[0]
+                anchored = True
             else:
                 lo = now - span
             reqs = toks = priced = unpriced = incomplete = 0

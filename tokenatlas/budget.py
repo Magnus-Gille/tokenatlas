@@ -527,7 +527,7 @@ def derive_auto(points, keep=KEEP, now=None):
             cutoff = hi / AUTO_MAX_SPREAD
             dropped = [p for p in found if p['source'] == 'limit_hit' and p['usd'] < cutoff]
             kept = [p for p in found if not (p['source'] == 'limit_hit' and p['usd'] < cutoff)]
-            if dropped and len(kept) >= AUTO_MIN_POINTS:
+            if dropped and len(kept) >= AUTO_MIN_POINTS and max(p['at'] for p in dropped) <= max(p['at'] for p in kept):
                 kept_windows = {p['window_end'] for p in kept}
                 kept_vals = [p['usd'] for p in kept]
                 if len(kept_windows) >= AUTO_MIN_WINDOWS and max(kept_vals) / min(kept_vals) <= AUTO_MAX_SPREAD:

@@ -893,6 +893,27 @@ class Automatic(unittest.TestCase):
         self.assertFalse(f_entry['used'])
         self.assertNotIn('excluded_low_limit_hits', f_entry)
 
+        # Interspersed low limit_hit outlier (older than latest kept point) is dropped
+        interspersed = [
+            dict(harness='claude', minutes=300, plan=None, source='limit_hit', usd=u, cost=u, percent=100.0,
+                 at=self.T + timedelta(days=d), window_end=self.T + timedelta(days=d, hours=5))
+            for u, d in ((99.0, 0), (6.73, 1), (105.0, 2), (110.44, 3))
+        ]
+        i_entry = budget.derive_auto(interspersed)[key]
+        self.assertTrue(i_entry['used'])
+        self.assertEqual(i_entry['excluded_low_limit_hits'], {'count': 1, 'min_usd': 6.73})
+
+        # Newer low limit_hit cluster (real quota cut / downgrade) is NOT dropped
+        downgrade = [
+            dict(harness='claude', minutes=300, plan=None, source='limit_hit', usd=u, cost=u, percent=100.0,
+                 at=self.T + timedelta(days=d), window_end=self.T + timedelta(days=d, hours=5))
+            for u, d in ((99.0, 0), (105.0, 1), (110.44, 2), (18.0, 3), (20.0, 4))
+        ]
+        d_entry = budget.derive_auto(downgrade)[key]
+        self.assertFalse(d_entry['used'])
+        self.assertNotIn('excluded_low_limit_hits', d_entry)
+        self.assertIn('points disagree too much', d_entry['not_used'])
+
     def test_an_automatic_budget_says_how_many_windows_old_its_newest_point_is(self):
         key = ('claude', 10080, None)
         pts = self.pts(90.0, 100.0, 95.0, days=(0, 1, 1))

@@ -2303,13 +2303,13 @@ class AntigravityReviewRound2Tests(unittest.TestCase):
         recs = [
             ag_rec(1, "2026-12-15T10:00:00+00:00", fresh_input=9000),  # before reset on Dec 18
             ag_rec(2, "2026-12-19T10:00:00+00:00", fresh_input=1500),  # after reset on Dec 18
-            # Third-party: future 5h reset at 15:00 -> lo = 10:00 (excludes 08:00 traffic)
-            ag_rec(3, "2026-12-20T08:00:00+00:00", provider="anthropic", model="claude-sonnet-5-5", fresh_input=5000),
-            ag_rec(4, "2026-12-20T11:00:00+00:00", provider="anthropic", model="claude-sonnet-5-5", fresh_input=700),
+            # Third-party: future 5h reset at 16:30 (NOW=12:00) -> rolling trailing lo = 07:00
+            ag_rec(3, "2026-12-20T06:00:00+00:00", provider="anthropic", model="claude-sonnet-5-5", fresh_input=5000),
+            ag_rec(4, "2026-12-20T10:00:00+00:00", provider="anthropic", model="claude-sonnet-5-5", fresh_input=700),
         ]
         events = [
             ag_reset(1, "2026-12-17T10:00:00+00:00", "2026-12-18T12:00:00+00:00", limit_id="gemini", reached="weekly", minutes=10080),
-            ag_reset(2, "2026-12-20T11:30:00+00:00", "2026-12-20T15:00:00+00:00", limit_id="third_party", reached="five_hour", minutes=300),
+            ag_reset(2, "2026-12-20T11:30:00+00:00", "2026-12-20T16:30:00+00:00", limit_id="third_party", reached="five_hour", minutes=300),
         ]
         ag = usage.antigravity_buckets(recs, table, now=now, quota_events=events)
         g7 = ag["7d"]["gemini"]
@@ -2318,11 +2318,19 @@ class AntigravityReviewRound2Tests(unittest.TestCase):
         self.assertTrue(g7["anchored_to_reset"])
         self.assertEqual(g7["window_start"], "2026-12-18T12:00:00+00:00")
 
+        # Future reset 16:30 at NOW=12:00 uses rolling now - 5h (includes 10:00 request, excludes 06:00)
         tp5 = ag["5h"]["third_party"]
         self.assertEqual(tp5["requests"], 1)
         self.assertEqual(tp5["total_tokens"], 800)
-        self.assertTrue(tp5["anchored_to_reset"])
-        self.assertEqual(tp5["window_start"], "2026-12-20T10:00:00+00:00")
+        self.assertFalse(tp5["anchored_to_reset"])
+        self.assertEqual(tp5["window_start"], "2026-12-20T07:00:00+00:00")
+
+        # Far-future reset (> now + 5h) still uses trailing now - 5h, never lo > now
+        far_ev = [ag_reset(4, "2026-12-20T11:50:00+00:00", "2026-12-21T02:00:00+00:00", limit_id="third_party", reached="five_hour", minutes=300)]
+        ag_far = usage.antigravity_buckets(recs, table, now=now, quota_events=far_ev)
+        self.assertFalse(ag_far["5h"]["third_party"]["anchored_to_reset"])
+        self.assertEqual(ag_far["5h"]["third_party"]["window_start"], "2026-12-20T07:00:00+00:00")
+        self.assertEqual(ag_far["5h"]["third_party"]["requests"], 1)
 
         # Bucket without reset falls back to trailing rolling window (anchored_to_reset=False)
         g5 = ag["5h"]["gemini"]
