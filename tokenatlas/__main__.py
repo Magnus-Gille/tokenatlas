@@ -588,6 +588,7 @@ def _main(argv=None):
     top.add_argument('--keep-text',action='store_true',help='Store the text and context of the current global top -n turns in top-prompts.json next to the history (0600).')
     top.add_argument('--forget-text',action='store_true',help='Delete the stored prompt text.')
     top.add_argument('--with-text',action='store_true',help='With --json: include stored text and turn context.')
+    top.add_argument('--titles',action='store_true',help='Also read each listed turn\'s title from your local logs (falling back to its first genuine user prompt). Printed only, never stored; cloud sessions have none.')
     usage=commands.add_parser('usage',help='One glance: plan meters with reset times, the token mix (input/output/cache) and tokens and list price by harness and model, for a date range.')
     usage.add_argument('--days',type=int,help='Only the last N days (default 7).')
     usage.add_argument('--start',help='Inclusive ISO 8601 date/time; no offset uses --timezone.')
@@ -695,6 +696,7 @@ def _main(argv=None):
     qhist.add_argument('--harness',choices=harnesses.plan_meter_names(),help='Harness to select; omitted includes all supported harnesses.')
     qhist.add_argument('--timezone',help='IANA timezone for window timestamps (default: this machine\'s).')
     qhist.add_argument('--prices',type=Path,help='Price table JSON; default the packaged price table.')
+    qhist.add_argument('--titles',action='store_true',help='Also read each window\'s top thread titles from your local logs (falling back to the first genuine user prompt). Printed only, never stored; cloud sessions have none.')
     forget=quota.add_parser('forget',help='Delete readings and budgets (all, or one harness and/or window).')
     forget.add_argument('--harness',choices=('claude','codex'))
     forget.add_argument('--window',choices=('5h','7d'))
@@ -924,6 +926,8 @@ def _main(argv=None):
                     cutoff=now-timedelta(days=args.days) if args.days is not None else None
                     with progress.step('Quota window history'):
                         result=_quota_history.build_window_history(scope,scope_events,table=table,assigned=scope_assigned,claude_sidecar=claude,tz=zone,memo={},now=now,since=cutoff)
+                        if args.titles:
+                            _quota_history.enrich_titles(result,everything,assigned,local=history.local_source_paths())
                 done()
                 if args.json:emit('quota_history',result)
                 else:print('\n'.join(_quota_history.render_window_history_text(result,zone)).lstrip('\n'))
@@ -1213,7 +1217,15 @@ def _main(argv=None):
                 live=prompt_store.live_contexts(result['prompts'],everything,history.machine,history.local_source_paths(),assigned=assigned)  # before either view: both show the same counts for turns read from local logs
                 shown={k:v for k,v in ctx.items() if v}
                 for key,c in live.items():
-                    if key not in shown:shown[key]={'inputs':{'count':(c.get('inputs') or {}).get('count')},'activity':c.get('activity'),'outcomes':c.get('outcomes')}  # counts only: a live-read title or input is text
+                    if key not in shown:
+                        entry={'inputs':{'count':(c.get('inputs') or {}).get('count')},'activity':c.get('activity'),'outcomes':c.get('outcomes')}  # counts only: a live-read title or input is text
+                        if args.titles:
+                            title=c.get('title') or (c.get('inputs') or {}).get('first')
+                            if title:entry['title']=title
+                        shown[key]=entry
+                    elif args.titles and not shown[key].get('title'):
+                        title=c.get('title') or (shown[key].get('inputs') or {}).get('first') or (c.get('inputs') or {}).get('first')
+                        if title:shown[key]={**shown[key],'title':title}
                 result['window']=window={'start':start.isoformat() if start else None,'end':end.isoformat() if end else None,'by':args.by,'range_timezone':'UTC','display_timezone':DEFAULT_TIMEZONE,'first_event':first_event,'last_event':last_event}
                 if not args.json:
                     print(render_top(result,texts,shown,window))
@@ -1224,7 +1236,11 @@ def _main(argv=None):
                     a=c.get('activity') or {}
                     p['inputs']=(c.get('inputs') or {}).get('count')
                     p['activity']={k:a.get(k) for k in ('shell','edits','web','subagents')};p['context_source']=source
-                    if args.with_text:p['title']=c.get('title');p['final']=c.get('final') if source=='stored' else None  # title and final are text: opt-in, like text and context
+                    if args.with_text or args.titles:
+                        title=c.get('title')
+                        if args.titles and not title:title=(c.get('inputs') or {}).get('first')
+                        p['title']=title
+                    if args.with_text:p['final']=c.get('final') if source=='stored' else None  # title and final are text: opt-in, like text and context
                 if args.with_text:
                     for p in result['prompts']:
                         key=(p['harness'],p['session'],p['turn_id']);p['text']=texts.get(key);p['context']=ctx.get(key)

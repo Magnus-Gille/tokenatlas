@@ -897,8 +897,18 @@ def collect_claude(
     Claude can write several content-block rows for a request.  Early rows may
     contain placeholder output counts, so every token field uses its maximum.
     """
+    from tokenatlas import projects as _projects
     calls: dict[str, dict] = {}
     stops: list[list[str]] = []
+    multi_repo_cache: dict[str, dict[str, str]] = {}
+
+    def _child_repos(directory: str | None) -> dict[str, str]:
+        if not directory:
+            return {}
+        if directory not in multi_repo_cache:
+            multi_repo_cache[directory] = _projects.child_git_repos(directory)
+        return multi_repo_cache[directory]
+
     for path in _paths_for(root, "*.jsonl", start, paths):
         try:
             parts = path.relative_to(root).parts
@@ -916,16 +926,26 @@ def collect_claude(
         last_user_turn: str | None = None
         turn_requests: list[str] = []  # request keys of the current turn in this file, in order
         requests_turn: str | None = None  # the explicit turn id those requests carry, if any
+        file_cwd: str | None = None
+        turn_seq = 0
+        turn_repo_refs: dict[int, set[str]] = {}
+        session_repo_refs: set[str] = set()
+        file_calls: list[tuple[str, int, str | None]] = []
+        file_seen_keys: set[str] = set()
         for line_number, row in _read_json_lines(path, strict=strict):
             message = _mapping(row.get("message"))
             usage = message.get("usage")
             timestamp = parse_iso_timestamp(row.get("timestamp"))
             row_uuid = _first_text(row, "uuid", "id")
+            row_cwd = _meta_text(row.get("cwd"), limit=4096)
+            if row_cwd is not None:
+                file_cwd = row_cwd
             # Main-thread transcripts rarely carry the marker; a stopped subagent's file does, and its flag rolls up to the parent turn.
             marker_turn = _meta_text(_explicit_turn_id(row, message))
             if turn_requests and _claude_interrupt_marker(row) and (marker_turn is None or marker_turn == requests_turn):
                 stops.append(list(turn_requests))  # resolved after eligibility: the last request kept is the one running
             if _is_genuine_user_row(row):
+                turn_seq += 1
                 last_user_turn = _meta_text(row_uuid) or _stable_hash({
                     "session": row.get("sessionId"),
                     "timestamp": row.get("timestamp"),
@@ -933,6 +953,16 @@ def collect_claude(
                 })
                 # The effective turn of the requests that follow (derived from this row unless they name one), for matching markers.
                 turn_requests, requests_turn = [], marker_turn or last_user_turn
+            if row.get("type") == "assistant" and isinstance(message.get("content"), list):
+                active_cwd = row_cwd or file_cwd
+                children = _child_repos(active_cwd)
+                if children:
+                    for block in message["content"]:
+                        if isinstance(block, dict) and block.get("type") == "tool_use":
+                            matched = _projects.resolve_child_repo_refs(active_cwd, _mapping(block.get("input")), children)
+                            if matched:
+                                turn_repo_refs.setdefault(turn_seq, set()).update(matched)
+                                session_repo_refs.update(matched)
             quota = _claude_quota(row.get("quotaLimits"))
             if quota is not None and not isinstance(usage, dict):
                 usage = {}
@@ -1027,6 +1057,26 @@ def collect_claude(
                 existing["tariff"] = _merge_tariff(existing.get("tariff"), tariff, latest)
             if latest or "id_synthetic" not in existing:
                 existing["id_synthetic"] = id_synthetic
+            if key not in file_seen_keys:
+                file_seen_keys.add(key)
+                file_calls.append((key, turn_seq, row_cwd or file_cwd))
+
+        # Re-attribute calls sitting at a multi-repo parent directory when tool calls unambiguously hit one child git repo.
+        for call_key, call_turn_seq, call_cwd in file_calls:
+            entry = calls.get(call_key)
+            if not entry:
+                continue
+            parent_cwd = entry.get("cwd") or call_cwd
+            children = _child_repos(parent_cwd)
+            if not children or entry.get("project_id") != parent_cwd:
+                continue
+            valid = set(children.values())
+            t_refs = turn_repo_refs.get(call_turn_seq, set()) & valid
+            s_refs = session_repo_refs & valid
+            picked = _projects.pick_child_repo(t_refs, s_refs)
+            if picked is not None:
+                entry["project_id"] = picked
+                entry["project"] = _project_name(picked)
 
     def eligible(values):
         return not (sum(
@@ -1120,8 +1170,18 @@ def collect_codex(
     identity is stable for copied files but remains inherently ambiguous when
     independent sessions emit identical events.
     """
+    from tokenatlas import projects as _projects
     calls: dict[tuple[str, str], dict] = {}
     interrupted: set[tuple[str, str]] = set()
+    multi_repo_cache: dict[str, dict[str, str]] = {}
+
+    def _child_repos(directory: object) -> dict[str, str]:
+        if not isinstance(directory, str) or not directory:
+            return {}
+        if directory not in multi_repo_cache:
+            multi_repo_cache[directory] = _projects.child_git_repos(directory)
+        return multi_repo_cache[directory]
+
     for path in _paths_for(root, "rollout-*.jsonl", start, paths):
         rows = list(_read_json_lines(path, strict=strict, decoder=decoder, diagnostics=diagnostics))
         meta_payload = next(
@@ -1153,6 +1213,10 @@ def collect_codex(
         last_full: dict = {}  # (limit id, plan, window minutes) -> (time, reset) of the latest retained full evidence in this file, for checkpoint events
         harness_version = _first_text(meta_payload, "cli_version", "version")
         originator = _meta_text(meta_payload.get("originator"), source, thread_source, default=originator)
+        turn_repo_refs: dict[object, set[str]] = {}
+        session_repo_refs: set[str] = set()
+        file_calls: list[tuple[tuple[str, str], object, object]] = []
+        file_seen_keys: set[tuple[str, str]] = set()
 
         for line_number, row in rows:
             payload = _mapping(row.get("payload"))
@@ -1191,6 +1255,21 @@ def collect_codex(
                 pending_turn_id = explicit_turn
             if row_type != "event_msg" or payload.get("type") != "token_count":
                 event_type = payload.get("type")
+                if row_type == "response_item" and event_type in {"function_call", "custom_tool_call", "local_shell_call"}:
+                    children = _child_repos(cwd)
+                    if children:
+                        raw_args = payload.get("arguments") or payload.get("input") or payload.get("action")
+                        parsed_args = raw_args
+                        if isinstance(raw_args, str):
+                            try:
+                                parsed_args = json.loads(raw_args)
+                            except ValueError:
+                                parsed_args = {"command": raw_args}
+                        matched = _projects.resolve_child_repo_refs(cwd, parsed_args, children)
+                        if matched:
+                            tkey = current_turn_id if current_turn_id is not None else "__init__"
+                            turn_repo_refs.setdefault(tkey, set()).update(matched)
+                            session_repo_refs.update(matched)
                 if row_type == "event_msg" and event_type in _CODEX_TURN_END:
                     if event_type == "turn_aborted" and last_call is not None \
                             and calls[last_call]["turn_id"] == current_turn_id:
@@ -1378,6 +1457,26 @@ def collect_codex(
                         )
                     })
             last_call = key
+            if key not in file_seen_keys:
+                file_seen_keys.add(key)
+                file_calls.append((key, current_turn_id if current_turn_id is not None else "__init__", cwd))
+
+        # Re-attribute calls sitting at a multi-repo parent directory when tool calls unambiguously hit one child git repo.
+        for call_key, call_turn_key, call_cwd in file_calls:
+            entry = calls.get(call_key)
+            if not entry:
+                continue
+            parent_cwd = entry.get("cwd") or call_cwd
+            children = _child_repos(parent_cwd)
+            if not children or entry.get("project_id") != parent_cwd:
+                continue
+            valid = set(children.values())
+            t_refs = turn_repo_refs.get(call_turn_key, set()) & valid
+            s_refs = session_repo_refs & valid
+            picked = _projects.pick_child_repo(t_refs, s_refs)
+            if picked is not None:
+                entry["project_id"] = picked
+                entry["project"] = _project_name(picked)
     records = [
         AttributionRecord(harness="codex", provider=provider, **values, flags=_flag_list(interrupted, (provider, values["call_id"])))
         for (provider, _), values in calls.items()

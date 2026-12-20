@@ -262,5 +262,180 @@ class HistoryRootsTest(unittest.TestCase):
         self.assertEqual(json.loads(out2.getvalue())['project_aliases'], {})
 
 
+class MultiRepoParentTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.repos = self.base / 'repos'
+        self.repos.mkdir()
+        self.repo_a = repo(self.repos, 'repo-a', 'git@github.com:me/repo-a.git')
+        self.repo_b = repo(self.repos, 'repo-b', 'git@github.com:me/repo-b.git')
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_detect_multi_repo_parent(self):
+        self.assertTrue(projects.is_multi_repo_parent(str(self.repos)))
+        children = projects.child_git_repos(str(self.repos))
+        self.assertEqual(children, {'repo-a': str(self.repo_a), 'repo-b': str(self.repo_b)})
+        # A git repo itself is not a multi-repo parent.
+        self.assertFalse(projects.is_multi_repo_parent(str(self.repo_a)))
+        # Fewer than 2 child repos is not a multi-repo parent.
+        single = self.base / 'single'
+        repo(single, 'only')
+        self.assertFalse(projects.is_multi_repo_parent(str(single)))
+        # A non-git _SOURCE_DIRS child disqualifies it as a workspace parent.
+        mixed = self.base / 'mixed'
+        repo(mixed, 'a')
+        repo(mixed, 'b')
+        (mixed / 'src').mkdir()
+        self.assertFalse(projects.is_multi_repo_parent(str(mixed)))
+        # A git repo whose name happens to be in _SOURCE_DIRS (e.g. docs/app) is still a repo.
+        named = self.base / 'named'
+        app = repo(named, 'app')
+        docs = repo(named, 'docs')
+        self.assertEqual(projects.child_git_repos(str(named)), {'app': str(app), 'docs': str(docs)})
+        # Missing or relative paths return {}.
+        self.assertEqual(projects.child_git_repos(str(self.base / 'missing')), {})
+        self.assertEqual(projects.child_git_repos('relative/repos'), {})
+
+    def test_resolve_child_repo_refs_allowlist_only(self):
+        children = projects.child_git_repos(str(self.repos))
+        a, b = str(self.repo_a), str(self.repo_b)
+        self.assertEqual(projects.resolve_child_repo_refs(str(self.repos), {'file_path': f'{a}/main.py'}, children), {a})
+        self.assertEqual(projects.resolve_child_repo_refs(str(self.repos), {'path': 'repo-b/README.md'}, children), {b})
+        self.assertEqual(projects.resolve_child_repo_refs(str(self.repos), {'workdir': a}, children), {a})
+        self.assertEqual(projects.resolve_child_repo_refs(str(self.repos), {'command': 'cd repo-a && pytest'}, children), {a})
+        self.assertEqual(projects.resolve_child_repo_refs(str(self.repos), {'command': 'git -C repo-b status'}, children), {b})
+        self.assertEqual(projects.resolve_child_repo_refs(str(self.repos), {'cmd': ['git', '-C', 'repo-a', 'log']}, children), {a})
+        self.assertEqual(projects.resolve_child_repo_refs(str(self.repos), {'cmd': ['bash', '-lc', 'cd repo-b && ls']}, children), {b})
+        # Multiple repos in one command returns both.
+        self.assertEqual(
+            projects.resolve_child_repo_refs(str(self.repos), {'command': 'git -C repo-a status && git -C repo-b diff'}, children),
+            {a, b},
+        )
+        # Non-allowlisted fields, non-repo siblings, traversal, and shell expansions are ignored.
+        (self.repos / 'notes').mkdir()
+        self.assertEqual(projects.resolve_child_repo_refs(str(self.repos), {'prompt': f'edit {a}/main.py'}, children), set())
+        self.assertEqual(projects.resolve_child_repo_refs(str(self.repos), {'file_path': str(self.repos / 'notes/a.md')}, children), set())
+        self.assertEqual(projects.resolve_child_repo_refs(str(self.repos), {'file_path': f'{self.repos}/../outside/file'}, children), set())
+        self.assertEqual(projects.resolve_child_repo_refs(str(self.repos), {'command': 'cd $REPO'}, children), set())
+        self.assertEqual(projects.pick_child_repo({a}, {a, b}), a)
+        self.assertIsNone(projects.pick_child_repo({a, b}, {a}))
+        self.assertEqual(projects.pick_child_repo(set(), {b}), b)
+        self.assertIsNone(projects.pick_child_repo(set(), {a, b}))
+
+    def test_collect_claude_reattributes_unambiguous_child_repo(self):
+        import json
+        from tokenatlas import why
+        start = datetime(2026, 9, 1, tzinfo=timezone.utc)
+        end = datetime(2026, 9, 10, tzinfo=timezone.utc)
+        ts = '2026-09-03T10:00:00Z'
+        log = self.base / 'claude.jsonl'
+        parent = str(self.repos)
+        rows = [
+            # Turn 1: touches only repo-a via Edit + Bash git -C
+            {'type': 'user', 'uuid': 'u1', 'timestamp': ts, 'cwd': parent, 'sessionId': 's1', 'message': {'role': 'user', 'content': 'fix a'}},
+            {'type': 'assistant', 'uuid': 'a1', 'requestId': 'r1', 'timestamp': ts, 'cwd': parent, 'sessionId': 's1',
+             'message': {'role': 'assistant', 'id': 'm1', 'model': 'claude-opus-4-5', 'stop_reason': 'end_turn',
+                         'usage': {'input_tokens': 10, 'output_tokens': 5},
+                         'content': [{'type': 'tool_use', 'id': 'tu1', 'name': 'Edit', 'input': {'file_path': str(self.repo_a / 'app.py')}},
+                                     {'type': 'tool_use', 'id': 'tu2', 'name': 'Bash', 'input': {'command': 'git -C repo-a status'}}]}},
+            # Turn 2: ambiguous (touches both repo-a and repo-b)
+            {'type': 'user', 'uuid': 'u2', 'timestamp': ts, 'cwd': parent, 'sessionId': 's1', 'message': {'role': 'user', 'content': 'both'}},
+            {'type': 'assistant', 'uuid': 'a2', 'requestId': 'r2', 'timestamp': ts, 'cwd': parent, 'sessionId': 's1',
+             'message': {'role': 'assistant', 'id': 'm2', 'model': 'claude-opus-4-5', 'stop_reason': 'end_turn',
+                         'usage': {'input_tokens': 10, 'output_tokens': 5},
+                         'content': [{'type': 'tool_use', 'id': 'tu3', 'name': 'Read', 'input': {'file_path': str(self.repo_a / 'a.py')}},
+                                     {'type': 'tool_use', 'id': 'tu4', 'name': 'Read', 'input': {'file_path': str(self.repo_b / 'b.py')}}]}},
+            # Turn 3: no tool refs; session touched both a and b so stays at parent
+            {'type': 'user', 'uuid': 'u3', 'timestamp': ts, 'cwd': parent, 'sessionId': 's1', 'message': {'role': 'user', 'content': 'summary'}},
+            {'type': 'assistant', 'uuid': 'a3', 'requestId': 'r3', 'timestamp': ts, 'cwd': parent, 'sessionId': 's1',
+             'message': {'role': 'assistant', 'id': 'm3', 'model': 'claude-opus-4-5', 'stop_reason': 'end_turn',
+                         'usage': {'input_tokens': 10, 'output_tokens': 5},
+                         'content': [{'type': 'text', 'text': 'done'}]}},
+        ]
+        log.write_text(''.join(json.dumps(r) + '\n' for r in rows))
+        recs = {r.call_id: r for r in why.collect_claude(self.base, start, end, paths=[log])}
+        self.assertEqual(recs['r1'].project_id, str(self.repo_a))
+        self.assertEqual(recs['r1'].project, 'repo-a')
+        self.assertEqual(recs['r1'].cwd, parent)  # preserve original cwd for resume
+        self.assertEqual(recs['r2'].project_id, parent)
+        self.assertEqual(recs['r3'].project_id, parent)
+
+        # Single-repo session fallback: turn 1 has no tool refs, turn 2 touches only repo-b.
+        log2 = self.base / 'claude2.jsonl'
+        rows2 = [
+            {'type': 'user', 'uuid': 'u10', 'timestamp': ts, 'cwd': parent, 'sessionId': 's2', 'message': {'role': 'user', 'content': 'plan'}},
+            {'type': 'assistant', 'uuid': 'a10', 'requestId': 'r10', 'timestamp': ts, 'cwd': parent, 'sessionId': 's2',
+             'message': {'role': 'assistant', 'id': 'm10', 'model': 'claude-opus-4-5', 'stop_reason': 'end_turn',
+                         'usage': {'input_tokens': 10, 'output_tokens': 5}, 'content': [{'type': 'text', 'text': 'ok'}]}},
+            {'type': 'user', 'uuid': 'u11', 'timestamp': ts, 'cwd': parent, 'sessionId': 's2', 'message': {'role': 'user', 'content': 'check'}},
+            {'type': 'assistant', 'uuid': 'a11', 'requestId': 'r11', 'timestamp': ts, 'cwd': parent, 'sessionId': 's2',
+             'message': {'role': 'assistant', 'id': 'm11', 'model': 'claude-opus-4-5', 'stop_reason': 'end_turn',
+                         'usage': {'input_tokens': 10, 'output_tokens': 5},
+                         'content': [{'type': 'tool_use', 'id': 'tu11', 'name': 'Bash', 'input': {'command': 'cd repo-b && ls'}}]}},
+        ]
+        log2.write_text(''.join(json.dumps(r) + '\n' for r in rows2))
+        recs2 = {r.call_id: r for r in why.collect_claude(self.base, start, end, paths=[log2])}
+        self.assertEqual(recs2['r10'].project_id, str(self.repo_b))
+        self.assertEqual(recs2['r11'].project_id, str(self.repo_b))
+
+    def test_collect_codex_reattributes_unambiguous_child_repo(self):
+        import json
+        from tokenatlas import why
+        start = datetime(2026, 9, 1, tzinfo=timezone.utc)
+        end = datetime(2026, 9, 10, tzinfo=timezone.utc)
+        parent = str(self.repos)
+        rollout = self.base / 'rollout-1.jsonl'
+        counts_1 = {'input_tokens': 10, 'cached_input_tokens': 0, 'cache_write_input_tokens': 0, 'output_tokens': 5}
+        counts_2 = {'input_tokens': 20, 'cached_input_tokens': 0, 'cache_write_input_tokens': 0, 'output_tokens': 10}
+        rows = [
+            {'timestamp': '2026-09-03T10:00:00Z', 'type': 'session_meta', 'payload': {'id': 'cx1', 'cwd': parent, 'model_provider': 'openai'}},
+            {'timestamp': '2026-09-03T10:00:01Z', 'type': 'turn_context', 'payload': {'turn_id': 't1', 'cwd': parent, 'model': 'gpt-6-sol'}},
+            {'timestamp': '2026-09-03T10:00:02Z', 'type': 'response_item', 'payload': {'type': 'function_call', 'name': 'exec_command', 'arguments': json.dumps({'workdir': str(self.repo_a), 'cmd': 'pytest'})}},
+            {'timestamp': '2026-09-03T10:00:03Z', 'ordinal': 1, 'type': 'event_msg', 'payload': {'type': 'token_count', 'turn_id': 't1', 'info': {'last_token_usage': counts_1, 'total_token_usage': counts_1}}},
+            {'timestamp': '2026-09-03T10:01:01Z', 'type': 'turn_context', 'payload': {'turn_id': 't2', 'cwd': parent, 'model': 'gpt-6-sol'}},
+            {'timestamp': '2026-09-03T10:01:02Z', 'type': 'response_item', 'payload': {'type': 'function_call', 'name': 'exec_command', 'arguments': json.dumps({'cmd': 'git -C repo-a status && git -C repo-b status'})}},
+            {'timestamp': '2026-09-03T10:01:03Z', 'ordinal': 2, 'type': 'event_msg', 'payload': {'type': 'token_count', 'turn_id': 't2', 'info': {'last_token_usage': counts_1, 'total_token_usage': counts_2}}},
+        ]
+        rollout.write_text(''.join(json.dumps(r) + '\n' for r in rows))
+        recs = {r.turn_id: r for r in why.collect_codex(self.base, start, end, paths=[rollout])}
+        self.assertEqual(recs['t1'].project_id, str(self.repo_a))
+        self.assertEqual(recs['t1'].project, 'repo-a')
+        self.assertEqual(recs['t1'].cwd, parent)
+        self.assertEqual(recs['t2'].project_id, parent)
+
+    def test_resolver_labels_multi_repo_parent_clearly_not_numbered(self):
+        MAC, PI = 'm-' + 'a' * 32, 'm-' + 'b' * 32
+        roots = {
+            MAC: {'/Users/me/repos/a': dict(root='/Users/me/repos/a', remote='github.com/me/a', worktree=None),
+                  '/Users/me/repos/b': dict(root='/Users/me/repos/b', remote='github.com/me/b', worktree=None)},
+            PI: {'/home/me/repos/x': dict(root='/home/me/repos/x', remote='github.com/me/x', worktree=None),
+                 '/home/me/repos/y': dict(root='/home/me/repos/y', remote='github.com/me/y', worktree=None)},
+        }
+        records = [rec(MAC, '/Users/me/repos'), rec(PI, '/home/me/repos'), rec(MAC, '/Users/me/repos/a')]
+        projects.apply(records, roots, homes=['/Users/me', '/home/me'])
+        self.assertEqual((records[0]['project_id'], records[0]['project_label'], records[0]['project_sub']),
+                         ('bucket:multi_repo', 'Multi-repo', 'repos'))
+        self.assertEqual((records[1]['project_id'], records[1]['project_label'], records[1]['project_sub']),
+                         ('bucket:multi_repo', 'Multi-repo', 'repos'))
+        self.assertEqual(records[2]['project_label'], 'a')
+
+    def test_resolver_does_not_infer_multi_repo_parent_as_single_repo(self):
+        MAC = 'm-' + 'a' * 32
+        roots = {
+            MAC: {
+                '/Users/me/named/docs': dict(root='/Users/me/named/docs', remote=None, worktree=None),
+                '/Users/me/named/other': dict(root='/Users/me/named/other', remote=None, worktree=None),
+            }
+        }
+        records = [rec(MAC, '/Users/me/named'), rec(MAC, '/Users/me/named/docs'), rec(MAC, '/Users/me/named/other')]
+        projects.apply(records, roots, homes=['/Users/me'])
+        self.assertEqual((records[0]['project_id'], records[0]['project_label']), ('bucket:multi_repo', 'Multi-repo'))
+        self.assertEqual(records[1]['project_label'], 'docs')
+        self.assertEqual(records[2]['project_label'], 'other')
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -98,6 +98,49 @@ class ClaudeTests(TmpCase):
         self.assertEqual((got["title"], got["title_source"]), ("Generated title", "ai-title"))
         both = write_jsonl(self.tmp / "s2.jsonl", [{"type": "ai-title", "aiTitle": "Generated"}, {"type": "custom-title", "customTitle": "Mine"}, claude_row("u1", "user", "hi")])
         self.assertEqual(turn_context("claude", [str(both)], "s2", "u1")["title"], "Mine")
+        blank_tail = write_jsonl(self.tmp / "s3.jsonl", [
+            {"type": "custom-title", "customTitle": "Keep me"},
+            {"type": "custom-title", "customTitle": "   "},
+            claude_row("u1", "user", "hi"),
+        ])
+        self.assertEqual(turn_context("claude", [str(blank_tail)], "s3", "u1")["title"], "Keep me")
+
+    def test_session_title_precedence_and_first_prompt_fallback(self):
+        # custom-title > ai-title > sanitized first genuine user prompt
+        custom = write_jsonl(self.tmp / "c.jsonl", [
+            {"type": "ai-title", "aiTitle": "AI"},
+            {"type": "custom-title", "customTitle": f"Custom {KEY}"},
+            claude_row("u1", "user", "prompt text"),
+        ])
+        self.assertEqual(tc.session_title("claude", [str(custom)], "s1"), ("Custom [redacted]", "custom-title"))
+
+        ai = write_jsonl(self.tmp / "a.jsonl", [
+            {"type": "ai-title", "aiTitle": "AI Title"},
+            claude_row("u1", "user", "prompt text"),
+        ])
+        self.assertEqual(tc.session_title("claude", [str(ai)], "s1"), ("AI Title", "ai-title"))
+
+        # claude_desktop-style transcript: no title records, attachment/wrapper row before real user prompt
+        desktop = write_jsonl(self.tmp / "d.jsonl", [
+            claude_row("u0", "user", [{"type": "text", "text": "<system-reminder>noise</system-reminder>"}]),
+            claude_row("side", "user", "ignored sidechain", isSidechain=True),
+            claude_row("u1", "user", [{"type": "text", "text": f"<system-reminder>ctx</system-reminder>Debug launchd plist {KEY}"}]),
+            claude_row("u2", "user", "second message"),
+        ])
+        self.assertEqual(tc.session_title("claude", [str(desktop)], "s1"), ("Debug launchd plist [redacted]", "first_prompt"))
+
+    def test_codex_session_title_falls_back_to_first_prompt(self):
+        index = self.tmp / "session_index.jsonl"
+        index.write_text("")
+        rollout = write_jsonl(self.tmp / "rollout-1.jsonl", [
+            codex_meta(),
+            codex_user(f"Refactor quota history {KEY}"),
+            codex_user("follow up"),
+        ])
+        self.assertEqual(
+            tc.session_title("codex", [str(rollout)], "cs1", codex_index=index),
+            ("Refactor quota history [redacted]", "first_prompt"),
+        )
 
     def test_reading_once_parses_a_transcript_one_time_and_gives_the_same_answers(self):
         path = self.fixture()

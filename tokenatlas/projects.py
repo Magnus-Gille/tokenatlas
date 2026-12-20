@@ -28,7 +28,7 @@ from pathlib import PurePosixPath, PureWindowsPath
 from urllib.parse import urlsplit
 
 META_KEY = 'project_roots'
-BUCKETS = {'cowork': 'Cowork', 'subagents': 'Subagents', 'other': 'Other'}
+BUCKETS = {'cowork': 'Cowork', 'subagents': 'Subagents', 'other': 'Other', 'multi_repo': 'Multi-repo'}
 BUCKET_PREFIX = 'bucket:'
 GIT_PREFIX = 'git:'
 REPO_PREFIX = 'repo:'
@@ -43,6 +43,124 @@ MAX_DEPTH = 40
 _SOURCE_DIRS = frozenset('src src-tauri crates lib libs app apps packages pkg cmd internal web www backend frontend server client '
                          'services infra k8s scripts tests test docs examples tools bin api ui core'.split())
 MAX_CONFIG = 256 * 1024
+_TOOL_PATH_FIELDS = ('file_path', 'path', 'workdir')
+_CD_CMD = re.compile(r'(?:^|[;&|(\n])\s*cd\s+(?:"([^"]+)"|\'([^\']+)\'|([^\s;&|)\'"]+))')
+_GIT_C_CMD = re.compile(r'(?:^|[;&|(\s])git\b(?:[^;&|\n]*?)\s-C\s+(?:"([^"]+)"|\'([^\']+)\'|([^\s;&|)\'"]+))')
+
+
+def _has_git(directory):
+    marker = os.path.join(directory, '.git')
+    try:
+        return os.path.isdir(marker) or os.path.isfile(marker)
+    except (OSError, ValueError):
+        return False
+
+
+def child_git_repos(directory):
+    """For a multi-repo workspace parent directory, return {child_name: child_path} for immediate child git repos.
+
+    A multi-repo workspace parent is an existing local absolute directory with no `.git` of its own, no non-git
+    `_SOURCE_DIRS` immediate child directories, and at least 2 immediate child directories containing `.git`.
+    Returns {} otherwise. Never raises and never runs git.
+    """
+    if not isinstance(directory, str) or not directory or len(directory) > 4096 or not os.path.isabs(directory):
+        return {}
+    norm_dir = os.path.normpath(directory)
+    try:
+        if not os.path.isdir(norm_dir) or _has_git(norm_dir):
+            return {}
+        repos = {}
+        with os.scandir(norm_dir) as entries:
+            for entry in entries:
+                if entry.name.startswith('.'):
+                    continue
+                try:
+                    if not entry.is_dir(follow_symlinks=True):
+                        continue
+                except OSError:
+                    continue
+                if _has_git(entry.path):
+                    repos[entry.name] = os.path.normpath(entry.path)
+                elif entry.name in _SOURCE_DIRS:
+                    return {}
+    except (OSError, ValueError):
+        return {}
+    return repos if len(repos) >= 2 else {}
+
+
+def is_multi_repo_parent(directory):
+    """True when `directory` is an existing local multi-repo workspace parent directory."""
+    return bool(child_git_repos(directory))
+
+
+def _command_refs(text):
+    if not isinstance(text, str) or not text:
+        return []
+    refs = []
+    for pattern in (_CD_CMD, _GIT_C_CMD):
+        for match in pattern.finditer(text):
+            target = match.group(1) or match.group(2) or match.group(3)
+            if target:
+                refs.append(target)
+    return refs
+
+
+def _extract_tool_refs(tool_input):
+    """Extract candidate path references from allowlisted tool-use input fields only."""
+    if not isinstance(tool_input, dict):
+        return []
+    refs = []
+    for field in _TOOL_PATH_FIELDS:
+        val = tool_input.get(field)
+        if isinstance(val, str) and val.strip():
+            refs.append(val.strip())
+    for cmd_field in ('command', 'cmd'):
+        val = tool_input.get(cmd_field)
+        if isinstance(val, str) and val:
+            refs.extend(_command_refs(val))
+        elif isinstance(val, list):
+            strs = [x for x in val if isinstance(x, str)]
+            has_git = bool(strs and os.path.basename(strs[0]) == 'git')
+            for i, token in enumerate(strs):
+                if token == '-C' and has_git and i + 1 < len(strs):
+                    refs.append(strs[i + 1])
+                elif token in ('-c', '-lc') and i + 1 < len(strs) and i > 0 and os.path.basename(strs[i - 1]) in ('sh', 'bash', 'zsh'):
+                    refs.extend(_command_refs(strs[i + 1]))
+    return refs
+
+
+def resolve_child_repo_refs(parent, tool_input, children=None):
+    """Return the set of existing direct child git repo paths under `parent` referenced by `tool_input`."""
+    if not isinstance(parent, str) or not parent:
+        return set()
+    repos = child_git_repos(parent) if children is None else children
+    if not repos:
+        return set()
+    norm_parent = os.path.normpath(parent)
+    prefix = norm_parent if norm_parent.endswith(os.sep) else norm_parent + os.sep
+    found = set()
+    for raw in _extract_tool_refs(tool_input):
+        if not raw or len(raw) > 4096 or '$' in raw or '`' in raw:
+            continue
+        cand = os.path.expanduser(raw) if raw == '~' or raw.startswith('~/') else raw
+        if not os.path.isabs(cand):
+            cand = os.path.join(norm_parent, cand)
+        norm_cand = os.path.normpath(cand)
+        if not norm_cand.startswith(prefix):
+            continue
+        first = norm_cand[len(prefix):].split(os.sep, 1)[0]
+        if first in repos:
+            found.add(repos[first])
+    return found
+
+
+def pick_child_repo(turn_refs, session_refs=None):
+    """Return the single unambiguous child repo path, or None if 0 or >1 repos are touched."""
+    if turn_refs:
+        return next(iter(turn_refs)) if len(turn_refs) == 1 else None
+    if session_refs and len(session_refs) == 1:
+        return next(iter(session_refs))
+    return None
 
 
 def _path(text):
@@ -259,7 +377,11 @@ class Resolver:
                 if cwd in inferred or self.roots.get(machine, {}).get(cwd) or self._under_root(machine, cwd) \
                         or _bucket(cwd, _name(cwd), self.homes, short=False) or self._holder(cwd):
                     continue
-                if any(_under(other, cwd) and not self._holder(other) and _first(other, cwd) in _SOURCE_DIRS for other in dirs):
+                if is_multi_repo_parent(cwd):
+                    continue
+                if any(_under(other, cwd) and not self._holder(other) and _first(other, cwd) in _SOURCE_DIRS
+                       and (machine, cwd.rstrip('/\\') + ('\\' if '\\' in cwd and '/' not in cwd else '/') + _first(other, cwd)) not in self.root_ids
+                       for other in dirs):
                     inferred.setdefault((machine, cwd), _name(cwd))
         # An inferred repository named like a repository with facts joins it; inferred ones that share a name across machines are one.
         known_by_name = {}
@@ -309,6 +431,18 @@ class Resolver:
         found = self.by_name.get(name.lower())
         return next(iter(found)) if found and len(found) == 1 else None
 
+    def _is_multi_repo(self, machine, cwd):
+        if not isinstance(cwd, str) or not cwd or cwd == 'unknown':
+            return False
+        if self.roots.get(machine, {}).get(cwd) or (machine, cwd) in self.root_ids or self._under_root(machine, cwd):
+            return False
+        if self._holder(cwd) or _bucket(cwd, _name(cwd), self.homes, short=False):
+            return False
+        norm = cwd.rstrip('/\\')
+        if len(self.parents.get((machine, norm), ())) >= 2:
+            return True
+        return is_multi_repo_parent(cwd)
+
     def _find(self, machine, cwd):
         """(project id, second level) or None for a directory without a better answer."""
         facts = self.roots.get(machine, {}).get(cwd)
@@ -328,6 +462,8 @@ class Resolver:
         best = self._under_root(machine, cwd)
         if best:
             return best[1], cwd[len(best[0]):].strip('/\\')
+        if self._is_multi_repo(machine, cwd):
+            return None
         name = _name(cwd)
         same = self._unique(name)
         if same:  # another machine's (or a re-cloned) checkout named exactly like a known repository
@@ -351,6 +487,8 @@ class Resolver:
             if found:
                 pid, second = found
                 result = (pid, self.names.get(pid) or _name(pid), second)
+            elif self._is_multi_repo(machine, cwd):
+                result = (BUCKET_PREFIX + 'multi_repo', BUCKETS['multi_repo'], _name(cwd))
             else:
                 bucket = _bucket(cwd, _name(cwd), self.homes)
                 result = (BUCKET_PREFIX + bucket, BUCKETS[bucket], _name(cwd)) if bucket else (cwd, _name(cwd), None)

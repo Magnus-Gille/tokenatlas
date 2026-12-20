@@ -351,6 +351,44 @@ class TitlesTests(unittest.TestCase):
         usage.enrich_threads(view, [rec(fresh_input=1, i=1)], [None])
         self.assertNotIn('title', view['rows'][0])
 
+    def test_enrich_threads_falls_back_to_root_session_first_prompt_and_redacts(self):
+        import json, tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / 'desktop.jsonl'
+            rows = [
+                {'type': 'user', 'uuid': 't1', 'timestamp': '2026-12-08T10:00:00Z', 'sessionId': 's1',
+                 'message': {'role': 'user', 'content': [{'type': 'text', 'text': '<system-reminder>x</system-reminder>Inspect billing sk-abcdefghijklmnop'}]}},
+                {'type': 'assistant', 'uuid': 'a1', 'requestId': 'r1', 'timestamp': '2026-12-08T10:00:05Z', 'sessionId': 's1',
+                 'message': {'role': 'assistant', 'id': 'm1', 'model': 'claude-opus-4-5', 'stop_reason': 'end_turn',
+                             'usage': {'input_tokens': 10, 'output_tokens': 5}, 'content': [{'type': 'text', 'text': 'ok'}]}},
+                {'type': 'user', 'uuid': 't2', 'timestamp': '2026-12-08T10:05:00Z', 'sessionId': 's1',
+                 'message': {'role': 'user', 'content': 'Second big turn'}},
+                {'type': 'assistant', 'uuid': 'a2', 'requestId': 'r2', 'timestamp': '2026-12-08T10:05:05Z', 'sessionId': 's1',
+                 'message': {'role': 'assistant', 'id': 'm2', 'model': 'claude-opus-4-5', 'stop_reason': 'end_turn',
+                             'usage': {'input_tokens': 5000, 'output_tokens': 100}, 'content': [{'type': 'text', 'text': 'done'}]}},
+            ]
+            log.write_text(''.join(json.dumps(r) + '\n' for r in rows))
+            r1 = rec(fresh_input=10, i=1); r1.update(session='s1', turn_id='t1', sources=[str(log)])
+            r2 = rec(fresh_input=5000, i=2); r2.update(session='s1', turn_id='t2', sources=[str(log)])
+            assigned = [('claude', 's1', 't1', 'own'), ('claude', 's1', 't2', 'own')]
+            view = usage.build([r1, r2], pricing.load_prices(), now=NOW, assigned=assigned)['threads']
+            # max_turns=1 samples only t2, yet title falls back to t1 (the root session's first genuine user prompt)!
+            usage.enrich_threads(view, [r1, r2], assigned, frozenset({str(log)}), max_turns=1)
+            self.assertEqual(view['rows'][0]['title'], 'Inspect billing [redacted]')
+            self.assertEqual(view['rows'][0]['title_source'], 'first_prompt')
+            self.assertGreater(view['rows'][0]['context_turns']['read'], 0)
+
+    def test_enrich_threads_falls_back_to_sampled_input_first_when_session_log_absent(self):
+        view, _ = self.thread(ctx=lambda t: {
+            'title': None, 'title_source': None,
+            'outcomes': {'prs': [], 'commits': []},
+            'inputs': {'count': 1, 'first': 'Fallback from context input sk-abcdefghijklmnop'},
+            'activity': {'shell': 0, 'edits': 0, 'web': 0, 'subagents': 0},
+        })
+        self.assertEqual(view['rows'][0]['title'], 'Fallback from context input [redacted]')
+        self.assertEqual(view['rows'][0]['title_source'], 'first_prompt')
+
 
 
 class MadeTextWording(unittest.TestCase):

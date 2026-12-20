@@ -285,6 +285,90 @@ class QuotaHistoryTests(unittest.TestCase):
         self.assertEqual(view['five_hour'][0]['total_tokens'], 910)
         self.assertEqual(view['five_hour'][1]['total_tokens'], 810)
 
+    def test_unlogged_usage_gap_hint_on_rejected_hit_below_25_percent_of_median(self):
+        # Two normal full 5h windows (~$10 each) and one rejected_hit with tiny local cost (~$0.50).
+        records = [
+            make_rec(1, '2026-12-01T10:00:00+00:00', harness='claude', provider='anthropic', model='claude-opus-4-5',
+                     session='s1', turn_id='t1', fresh_input=0, output=400_000,
+                     quota={'status': 'allowed', 'limit_id': None, 'plan_type': 'max',
+                            'windows': [{'minutes': 300, 'used_percent': 100.0, 'resets_at': '2026-12-01T14:00:00+00:00'}]}),
+            make_rec(2, '2026-12-02T10:00:00+00:00', harness='claude', provider='anthropic', model='claude-opus-4-5',
+                     session='s2', turn_id='t2', fresh_input=0, output=400_000,
+                     quota={'status': 'allowed', 'limit_id': None, 'plan_type': 'max',
+                            'windows': [{'minutes': 300, 'used_percent': 100.0, 'resets_at': '2026-12-02T14:00:00+00:00'}]}),
+            make_rec(3, '2026-12-03T10:00:00+00:00', harness='claude', provider='anthropic', model='claude-opus-4-5',
+                     session='s3', turn_id='t3', fresh_input=0, output=20_000,
+                     quota={'status': 'rejected', 'reached': 'five_hour', 'limit_id': None, 'plan_type': 'max',
+                            'resets_at': '2026-12-03T14:00:00+00:00', 'windows': []}),
+        ]
+        view = quota_history.build_window_history(records, table=self.table, now=NOW)
+        by_reset = {w['resets_at']: w for w in view['five_hour']}
+        flagged = by_reset['2026-12-03T14:00:00+00:00']
+        self.assertTrue(flagged['unlogged_usage_likely'])
+        self.assertIn('unlogged surface', flagged['coverage_note'])
+        self.assertNotIn('unlogged_usage_likely', by_reset['2026-12-01T14:00:00+00:00'])
+        text = '\n'.join(quota_history.render_window_history_text(view, tz=UTC))
+        self.assertIn('note: Local logs show', text)
+
+        # Shared redaction preserves gap hint fields while stripping private titles.
+        flagged['top_threads'][0]['title'] = 'Secret thread title'
+        flagged['top_threads'][0]['title_source'] = 'first_prompt'
+        shared = quota_history.redact(view, shared=True, account_alias=lambda x: 'A1', plan_alias=lambda x: 'P1',
+                                      project_alias=lambda x: 'PR1', session_alias=lambda h, s: 'S1')
+        s_flagged = {w['resets_at']: w for w in shared['weekly'] + shared['five_hour']}['2026-12-03T14:00:00+00:00']
+        self.assertTrue(s_flagged['unlogged_usage_likely'])
+        self.assertIn('coverage_note', s_flagged)
+        self.assertNotIn('title', s_flagged['top_threads'][0])
+        self.assertNotIn('title_source', s_flagged['top_threads'][0])
+
+        # With 0 local requests on rejected_hit and >= 2 positive full windows, still flags.
+        zero_hit = make_rec(4, '2026-12-04T10:00:00+00:00', harness='claude', provider='anthropic', model='claude-opus-4-5',
+                            session='s4', turn_id='t4', fresh_input=0, output=0,
+                            quota={'status': 'rejected', 'reached': 'five_hour', 'limit_id': None, 'plan_type': 'max',
+                                   'resets_at': '2026-12-04T14:00:00+00:00', 'windows': []})
+        view_zero = quota_history.build_window_history(records[:2], [zero_hit], table=self.table, now=NOW)
+        hit_row = {w['resets_at']: w for w in view_zero['five_hour']}['2026-12-04T14:00:00+00:00']
+        self.assertTrue(hit_row['unlogged_usage_likely'])
+
+        # With only 1 full window, never flags.
+        view_one = quota_history.build_window_history(records[2:], table=self.table, now=NOW)
+        self.assertNotIn('unlogged_usage_likely', view_one['five_hour'][0])
+
+    def test_quota_history_titles_cli_and_enrichment(self):
+        import contextlib, io
+        from tokenatlas.__main__ import main
+        from tokenatlas.history import History
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            db = base / 'history.sqlite3'
+            log = base / 'desktop.jsonl'
+            rows = [
+                {'type': 'user', 'uuid': 'u1', 'timestamp': '2026-11-01T10:00:00Z', 'sessionId': 's1', 'cwd': str(base),
+                 'message': {'role': 'user', 'content': 'Audit weekly limit sk-abcdefghijklmnop'}},
+                {'type': 'assistant', 'uuid': 'a1', 'requestId': 'r1', 'timestamp': '2026-11-01T10:00:05Z', 'sessionId': 's1', 'cwd': str(base),
+                 'message': {'role': 'assistant', 'id': 'm1', 'model': 'claude-opus-4-5', 'stop_reason': 'end_turn',
+                             'usage': {'input_tokens': 1000, 'output_tokens': 200}, 'content': [{'type': 'text', 'text': 'done'}]}},
+                {'type': 'system', 'uuid': 'q1', 'timestamp': '2026-11-01T10:05:00Z', 'sessionId': 's1', 'cwd': str(base),
+                 'quotaLimits': {'status': 'rejected', 'rateLimitType': 'five_hour', 'resetsAt': 1793545200}},
+            ]
+            log.write_text(''.join(json.dumps(r) + '\n' for r in rows))
+            with History(db) as h:
+                h.refresh('claude', base)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = main(['--db', str(db), 'quota', 'history', '--titles', '--json'])
+            self.assertEqual(rc, 0)
+            data = json.loads(out.getvalue())
+            self.assertTrue(data['five_hour'])
+            thr = data['five_hour'][0]['top_threads'][0]
+            self.assertEqual(thr['title'], 'Audit weekly limit [redacted]')
+            self.assertEqual(thr['title_source'], 'first_prompt')
+            out_txt = io.StringIO()
+            with contextlib.redirect_stdout(out_txt):
+                rc = main(['--db', str(db), 'quota', 'history', '--titles'])
+            self.assertEqual(rc, 0)
+            self.assertIn('threads: Audit weekly limit [redacted]', out_txt.getvalue())
+
 
 class QuotaStatusAntigravityTests(unittest.TestCase):
     def test_antigravity_429_events_appear_in_quota_status_and_usage_meters(self):
