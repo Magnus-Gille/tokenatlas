@@ -191,17 +191,17 @@ def _long_span_note(p):
     return f" · spans {duration/86400:.1f} days, includes {_plural(subs,'child request')} from {_plural(p.get('rolled_up_subagents') or 0,'subagent')}"
 
 
-def _scope_bounds(everything,harness=None,project=None):
-    """(first_event, last_event) over the records of the --harness/--project scope (the whole history without them)."""
-    return window_mod.event_bounds(_select_records(everything,None,None,harness,project) if (harness or project) else everything)
+def _scope_bounds(everything,harness=None,project=None,provider=None,provider_aliases=None):
+    """(first_event, last_event) over the records of the --harness/--project/--provider scope (the whole history without them)."""
+    return window_mod.event_bounds(_select_records(everything,None,None,harness,project,provider=provider,provider_aliases=provider_aliases) if (harness or project or provider) else everything)
 
 
 def _no_data(first,last,zone,hint=None,scope=None):
-    """NoData for an empty range: when the history (within `scope`, a {'harness':..,'project':..} filter) has data elsewhere, say where it is
+    """NoData for an empty range: when the history (within `scope`, a {'harness':..,'project':..,'provider':..} filter) has data elsewhere, say where it is
     (TOKEN-251) and carry first/last_event in JSON error.details; when the filter itself matches nothing, say so."""
     if not last:
         named={k:v for k,v in (scope or {}).items() if v}
-        if named:return NoData('No data for this filter at all ('+', '.join(f'{k} {v}' for k,v in named.items())+').','Remove --harness/--project or check the name.',{'first_event':None,'last_event':None,'filter_matches_nothing':True})
+        if named:return NoData('No data for this filter at all ('+', '.join(f'{k} {v}' for k,v in named.items())+').','Remove --harness/--project/--provider or check the name.',{'first_event':None,'last_event':None,'filter_matches_nothing':True})
         return NoData()
     return NoData(window_mod.empty_message(first,last,zone),hint or 'Pass --start/--end around the dates above, or remove filters.',{'first_event':first,'last_event':last})
 
@@ -310,8 +310,8 @@ def _budget_token(db):
     return hashlib.sha256(raw).hexdigest()[:32]
 
 
-def _select_records(records, start=None, end=None, harness=None, project=None, session=None, turn=None, **filters):
-    """Apply History.records' selection semantics to an already loaded history."""
+def _select_records(records, start=None, end=None, harness=None, project=None, session=None, turn=None, provider_aliases=None, **filters):
+    """Apply History.records' selection semantics to an already loaded history; provider filters normalize through provider_aliases."""
     session_harness, raw_session = None, session
     if isinstance(session, str):
         prefix, separator, candidate = session.partition(':')
@@ -320,6 +320,9 @@ def _select_records(records, start=None, end=None, harness=None, project=None, s
     if harness is not None and session_harness is not None and harness != session_harness:
         return []
     harness = harness or session_harness
+    provider_filter = filters.pop('provider', None)
+    aliases = provider_aliases or {}
+    want_provider = aliases.get(provider_filter, provider_filter) if provider_filter is not None else None
     return [r for r in records
             if (start is None or datetime.fromisoformat(r['ts']) >= start)
             and (end is None or datetime.fromisoformat(r['ts']) < end)
@@ -327,6 +330,7 @@ def _select_records(records, start=None, end=None, harness=None, project=None, s
             and (project is None or r.get('project_id') == project)
             and (raw_session is None or r.get('session') == raw_session)
             and (turn is None or r.get('turn_id') == turn)
+            and (want_provider is None or aliases.get(r.get('provider'), r.get('provider')) == want_provider)
             and all(value is None or r.get(key) == value for key, value in filters.items())]
 
 
@@ -582,6 +586,7 @@ def _main(argv=None):
     top.add_argument('--end',help='Exclusive ISO 8601 date/time; no offset uses the command timezone (UTC for top/insights).')
     top.add_argument('--harness',choices=harnesses.NAMES)
     top.add_argument('--project',help='A project: its id, a saved directory or its label (worktrees and subdirectories roll up to their repository).')
+    top.add_argument('--provider',help='Canonical provider filter (applies provider_aliases).')
     top.add_argument('--plan',help='Canonical subscription plan label to include (case-insensitive; use unknown for missing metadata).')
     top.add_argument('--prices',type=Path,help='Price table JSON; default the packaged price table.')
     top.add_argument('--json',action='store_true')
@@ -601,6 +606,7 @@ def _main(argv=None):
     usage.add_argument('--messages',action='store_true',help='Also include user turns and requests over time by model and surface.')
     usage.add_argument('--harness',choices=harnesses.NAMES)
     usage.add_argument('--project',help='A project: its id, a saved directory or its label.')
+    usage.add_argument('--provider',help='Canonical provider filter (applies provider_aliases).')
     usage.add_argument('--timezone',help='IANA timezone for dates and reset times (default: this machine\'s).')
     usage.add_argument('--prices',type=Path,help='Price table JSON; default the packaged price table.')
     activity_cmd=commands.add_parser('activity',help='Tool, MCP/plugin, skill, and observed lines-of-code activity across harnesses (read from local logs; never stores source code or prompts).')
@@ -610,6 +616,7 @@ def _main(argv=None):
     activity_cmd.add_argument('--by',choices=('day','week'),default='day',help='Bucket size for activity over time (day or week; default day).')
     activity_cmd.add_argument('--harness',choices=harnesses.NAMES)
     activity_cmd.add_argument('--project',help='A project: its id, a saved directory or its label.')
+    activity_cmd.add_argument('--provider',help='Canonical provider filter (applies provider_aliases).')
     activity_cmd.add_argument('--max-turns',type=int,default=200,help='Maximum number of largest turns (by tokens) to inspect from local logs (default 200).')
     activity_cmd.add_argument('--timezone',help='IANA timezone for buckets and dates without offsets (default: this machine\'s).')
     activity_cmd.add_argument('--prices',type=Path,help='Price table JSON; default the packaged price table.')
@@ -974,9 +981,10 @@ def _main(argv=None):
                 from tokenatlas import activity as _activity, usage as _usage
                 history.connection.execute('BEGIN')
                 table=shared.call(pricing.load_prices,args.prices)
+                aliases=table.get('provider_aliases') or {}
                 with progress.step('Read history'):everything,_events=_plan_history(history)
                 args.project=_project_arg(history,args.project)
-                selected=_select_records(everything,start,end,args.harness,args.project)
+                selected=_select_records(everything,start,end,args.harness,args.project,provider=args.provider,provider_aliases=aliases)
                 if not selected:raise NoData()
                 assigned=shared.call(prompts.assign_prompts,everything)
                 owner={id(r):a for r,a in zip(everything,assigned)}
@@ -993,9 +1001,10 @@ def _main(argv=None):
                 from tokenatlas import quota_status, subscriptions, usage as _usage
                 history.connection.execute('BEGIN')
                 table=shared.call(pricing.load_prices,args.prices)
+                aliases=table.get('provider_aliases') or {}
                 with progress.step('Read history'):everything,events=_plan_history(history)
                 args.project=_project_arg(history,args.project)
-                selected=_select_records(everything,start,end,args.harness,args.project)
+                selected=_select_records(everything,start,end,args.harness,args.project,provider=args.provider,provider_aliases=aliases)
                 now=datetime.now(ZoneInfo('UTC'))
                 with progress.step('Plan meters'):
                     assigned=shared.call(prompts.assign_prompts,everything)
@@ -1008,8 +1017,8 @@ def _main(argv=None):
                         r['plan_source']='observed' if r.get('plan_type') else ('manual' if manual else 'n/a' if r['harness'] in subscriptions.NO_PLAN_HARNESSES else 'none')
                         if r['plan_source']=='manual':r['plan_type']=manual
                 zone=ZoneInfo(args.timezone) if args.timezone else _usage.local_zone()  # None: the platform's rules for each date
-                first_event,last_event=_scope_bounds(everything,args.harness,args.project)
-                if not selected and not rows:raise _no_data(first_event,last_event,zone,scope={'harness':args.harness,'project':args.project})  # meters are account-wide: with readings, an empty range still shows them
+                first_event,last_event=_scope_bounds(everything,args.harness,args.project,args.provider,aliases)
+                if not selected and (args.provider or not rows):raise _no_data(first_event,last_event,zone,scope={'harness':args.harness,'project':args.project,'provider':args.provider})  # meters are account-wide: with readings, an empty range still shows them
                 local=frozenset(history.local_source_paths()) if (args.titles or args.activity) else frozenset()
                 titles_memo={}
                 owner={id(r):a for r,a in zip(everything,assigned)}
@@ -1020,7 +1029,7 @@ def _main(argv=None):
                     if args.titles:
                         with progress.step('Thread titles and outcomes'):_usage.enrich_threads(result['threads'],selected,assign(selected),local,universe=(everything,assigned),memo=titles_memo)
                     if args.window:
-                        scope=_select_records(everything,None,None,args.harness,args.project)
+                        scope=_select_records(everything,None,None,args.harness,args.project,provider=args.provider,provider_aliases=aliases)
                         result['windows'],result['windows_skipped']=_usage.scoped_windows(scope,rows,table,args.window,now,assign,memo,max(1,args.threads),{r['harness'] for r in scope},(lambda view,rs:_usage.enrich_threads(view,rs,assign(rs),local,universe=(everything,assigned),memo=titles_memo)) if args.titles else None)
                 if args.by:result['trend']=_usage.trend(selected,table,args.by,zone,memo,start,end,now)
                 if args.messages:
@@ -1181,11 +1190,12 @@ def _main(argv=None):
                     done()
                     emit('top',{'forgotten':str(store)});return 0
                 table=shared.call(pricing.load_prices,args.prices)
+                aliases=table.get('provider_aliases') or {}
                 with progress.step('Read history'):everything,events=_plan_history(history)  # resolve inheritance on the whole history before filters choose contributing rows
                 assigned=shared.call(prompts.assign_prompts,everything)
                 args.project=_project_arg(history,args.project)
-                filtered=any(x is not None for x in (start,end,args.harness,args.project,args.plan))
-                selected=_select_records(everything,start,end,args.harness,args.project) if filtered else everything
+                filtered=any(x is not None for x in (start,end,args.harness,args.project,args.provider,args.plan))
+                selected=_select_records(everything,start,end,args.harness,args.project,provider=args.provider,provider_aliases=aliases) if filtered else everything
                 if args.plan is not None:
                     selected=[r for r in selected if r.get('plan')==args.plan]
                 keep={prompts.ident(r) for r in selected} if filtered else None
@@ -1193,11 +1203,11 @@ def _main(argv=None):
                     global_ranked=shared.call(prompts.top_prompts,everything,table,args.limit,args.by,assigned=assigned)
                     result=global_ranked if not filtered else prompts.top_prompts(everything,table,args.limit,args.by,keep,assigned=assigned)
                 kept=prompt_store.update(store,everything,table,history.machine,args.limit,args.by,local=history.local_source_paths(),ranked=global_ranked,assigned=assigned,revision=history.revision,history_token=history.revision_token,prices=budget.table_id(table)) if args.keep_text else None
-                first_event,last_event=_scope_bounds(everything,args.harness,args.project)
-                if not selected:raise _no_data(first_event,last_event,ZoneInfo('UTC'),scope={'harness':args.harness,'project':args.project})  # after the store refresh: the stored text follows the global ranking, not the filters
+                first_event,last_event=_scope_bounds(everything,args.harness,args.project,args.provider,aliases)
+                if not selected:raise _no_data(first_event,last_event,ZoneInfo('UTC'),scope={'harness':args.harness,'project':args.project,'provider':args.provider})  # after the store refresh: the stored text follows the global ranking, not the filters
                 with progress.step('Limit hits'):hits=shared.call(limits.limit_hits,everything,events,table,assigned=assigned)  # windows come from the whole history; the CLI filters then pick the hits
                 all_hits=hits
-                if filtered:hits=limits.scope_hits(hits,selected,args.harness,start,end,args.project,universe=everything,assigned=assigned)
+                if filtered:hits=limits.scope_hits(hits,selected,args.harness,start,end,args.project,provider=args.provider,universe=everything,assigned=assigned,provider_aliases=aliases)
                 limits.mark_turns(result['prompts'],hits)
                 memo={};cost_of=insights.memo_cost(table,memo)
                 with progress.step('Quota shares'):snaps,shares=quota_share.compute(everything,table,cost_of=cost_of,only={(p['harness'],p['session'],p['turn_id']) for p in result['prompts']},events=events,claude=_claude_quota(args.db),assigned=assigned)
@@ -1338,32 +1348,34 @@ def _main(argv=None):
                             print(f'Report: {path.absolute()} (unchanged)',file=sys.stderr)
                             return 0
                 with progress.step('Read history'):
+                    table=shared.call(pricing.load_prices,None)
+                    provider_aliases=table.get('provider_aliases') or {}
                     filters={key:getattr(args,key) for key in ('model','effort','provider','agent')}
                     events=[]
                     if args.html or args.project is not None:  # a --project value is mapped over the whole history: its directories may sit outside the selected period
                         universe,events=_plan_history(history)
                         args.project=_project_arg(history,args.project)
                         narrowed=any(x is not None for x in (start,end,args.harness,args.project,args.session,args.turn,*filters.values()))
-                        records=_select_records(universe,start,end,args.harness,args.project,args.session,args.turn,**filters) if narrowed else universe
+                        records=_select_records(universe,start,end,args.harness,args.project,args.session,args.turn,provider_aliases=provider_aliases,**filters) if narrowed else universe
                         if not args.html:universe=records
                     else:
                         records=_resolved(history,history.records(start,end,args.harness,None,args.session,args.turn))
                         args.project=_project_arg(history,args.project)
-                        records=[row for row in records if (args.project is None or row.get('project_id')==args.project) and all(value is None or row.get(key) == value for key,value in filters.items())]
+                        want_provider=provider_aliases.get(args.provider,args.provider) if args.provider is not None else None
+                        records=[row for row in records if (args.project is None or row.get('project_id')==args.project) and (want_provider is None or provider_aliases.get(row.get('provider'),row.get('provider'))==want_provider) and all(value is None or row.get(key) == value for key,value in filters.items() if key!='provider')]
                         universe=records
                 if args.html:
                     filtered=any(getattr(args,key) is not None for key in ('start','end','harness','project','session','turn','model','effort','provider','agent'))
                     assigned=shared.call(prompts.assign_prompts,records) if not filtered else prompts.assign_prompts(records)
                     whole_assigned=shared.call(prompts.assign_prompts,universe) if filtered else assigned
-                    table=shared.call(pricing.load_prices,None)
                     with progress.step('Limit hits'):hits_all=_hits(history,universe,events,whole_assigned)
-                    scoped=limits.scope_hits(hits_all,records,args.harness,start,end,args.project,args.session,args.turn,args.model,args.effort,args.provider,args.agent,universe,assigned=whole_assigned)
+                    scoped=limits.scope_hits(hits_all,records,args.harness,start,end,args.project,args.session,args.turn,args.model,args.effort,args.provider,args.agent,universe,assigned=whole_assigned,provider_aliases=provider_aliases)
                 if not records and any(getattr(args,key) is not None for key in FILTERS):
                     if not args.html or not scoped:raise NoData()
                 # The HTML path prints only a short receipt, so skip the (costly) JSON summary there.
                 if args.html:result={}
                 else:
-                    with progress.step('Summarize'):result=summarize(records,args.granularity,args.timezone)
+                    with progress.step('Summarize'):result=summarize(records,args.granularity,args.timezone,provider_aliases=provider_aliases)
                 result['window']={'start':args.start,'end':args.end}
                 result['source_status']=dict(source_status,cloud=cloud_sync.without_ids(source_status.get('cloud')),imports=cloud_sync.redact_imports(source_status.get('imports')))  # no cloud session ids (gap list, transcript names in import errors): they stay in doctor --json
                 if args.records:result['records']=records

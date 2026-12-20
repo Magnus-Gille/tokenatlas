@@ -357,11 +357,13 @@ def badge(hit):
     return {'five_hour': 'Hit the 5-hour limit', 'weekly': 'Hit the weekly limit'}.get(name) or (f'Hit a limit ({name})' if name and name != 'window_full' else 'Hit a limit')
 
 
-def scope_hits(hits, records, harness=None, start=None, end=None, project=None, session=None, turn=None, model=None, effort=None, provider=None, agent=None, universe=None, assigned=None):
+def scope_hits(hits, records, harness=None, start=None, end=None, project=None, session=None, turn=None, model=None, effort=None, provider=None, agent=None, universe=None, assigned=None, provider_aliases=None):
     """Hits that belong to a filtered report: the hit's harness and time must match the harness and start/end filters. With a project, session,
     turn, model, effort, provider or agent filter a hit is kept when its turn is among the filtered `records`' turns or when the hit's own row
     (a rejection has no usage record) matches every given filter; `universe` is the whole history's usage, the basis of the hits' turns. The hits themselves are computed over the whole history first."""
-    given = {'project_id': project, 'turn_id': turn, 'model': model, 'effort': effort, 'provider': provider, 'agent': agent}
+    aliases = provider_aliases or {}
+    norm_provider = aliases.get(provider, provider) if provider is not None else None
+    given = {'project_id': project, 'turn_id': turn, 'model': model, 'effort': effort, 'provider': norm_provider, 'agent': agent}
     given = {k: v for k, v in given.items() if v is not None}
     prefix = None
     if isinstance(session, str):
@@ -384,7 +386,7 @@ def scope_hits(hits, records, harness=None, start=None, end=None, project=None, 
         at = prompts._t(hit['at'])
         if not ((harness is None or hit['harness'] == harness) and (start is None or at >= start) and (end is None or at < end)):
             continue
-        if turns is not None and hit['turn'] not in turns and any((hit.get('scope') or {}).get(k) != v for k, v in given.items()):
+        if turns is not None and hit['turn'] not in turns and any((aliases.get((hit.get('scope') or {}).get(k), (hit.get('scope') or {}).get(k)) if k == 'provider' else (hit.get('scope') or {}).get(k)) != v for k, v in given.items()):
             continue
         out.append(hit)
     return out

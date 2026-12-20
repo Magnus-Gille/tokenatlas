@@ -52,6 +52,7 @@ class UnitPricesTests(unittest.TestCase):
         for harness, provider, model in (('claude', 'anthropic', 'claude-x'), ('claude', 'anthropic', 'claude-x-alias'),
                                          ('claude', 'anthropic', 'claude-long'), ('claude', 'anthropic', 'claude-nofast'),
                                          ('codex', 'openai', 'gpt-x'), ('codex', 'openai-codex', 'gpt-write'),
+                                         ('opencode', 'anthropic', 'claude-x'), ('pi', 'anthropic', 'claude-x'),
                                          ('opencode', 'openai', 'gpt-x'), ('opencode', 'mistral', 'eu-model'),
                                          ('opencode', 'openai', 'free-model'), ('claude', 'anthropic', 'free-model'),
                                          ('claude', 'anthropic', 'nope'), ('claude', 'anthropic', None), ('pi', 'm5', 'local')):
@@ -253,6 +254,65 @@ class PriceObservationTests(unittest.TestCase):
         self.assertEqual(price_vector(obs('pi', 'openai', 'gpt-write', write=M), TABLE)[0][1:3], [3e-6, 3e-6])
         r = price_observation(obs(harness='pi', provider='openai', model='gpt-x', fresh=1, write=5, raw={'input_tokens': 6}), TABLE)
         self.assertEqual((r['status'], r['parts']['cache_write'], r['cost']), ('partial', None, None))  # no cache_write rate
+
+    def test_non_claude_anthropic_cache_write_uses_split_or_assumes_5m(self):
+        for harness in ('opencode', 'pi'):
+            # Explicit 5m/1h split on non-Claude harness is honored exactly (no TTL assumption).
+            split_obs = obs(harness=harness, provider='anthropic', model='claude-x', fresh=M, write=1_500_000,
+                            raw=split(M, 500_000), tariff={'service_tier': 'standard'})
+            r = self.price(split_obs)
+            self.assertEqual((r['status'], r['assumptions'], r['reason']), ('priced', [], None))
+            self.assertAlmostEqual(r['parts']['cache_write'], 9.0)  # 1M*5 + 0.5M*8
+            self.assertAlmostEqual(r['cost'], 13.0)
+            vec, hour = price_vector(split_obs, TABLE)
+            self.assertEqual(hour, 500_000)
+            self.assertAlmostEqual(formula(vec, hour, split_obs), r['cost'])
+
+            # Missing split on Anthropic model with cache_write > 0 assumes 5m TTL explicitly.
+            unsplit_obs = obs(harness=harness, provider='anthropic', model='claude-x', fresh=M, write=M,
+                              tariff={'service_tier': 'standard'})
+            r = self.price(unsplit_obs)
+            self.assertEqual(r['status'], 'assumed')
+            self.assertEqual(r['assumptions'], ['cache write TTL not recorded; priced as 5m'])
+            self.assertAlmostEqual(r['parts']['cache_write'], 5.0)
+            self.assertAlmostEqual(r['cost'], 9.0)
+            vec, hour = price_vector(unsplit_obs, TABLE)
+            self.assertEqual(hour, 0)
+            self.assertAlmostEqual(formula(vec, hour, unsplit_obs), r['cost'])
+
+            # Zero cache_write needs no TTL assumption.
+            zero_obs = obs(harness=harness, provider='anthropic', model='claude-x', fresh=M, write=0,
+                           tariff={'service_tier': 'standard'})
+            r = self.price(zero_obs)
+            self.assertEqual((r['status'], r['assumptions'], r['parts']['cache_write']), ('priced', [], 0.0))
+
+            # Mismatched split stays partial instead of guessing.
+            bad_obs = obs(harness=harness, provider='anthropic', model='claude-x', fresh=M, write=M,
+                          raw=split(1, 2), tariff={'service_tier': 'standard'})
+            r = self.price(bad_obs)
+            self.assertEqual((r['status'], r['cost'], r['parts']['cache_write']), ('partial', None, None))
+            self.assertIn('cache write TTL unknown', r['reason'])
+
+    def test_packaged_gemini_4_helium_and_gpt_56_sol_rates(self):
+        table = load_prices()
+        for alias in ('gemini-4-helium', 'gemini-helium', 'gemini-4-helium-high', 'gemini-4-helium-xhigh'):
+            r = price_observation(obs(harness='antigravity', provider='google-ai-plan', model=alias,
+                                      fresh=M, read=M, out=M), table)
+            self.assertEqual(r['price_ref']['model'], 'gemini-4-helium')
+            self.assertEqual(r['price_ref']['retrieved_on'], '2026-12-20')
+            self.assertAlmostEqual(r['cost'], 1.5 + 0.075 + 7.5)
+        sol = price_observation(obs(harness='codex', provider='openai', model='gpt-5.6-sol',
+                                    fresh=1_000, read=1_000, write=1_000, out=1_000), table)
+        self.assertEqual(sol['price_ref']['retrieved_on'], '2026-12-20')
+        self.assertAlmostEqual(sol['cost'], (5.0 + 0.5 + 6.25 + 30.0) / 1000)
+        sol_long = price_observation(obs(harness='codex', provider='openai', model='gpt-5.6-sol',
+                                         fresh=M, read=M, write=M, out=M), table)
+        self.assertAlmostEqual(sol_long['cost'], 10.0 + 1.0 + 12.5 + 45.0)
+        sonnet_opencode = price_observation(obs(harness='opencode', provider='anthropic', model='claude-sonnet-5-5',
+                                                fresh=M, write=M), table)
+        self.assertEqual(sonnet_opencode['status'], 'assumed')
+        self.assertIn('cache write TTL not recorded; priced as 5m', sonnet_opencode['assumptions'])
+        self.assertAlmostEqual(sonnet_opencode['cost'], 2.0 + 2.5)
 
     def test_packaged_table_has_no_cache_write_ttl_key(self):
         self.assertFalse([e['model'] for e in load_prices()['models'] if 'cache_write_ttl' in e])

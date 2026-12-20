@@ -1252,7 +1252,7 @@ class History:
                            'Request observations are not verified billable inference passes.'])
 
 
-def summarize(records, granularity='day', timezone_name='UTC'):
+def summarize(records, granularity='day', timezone_name='UTC', provider_aliases=None):
     zone = ZoneInfo(timezone_name)
     if granularity not in ('day','hour','minute'):
         raise ValueError('granularity must be day, hour or minute')
@@ -1301,15 +1301,25 @@ def summarize(records, granularity='day', timezone_name='UTC'):
     def instant(label):
         return label if granularity == 'day' else datetime.fromisoformat(label).astimezone(timezone.utc).isoformat()
     groups = {}
+    if provider_aliases is None:
+        from tokenatlas import pricing as _pricing
+        provider_aliases = _pricing.load_prices().get('provider_aliases') or {}
     for key in ('harness','provider','origin','project_id','session','turn_id','model','effort','thread_kind'):
         entries = {}
         for record in records:
             name = record[key] or 'unknown'
-            if key == 'session' and name != 'unknown':
+            if key == 'provider':
+                name = provider_aliases.get(name, name)
+            elif key == 'session' and name != 'unknown':
                 name = f"{record['harness']}:{name}"
             entries.setdefault(name, []).append(record)
-        groups[key] = [dict(name=name, **aggregate(rows)) for name, rows in sorted(
-            entries.items(),key=lambda pair:(-aggregate(pair[1])['known_tokens'],pair[0]))]
+        rows_out = []
+        for name, rows in sorted(entries.items(), key=lambda pair: (-aggregate(pair[1])['known_tokens'], pair[0])):
+            item = dict(name=name, **aggregate(rows))
+            if key == 'provider':
+                item['raw_providers'] = sorted({r.get('provider') or 'unknown' for r in rows})
+            rows_out.append(item)
+        groups[key] = rows_out
     return dict(timezone=timezone_name, granularity=granularity, totals=aggregate(records),
                 buckets=[dict(time=label,**aggregate(rows)) for label,rows in sorted(buckets.items(),key=lambda pair:instant(pair[0]))],
                 groups=groups, coverage_complete=False, billing_verified=False)

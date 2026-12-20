@@ -1111,6 +1111,20 @@ class HistoryReviewTests(unittest.TestCase):
         item = normalize(record(raw_usage=dict(usage, reasoning=3), **base), 'm')
         self.assertEqual((item['tokens']['output'], item['tokens']['reasoning']), (7, 3))
 
+    def test_summarize_normalizes_provider_aliases_and_keeps_raw_providers(self):
+        rows = [
+            normalize(record('g1', provider='google-ai-plan', harness='antigravity', raw_usage={'input_tokens': 10, 'output_tokens': 2}), 'm'),
+            normalize(record('g2', provider='google', harness='antigravity', raw_usage={'input_tokens': 20, 'output_tokens': 3}), 'm'),
+            normalize(record('o1', provider='openai-codex', harness='codex', raw_usage={'input_tokens': 5, 'output_tokens': 1}), 'm'),
+            normalize(record('o2', provider='oaikey', harness='opencode', raw_usage={'input': 5, 'output': 1, 'cache': {'read': 0, 'write': 0}}), 'm'),
+        ]
+        groups = {g['name']: g for g in summarize(rows)['groups']['provider']}
+        self.assertEqual(set(groups), {'google', 'openai'})
+        self.assertEqual(groups['google']['observations'], 2)
+        self.assertEqual(groups['google']['raw_providers'], ['google', 'google-ai-plan'])
+        self.assertEqual(groups['openai']['observations'], 2)
+        self.assertEqual(groups['openai']['raw_providers'], ['oaikey', 'openai-codex'])
+
 
 def _v1_database(path, records, files):
     """Write a schema v1 database (JSON text observations, text-keyed sources) as the old code did."""
