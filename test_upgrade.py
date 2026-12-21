@@ -208,7 +208,9 @@ class UpgradeTests(unittest.TestCase):
         dist_dir = self.prefix / 'lib' / 'tokenatlas'
         dist_dir.mkdir(parents=True)
         (self.prefix / 'pyvenv.cfg').write_text('home = /usr/bin\ninclude-system-site-packages = false\n')
-        self.install.launcher.write_text('#!/bin/sh\n')
+        scripts = self.prefix / ('Scripts' if os.name == 'nt' else 'bin')
+        scripts.mkdir(exist_ok=True)
+        (scripts / ('tokenatlas.exe' if os.name == 'nt' else 'tokenatlas')).write_text('#!/bin/sh\n')
         fake_ta = SimpleNamespace(
             version=upgrade.__version__,
             metadata={'Name': 'tokenatlas'},
