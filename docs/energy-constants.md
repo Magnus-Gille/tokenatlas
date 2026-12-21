@@ -1,6 +1,6 @@
 # Energy Constants Rationale
 
-Last updated: 2026-02-26
+Last updated: 2026-12-21
 
 ## Current values
 
@@ -12,6 +12,8 @@ Last updated: 2026-02-26
 | Cache write | 490 | Prefill + 25% write overhead (unchanged from Couch) |
 
 All values carry at least +/-3x uncertainty. The display intentionally snaps to order-of-magnitude steps (1/2/5 per decade).
+
+**Boundary:** Constants are calibrated against **full-stack operational inference** cross-checks (including host CPU/DRAM, idle capacity, and datacenter PUE ~1.2–1.4) — not GPU/accelerator-only compute. Training energy, embodied hardware energy, and user devices are excluded. Because exact vendor hardware, utilization, batching, and PUE are undisclosed, residual boundary uncertainty remains inside the ±3× range.
 
 ## What changed and why
 
@@ -31,8 +33,10 @@ The original constants were derived by Couch (2026) from Epoch AI's GPT-4o energ
 
 | Source | Value | Notes |
 |---|---|---|
-| Google (2025) | 0.24 Wh / median Gemini query | Full-stack including idle + PUE |
-| OpenAI (2025) | 0.34 Wh / average ChatGPT query | |
+| Google (Elsworth 2025) | 0.24 Wh / median Gemini query | Full-stack: `0.14` accelerator + `0.06` CPU/DRAM + `0.02` idle + `0.02` overhead; PUE `1.09`; `2.4×` vs accelerator-only `0.10 Wh` |
+| OpenAI (June 2025) | 0.34 Wh / average ChatGPT query | Altman blog post; no stated boundary or methodology |
+| OpenAI (Dec 2026) | 0.33 Wh median / 2.9 Wh mean per ChatGPT/Codex query | Full boundary; cached tokens not counted |
+| Oviedo et al. (arXiv:2509.20241, *Joule* 2026) | 0.31 Wh median (IQR 0.16–0.60); 3.91 Wh median (IQR 2.15–7.05) for long reasoning | From arXiv abstract / OpenAI comparison (earlier audit note below cited *Joule* 2026 as 0.34 Wh, IQR 0.18–0.67) |
 | Epoch AI (2025) | ~0.3 Wh / GPT-4o query | Empirical |
 | AI Energy Score v2 | ~600 mWh/1k output for 70B | Scaled to ~1,200 for 200B+ |
 | Llama 405B measured | ~2,800 mWh/1k output | Batched, with overhead |
@@ -82,7 +86,8 @@ Constants were Opus-anchored, but the fleet is now mixed (measured: **Opus ~56%,
 
 | Source (date) | Finding | Bearing on constants |
 |---|---|---|
-| Oviedo et al., *Joule* 2026 (arXiv:2509.20241) | Frontier >200B median 0.34 Wh/query (IQR 0.18–0.67); bottom-up TDP estimates overstate 4–20× | Full-stack output ≈ 1,100–1,360 mWh/1k at PUE 1.2–1.4 → **brackets E_OUT=1400**. Strengthens "order-of-magnitude only." |
+| Oviedo et al., *Joule* 2026 (arXiv:2509.20241) | arXiv abstract reports median 0.31 Wh/query (IQR 0.16–0.60) and 3.91 Wh/query (IQR 2.15–7.05) for long reasoning; earlier audit note cited *Joule* 2026 as 0.34 Wh/query (IQR 0.18–0.67). Bottom-up TDP estimates overstate 4–20× | Full-stack output ≈ 1,100–1,360 mWh/1k at PUE 1.2–1.4 → **brackets E_OUT=1400**. Strengthens "order-of-magnitude only." |
+| OpenAI (Dec 2026) | 0.33 Wh median / 2.9 Wh mean per ChatGPT/Codex query (full boundary, cached tokens not counted) | Confirms heavy right tail for mean vs median and aligns median query scale with Oviedo & Google. |
 | ML.ENERGY Leaderboard v3.0 (Jan 2026) | Qwen-3-32B on **B200** 0.15–0.31 J/token; B200 ≈ **−35%** vs H100 | Best live per-token anchor (open models). Hardware generation is a systematic drift source — if Anthropic runs Blackwell, all constants ~35% high. |
 | Uptime Institute (May 2026) | Llama-3.3-70B H100 0.77–3.5 J/token full-stack, utilization-driven 4.5× range | Utilization swamps model uncertainty; E_OUT plausible at low utilization, maybe 2× high at high utilization. |
 | Jegham et al. (arXiv:2505.09598) | Claude-3.7-Sonnet 0.95 / 2.99 / 5.67 Wh (short/med/long), full-stack PUE 1.12–1.27 | Closest Claude-specific point; broadly consistent with E_OUT within ±3×. |

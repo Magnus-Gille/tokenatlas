@@ -803,7 +803,8 @@ def render_gap(g):
         if g['unexplained_usd'] >= 0:
             lines.append(head + f"≈ ${g['unexplained_usd']:,.0f} of list price (${lo:,.0f} to ${hi:,.0f} over the budget range) is not explained by the priced, attributable requests in the logs{' (the unpriced ones may explain part of it)' if g['unpriced_requests'] or g['excluded_requests'] else ''}.")
         else:
-            lines.append(head + f"≈ ${-g['unexplained_usd']:,.0f} more was logged than the budget predicts (${-hi:,.0f} to ${-lo:,.0f} over the budget range), so the budget is too small for this window.")
+            reset = 'mid-week' if g['minutes'] == 10080 else 'mid-window'
+            lines.append(head + f"≈ ${-g['unexplained_usd']:,.0f} more was logged than the budget predicts (${-hi:,.0f} to ${-lo:,.0f} over the budget range); possible causes include a {reset} meter reset, or a budget that is too small for this window.")
         if hi > 0:
             places = ('cloud sessions and other machines, claude.ai chat, Cowork' if g['harness'] == 'claude' else 'other machines, cloud tasks, or usage on another counter')
             lines.append(f'Possible places for it: {places}, or a budget calibrated on windows with less hidden usage. This is derived and not stored; '

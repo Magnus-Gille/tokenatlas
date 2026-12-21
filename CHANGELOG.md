@@ -10,6 +10,8 @@ All notable changes to this project are documented in this file. The project fol
 
 ### Fixed
 
+- `tokenatlas upgrade` now allows the optional `zstandard` dependency (`tokenatlas[zstd]`, used for `.jsonl.zst` Codex rollouts) instead of refusing the environment as containing other applications (TOKEN-274).
+- `tokenatlas quota show --used` gap output now mentions a mid-week meter reset alongside an undersized budget when logged cost exceeds what the budget predicts (TOKEN-274).
 - `tokenatlas usage` no longer labels local-provider requests (such as `homebox` `qwen4-35b-a3b`) as `unpriced` in harness/model summaries; they now report `N local req (no list price)` (TOKEN-298).
 - `tokenatlas usage` marks Antigravity bucket reset timestamps older than the bucket window as `[stale reset ...]` instead of presenting them as current resets (TOKEN-297).
 - `tokenatlas quota show --used --harness <h>` filters the displayed budgets to the requested harness so unrelated Claude auto-budget noise is hidden when inspecting Codex (TOKEN-296).
@@ -20,6 +22,7 @@ All notable changes to this project are documented in this file. The project fol
 
 ### Documentation
 
+- Align `README.md` and `docs/energy-constants.md` on the full-stack operational inference boundary (removing the contradictory GPU-only claim), update Oviedo et al. (`arXiv:2509.20241`) figures while noting the *Joule* vs arXiv difference, and add OpenAI (Dec 2026: 0.33 Wh median / 2.9 Wh mean) and Google (Elsworth 2025: `0.24 Wh = 0.14 + 0.06 + 0.02 + 0.02`, PUE `1.09`, `2.4×`) breakdowns (TOKEN-246).
 - Document the ChatGPT unified meter / Analytics external boundary in `docs/cloud-sessions.md` (TOKEN-299).
 
 ## [1.38.0] - 2026-12-19
