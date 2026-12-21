@@ -994,28 +994,71 @@ def _main(argv=None):
                     with History(args.db,read_only=True) as history:  # the automatic budgets are computed from the history (#116); read-only so it neither migrates the schema nor opens a write transaction (TOKEN-203)
                         history.connection.execute('BEGIN')
                         cache={}
+                        claude_path=_claude_quota(args.db)
+                        table_cached=pricing.load_prices()
+                        now_utc=datetime.now(timezone.utc)
+                        # Key auto-budget cache on revision, sidecar token, price table, keep, and UTC hour.
+                        snap_tok=quota_share.claude_token(claude_path) if claude_path else None
+                        manual_path=budget.path_for(args.db)
+                        manual_tok=quota_share.claude_token(manual_path) if manual_path.is_file() else None
+                        auto_key=(str(history.path),history.revision,history.revision_token,snap_tok,manual_tok,budget.table_id(table_cached),args.keep,now_utc.strftime('%Y-%m-%dT%H'))
+                        auto_cpath=budget.cache_path_for(args.db)
+                        cached_auto=budget.load_auto_cache(auto_cpath,auto_key)
                         def cached_records():
                             if 'records' not in cache:
-                                with progress.step('Read history'):cache['records'],cache['events']=_plan_history(history)
+                                # When auto budgets hit cache and only --used needs a window comparison,
+                                # query just the requested harness/window instead of decoding all history.
+                                if cached_auto is not None and getattr(args,'used',None) and getattr(args,'harness',None):
+                                    from tokenatlas import subscriptions
+                                    span=timedelta(days=7 if args.window=='7d' else 1)
+                                    end_dt=budget.parse_time(args.at,'--at') if getattr(args,'at',None) else now_utc
+                                    if getattr(args,'resets',None):
+                                        r_dt=budget.parse_time(args.resets,'--resets')
+                                        lo=r_dt-span-timedelta(minutes=5)
+                                        hi=max(end_dt,r_dt)+timedelta(minutes=5)
+                                    else:
+                                        lo=end_dt-span-timedelta(minutes=5)
+                                        hi=end_dt+timedelta(minutes=5)
+                                    with progress.step('Read window'):
+                                        recs=history.records(start=lo,end=hi,harness=args.harness)
+                                        evs=[e for e in history.limit_events() if e.get('harness')==args.harness]
+                                        annotated,events=subscriptions.annotate_with_events(recs,evs)
+                                        subscriptions.apply_profile(annotated,usage_profiles.load(history.path))
+                                        cache['records']=annotated;cache['events']=events
+                                else:
+                                    with progress.step('Read history'):cache['records'],cache['events']=_plan_history(history)
                             return cache['records']
                         def automatic(keep):
+                            if cached_auto is not None and keep==args.keep:
+                                return cached_auto[0],cached_auto[1]
                             cached_records()
                             with progress.step('Automatic budgets'):
-                                if 'table' not in cache:cache['table']=pricing.load_prices()
+                                cache['table']=table_cached
                                 records,table=cache['records'],cache['table']
                                 if 'assigned' not in cache:cache['assigned']=prompts.assign_prompts(records)
                                 assigned=cache['assigned']
                                 if 'hits' not in cache:cache['hits']=_hits(history,records,cache['events'],assigned=assigned)
-                                if 'snapshots' not in cache:cache['snapshots']=quota_share.snapshots_from_records(records,assigned=assigned,events=cache['events'],claude=_claude_quota(args.db))
+                                if 'snapshots' not in cache:cache['snapshots']=quota_share.snapshots_from_records(records,assigned=assigned,events=cache['events'],claude=claude_path)
                                 hits,snapshots=cache['hits'],cache['snapshots']
-                                return budget.auto_budgets(records,hits,snapshots,table,keep,datetime.now(timezone.utc))
+                                computed=budget.auto_budgets(records,hits,snapshots,table,keep,now_utc)
+                                cache['computed_auto']=computed
+                                return computed
                         def over_cap(auto,manual):
+                            if cached_auto is not None:
+                                return cached_auto[2]
                             with progress.step('Check budget caps'):
-                                records=cache['records'];table=cache['table'];assigned=cache['assigned']
+                                if 'records' not in cache:
+                                    with progress.step('Read history'):cache['records'],cache['events']=_plan_history(history)
+                                records=cache['records'];table=cache.get('table',table_cached)
+                                if 'assigned' not in cache:cache['assigned']=prompts.assign_prompts(records)
+                                assigned=cache['assigned']
                                 memo={};cost_of=insights.memo_cost(table,memo)
-                                shares=quota_share.compute(records,table,cost_of=cost_of,assigned=assigned,events=cache['events'],claude=_claude_quota(args.db))[1]
-                                return budget.over_cap(auto,manual,records,table,{k for k,v in shares.items() if v['label'] in ('observed','estimate','range')})
-                        return budget.run(args,args.db,cached_records,lambda:cache['table'] if 'table' in cache else pricing.load_prices(),_printing(done),automatic,over_cap) or 0
+                                shares=quota_share.compute(records,table,cost_of=cost_of,assigned=assigned,events=cache['events'],claude=claude_path)[1]
+                                unfit=budget.over_cap(auto,manual,records,table,{k for k,v in shares.items() if v['label'] in ('observed','estimate','range')})
+                                if 'computed_auto' in cache:
+                                    budget.save_auto_cache(auto_cpath,auto_key,cache['computed_auto'][0],cache['computed_auto'][1],unfit)
+                                return unfit
+                        return budget.run(args,args.db,cached_records,lambda:table_cached,_printing(done),automatic,over_cap) or 0
                 return budget.run(args,args.db,None,pricing.load_prices,_printing(done)) or 0
             if not args.db.expanduser().is_file():raise NotFound('history database does not exist; run refresh first')
             with History(args.db) as history:

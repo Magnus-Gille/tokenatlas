@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file. The project fol
 
 ### Fixed
 
+- Cache `tokenatlas quota show` automatic budgets and over-cap counts in `quota-auto-cache.json` keyed by history revision, sidecar change token, manual budget file token, price table, `--keep`, and UTC hour, and load only the requested harness/window for `--used` on cache hits — cutting repeat `quota show --used` from ~2.3 min to <1 s on large histories (TOKEN-295).
+
 - `tokenatlas schedule` on macOS now waits for asynchronous `launchctl bootout` to finish (polling `launchctl print` for up to ~30 s) and retries `launchctl bootstrap` with exponential backoff (both on install and on rollback), warns when stopping a running `collect` (restarted by `RunAtLoad`), and includes a recovery hint on final failure (TOKEN-291).
 - `cloud-ingest` now accepts percent-encoded `Bearer%20` (and case-insensitive `bearer`) in the `Authorization` header because Claude Code's OTel exporter sends `OTEL_EXPORTER_OTLP_HEADERS` without percent-decoding; strict token validation is unchanged (TOKEN-290).
 - `tokenatlas schedule` now preserves `TOKENATLAS_CLOUD_URL`, `TOKENATLAS_CLOUD_PULL_URL` (`https://` or loopback `http://`), and `TOKENATLAS_CLOUD_READ_TOKEN` (printable ASCII without spaces) in LaunchAgent, systemd, Task Scheduler, and cron environments instead of dropping them via the `is_absolute()` path filter; invalid cloud values warn on stderr and tokens are redacted in `--dry-run` and `--status` output (TOKEN-289).
