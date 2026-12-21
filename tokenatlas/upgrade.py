@@ -193,7 +193,7 @@ def command(installation, target):
 def _embedded_state(prefix):
     names = {'history.sqlite3','report.html','remote-hosts','quota-budget.json','usage-profile.json',
              'top-prompts.json','outcomes.jsonl','statusline.json','claude-quota.jsonl',
-             'claude-quota.last','claude-quota.lock','collect.lock','collect.log',
+             'claude-quota.last','claude-quota.lock','quota-snapshots.jsonl','quota-snapshots.last','quota-snapshots.lock','collect.lock','collect.log',
              'com.tokenatlas.collect.plist','tokenatlas-collect.service','tokenatlas-collect.timer'}
     for path in prefix.rglob('*'):
         if path.name in names or path.name.endswith(('-wal','-shm','-journal')):

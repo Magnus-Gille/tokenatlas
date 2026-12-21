@@ -34,11 +34,13 @@ async function readCapped(request: Request, limit: number): Promise<string | nul
   return new TextDecoder("utf-8", { fatal: true }).decode(all); // malformed UTF-8 throws (400 bad_body) instead of storing U+FFFD
 }
 
+const OTEL_PATHS = new Set(["/v1/otel", "/v1/otel/v1/metrics", "/v1/otel/v1/logs"]);
+
 export async function fetchHandler(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   let body = "";
-  if (request.method === "POST" && url.pathname === "/v1/ingest") { // other paths never need a body: do not buffer it
-    if (request.headers.get("x-tokenatlas-client") !== CLIENT_VERSION) { // an old client must see 426 whatever its body size
+  if (request.method === "POST" && (url.pathname === "/v1/ingest" || OTEL_PATHS.has(url.pathname))) { // other paths never need a body: do not buffer it
+    if (url.pathname === "/v1/ingest" && request.headers.get("x-tokenatlas-client") !== CLIENT_VERSION) { // an old client must see 426 whatever its body size
       const r = errorResponse(426, "upgrade_required", `send header X-TokenAtlas-Client: ${CLIENT_VERSION}`);
       return new Response(r.body, { status: r.status, headers: r.headers });
     }

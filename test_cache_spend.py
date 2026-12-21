@@ -243,7 +243,7 @@ class ByHarnessTests(unittest.TestCase):
     def test_by_harness_lists_every_harness_with_status_and_labels(self):
         result = cache_spend.analyze([req(0, 0, 0, 60000)], TABLE)
         rows = {h['harness']: h for h in result['by_harness']}
-        self.assertEqual(list(rows), ['claude', 'codex', 'pi', 'opencode', 'antigravity'])
+        self.assertEqual(list(rows), ['claude', 'codex', 'pi', 'opencode', 'antigravity', 'gemini'])
         self.assertEqual((rows['claude']['status'], rows['claude']['cache_model']), ('analysed', 'explicit_ttl'))
         self.assertEqual((rows['antigravity']['status'], rows['antigravity']['cache_model']), ('analysed', 'implicit'))
         self.assertEqual((rows['codex']['status'], rows['codex']['cache_model']), ('not_applicable', 'none'))

@@ -117,14 +117,28 @@ def _refresh_roots(history,name,found):
 
 
 def _sync_cloud(history,db):
-    """Pull the cloud service and import what came; the cloud copy is one more Claude root. Raises CloudSyncError when it cannot."""
+    """Pull the cloud service and import what came; Claude, Antigravity and Codex Cloud roots are imported when present. Raises CloudSyncError when it cannot."""
     from tokenatlas import cloud_sync
+    order=('ok','partial','missing','error')
+    rank=lambda s:order.index(s) if s in order else len(order)
     with progress.step('Pull cloud sessions'):
         pulled=cloud_sync.pull(db)
     with progress.step('Refresh cloud root'):
         imported=history.refresh('claude',Path(pulled['root']))
+    extra={}
+    status=imported['status']
+    if pulled.get('antigravity_root') and Path(pulled['antigravity_root']).is_dir():
+        with progress.step('Refresh Antigravity cloud root'):
+            ag_imported=history.refresh('antigravity',Path(pulled['antigravity_root']))
+        extra['antigravity_refresh']=ag_imported
+        status=max(status,ag_imported['status'],key=rank)
+    if pulled.get('codex_root') and Path(pulled['codex_root']).is_dir():
+        with progress.step('Refresh Codex cloud root'):
+            cx_imported=history.refresh('codex',Path(pulled['codex_root']))
+        extra['codex_refresh']=cx_imported
+        status=max(status,cx_imported['status'],key=rank)
     with progress.step('Update statusline cache'):statusline.refresh_cache(history)
-    return dict(pulled,status=imported['status'],refresh=imported)
+    return dict(pulled,status=status,refresh=imported,**extra)
 
 
 def refresh_all(history):
@@ -404,6 +418,12 @@ def _over_cap(history,db,auto,manual):
 def _claude_quota(db):
     """The Claude quota snapshot file next to the history database when it exists (recorded by default by `tokenatlas statusline`), else None."""
     path=statusline.quota_path(db)
+    return path if path.is_file() else None
+
+
+def _quota_snapshots(db):
+    """The non-Claude quota snapshot sidecar next to the history database when it exists, else None."""
+    path=statusline.snapshot_path(db)
     return path if path.is_file() else None
 
 
@@ -705,13 +725,17 @@ def _main(argv=None):
     forget=quota.add_parser('forget',help='Delete readings and budgets (all, or one harness and/or window).')
     forget.add_argument('--harness',choices=('claude','codex'))
     forget.add_argument('--window',choices=('5h','7d'))
-    qsnap=quota.add_parser('snapshot',help='Record a Claude 5h/7d quota snapshot into claude-quota.jsonl without needing an interactive CLI statusline.')
-    qsnap.add_argument('--harness',choices=('claude',),default='claude')
+    qsnap=quota.add_parser('snapshot',help='Record a 5h/7d quota snapshot (Claude -> claude-quota.jsonl; Antigravity/Codex -> quota-snapshots.jsonl).')
+    qsnap.add_argument('--harness',choices=('claude','antigravity','codex'),default='claude')
+    qsnap.add_argument('--bucket',choices=('gemini','third_party'),help='Antigravity quota bucket (gemini or third_party).')
+    qsnap.add_argument('--plan',help='Codex plan name (e.g. team, pro, plus).')
     qsnap.add_argument('--5h',dest='pct_5h',help='5-hour used percentage, e.g. 7 or 7%%.')
     qsnap.add_argument('--7d',dest='pct_7d',help='7-day used percentage, e.g. 59 or 59%%.')
+    qsnap.add_argument('--remaining-5h',dest='rem_5h',help='5-hour remaining percentage (converted to used = 100 - remaining).')
+    qsnap.add_argument('--remaining-7d',dest='rem_7d',help='7-day remaining percentage (converted to used = 100 - remaining).')
     qsnap.add_argument('--resets-5h',help='When the 5-hour window resets (ISO or YYYY-MM-DD HH:MM).')
     qsnap.add_argument('--resets-7d',help='When the 7-day window resets (ISO or YYYY-MM-DD HH:MM).')
-    qsnap.add_argument('--session',help='Optional Claude session id to associate with the snapshot.')
+    qsnap.add_argument('--session',help='Optional session id to associate with the snapshot.')
     qsnap.add_argument('--at',help='Observation timestamp (ISO; default now).')
     plan=commands.add_parser('plan',help='Set the plan label used for report summaries; no provider account data is read.')
     plan_sub=plan.add_subparsers(dest='plan_action',required=True)
@@ -894,22 +918,47 @@ def _main(argv=None):
         if args.command=='quota':
             if args.quota=='snapshot':
                 from tokenatlas import budget as _budget
-                if args.pct_5h is None and args.pct_7d is None:
-                    raise ValueError('provide at least one of --5h or --7d')
+                if args.bucket and args.harness!='antigravity':
+                    raise ValueError('--bucket is only valid with --harness antigravity')
+                if args.plan and args.harness!='codex':
+                    raise ValueError('--plan is only valid with --harness codex')
+                if args.pct_5h is not None and args.rem_5h is not None:
+                    raise ValueError('pass either --5h or --remaining-5h, not both')
+                if args.pct_7d is not None and args.rem_7d is not None:
+                    raise ValueError('pass either --7d or --remaining-7d, not both')
+                if args.pct_5h is None and args.rem_5h is None and args.pct_7d is None and args.rem_7d is None:
+                    raise ValueError('provide at least one of --5h, --7d, --remaining-5h, or --remaining-7d')
                 now=_budget.parse_time(args.at,'--at') if args.at else datetime.now(timezone.utc)
                 limits_payload={}
-                for key,raw_pct,raw_reset in (('five_hour',args.pct_5h,args.resets_5h),('seven_day',args.pct_7d,args.resets_7d)):
-                    if raw_pct is None and raw_reset is None:continue
-                    if raw_pct is None:raise ValueError(f'--resets-{ "5h" if key=="five_hour" else "7d" } requires --{ "5h" if key=="five_hour" else "7d" }')
-                    pct=round(_budget.parse_used(raw_pct,allow_zero=True)*100.0,6)
+                for key,raw_pct,raw_rem,raw_reset in (
+                    ('five_hour',args.pct_5h,args.rem_5h,args.resets_5h),
+                    ('seven_day',args.pct_7d,args.rem_7d,args.resets_7d),
+                ):
+                    label='5h' if key=='five_hour' else '7d'
+                    if raw_pct is None and raw_rem is None and raw_reset is None:continue
+                    if raw_pct is None and raw_rem is None:raise ValueError(f'--resets-{label} requires --{label} or --remaining-{label}')
+                    if raw_rem is not None:
+                        rem=round(_budget.parse_used(raw_rem,allow_zero=True)*100.0,6)
+                        pct=round(100.0-rem,6)
+                    else:
+                        pct=round(_budget.parse_used(raw_pct,allow_zero=True)*100.0,6)
                     entry={'used_percentage':pct}
                     if raw_reset is not None:
-                        entry['resets_at']=_budget.parse_time(raw_reset,'--resets-'+('5h' if key=='five_hour' else '7d')).timestamp()
+                        entry['resets_at']=_budget.parse_time(raw_reset,'--resets-'+label).timestamp()
                     limits_payload[key]=entry
                 payload={'rate_limits':limits_payload}
                 if args.session:payload['session_id']=args.session
-                recorded=statusline.record_quota(payload,args.db.expanduser(),now)
-                out={'recorded':recorded,'path':str(statusline.quota_path(args.db.expanduser())),'rate_limits':statusline.quota_values(payload)}
+                db_path=args.db.expanduser()
+                if args.harness=='claude':
+                    recorded=statusline.record_quota(payload,db_path,now)
+                    snap_file=statusline.quota_path(db_path)
+                    out={'harness':'claude','recorded':recorded,'path':str(snap_file),'rate_limits':statusline.quota_values(payload)}
+                else:
+                    account=args.bucket if args.harness=='antigravity' else None
+                    plan_type=(args.plan.strip().lower() if args.plan and args.plan.strip() else None) if args.harness=='codex' else None
+                    recorded=statusline.record_snapshot(args.harness,payload,db_path,now,account=account,plan_type=plan_type)
+                    snap_file=statusline.snapshot_path(db_path)
+                    out={'harness':args.harness,'account':account,'plan_type':plan_type,'recorded':recorded,'path':str(snap_file),'rate_limits':statusline.quota_values(payload)}
                 if args.json:emit('quota',out)
                 else:print(f"{'recorded' if recorded else 'unchanged'}: {out['path']}")
                 return 0
@@ -1009,8 +1058,9 @@ def _main(argv=None):
                 with progress.step('Plan meters'):
                     assigned=shared.call(prompts.assign_prompts,everything)
                     claude=_claude_quota(args.db)
+                    extra_snaps=_quota_snapshots(args.db)
                     snaps=quota_share.snapshots_from_records(everything,assigned=assigned,events=events,claude=claude)
-                    rows=[r for r in quota_status.collect(everything,events,claude=claude,now=now,snapshots=snaps) if args.harness in (None,r['harness'])]
+                    rows=[r for r in quota_status.collect(everything,events,claude=claude,now=now,snapshots=snaps,extra_snapshots=extra_snaps) if args.harness in (None,r['harness'])]
                     configured=usage_profiles.load(args.db).get('plans') or {}
                     for r in rows:  # a meter without an observed plan falls back to the configured one (TOKEN-250)
                         manual=subscriptions.canonical_plan(configured.get(r['harness'])) if r['harness'] in subscriptions.MANUAL_PLAN_HARNESSES else None  # same canonical form and harness set as apply_profile; Codex reads its plan from the logs
@@ -1140,7 +1190,7 @@ def _main(argv=None):
                     budgets=_budgets(args.db,table,lambda:records)
                     with progress.step('Limit hits'):hits_all=_hits(history,records,events,assigned)  # one read of the limit events serves the hits and the quota windows
                     local_sources=frozenset(history.local_source_paths()) if not args.shared else None
-                    payload=build_report(records,source_status,DEFAULT_TIMEZONE,redact=args.shared,prompt_texts=texts,table=table,lang=args.lang,prompt_context=ctx,prompt_inputs=None if args.shared else _counts(ctx),limit_hits=hits_all,all_hits=hits_all,quota_events=events,claude_quota=_claude_quota(args.db),budgets=budgets,assigned=assigned,whole_assigned=assigned,profile=profile,view=saved_view,local_sources=local_sources,include_activity=True,activity_max_turns=120)
+                    payload=build_report(records,source_status,DEFAULT_TIMEZONE,redact=args.shared,prompt_texts=texts,table=table,lang=args.lang,prompt_context=ctx,prompt_inputs=None if args.shared else _counts(ctx),limit_hits=hits_all,all_hits=hits_all,quota_events=events,claude_quota=_claude_quota(args.db),quota_snapshots=_quota_snapshots(args.db),budgets=budgets,assigned=assigned,whole_assigned=assigned,profile=profile,view=saved_view,local_sources=local_sources,include_activity=True,activity_max_turns=120)
                     payload['initial_granularity']='day'
                     if not args.shared:payload.update(saved_at=str(path.absolute()),reopen=_reopen(path,args.db,always=True))  # private only: a shared report never carries a local path
                     with progress.step('Render and write report'):write_report(path,render_report(payload,state=state))
@@ -1384,7 +1434,7 @@ def _main(argv=None):
                     budgets=_budgets(args.db,table,lambda:universe)
                     include_activity=not args.no_activity
                     local_sources=frozenset(history.local_source_paths()) if (args.private and include_activity) else None
-                    payload=build_report(records,source_status,args.timezone,redact=not args.private,prompt_texts=texts,table=table,lang=args.lang,prompt_context=ctx,prompt_inputs=_counts(ctx) if args.private else None,limit_hits=scoped,universe=universe if filtered else None,all_hits=hits_all,quota_events=events,claude_quota=_claude_quota(args.db),budgets=budgets,assigned=assigned,whole_assigned=whole_assigned,profile=profile,view=saved_view,local_sources=local_sources,include_activity=include_activity,activity_max_turns=120)
+                    payload=build_report(records,source_status,args.timezone,redact=not args.private,prompt_texts=texts,table=table,lang=args.lang,prompt_context=ctx,prompt_inputs=_counts(ctx) if args.private else None,limit_hits=scoped,universe=universe if filtered else None,all_hits=hits_all,quota_events=events,claude_quota=_claude_quota(args.db),quota_snapshots=_quota_snapshots(args.db),budgets=budgets,assigned=assigned,whole_assigned=whole_assigned,profile=profile,view=saved_view,local_sources=local_sources,include_activity=include_activity,activity_max_turns=120)
                     payload['initial_granularity']=args.granularity
                     if args.private:payload.update(saved_at=str(path.absolute()),reopen=_reopen(path,args.db))  # private only: a shared report never carries a local path
                     with progress.step('Render and write report'):write_report(path,render_report(payload,state=state))

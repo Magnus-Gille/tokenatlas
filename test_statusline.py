@@ -507,6 +507,78 @@ class RecordQuotaTests(Base):
         self.assertEqual(rc2, 0)
         self.assertFalse(json.loads(out2.getvalue())['recorded'])
 
+    def test_quota_snapshot_non_claude_remaining_flags_and_safety(self):
+        from tokenatlas.__main__ import main
+        from tokenatlas import quota_status
+        from datetime import datetime, timezone
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = main(['--db', str(self.db), 'quota', 'snapshot', '--harness', 'antigravity', '--bucket', 'gemini',
+                       '--remaining-5h', '75%', '--remaining-7d', '60%',
+                       '--resets-5h', '2026-12-20T15:00:00Z', '--resets-7d', '2026-12-25T15:00:00Z',
+                       '--at', '2026-12-20T12:00:00Z', '--json'])
+        self.assertEqual(rc, 0)
+        res = json.loads(out.getvalue())
+        self.assertTrue(res['recorded'])
+        self.assertEqual(res['harness'], 'antigravity')
+        self.assertEqual(res['account'], 'gemini')
+        self.assertEqual(res['rate_limits']['five_hour']['used_percent'], 25.0)
+        self.assertEqual(res['rate_limits']['seven_day']['used_percent'], 40.0)
+        snap_file = self.db.parent / statusline.SNAPSHOT_NAME
+        self.assertTrue(snap_file.is_file())
+        self.assertFalse((self.db.parent / statusline.QUOTA_NAME).exists())
+        if os.name != 'nt':
+            self.assertEqual(stat.S_IMODE(os.lstat(snap_file).st_mode), 0o600)
+
+        out_cx = io.StringIO()
+        with contextlib.redirect_stdout(out_cx):
+            rc_cx = main(['--db', str(self.db), 'quota', 'snapshot', '--harness', 'codex', '--plan', 'Team',
+                          '--remaining-5h', '80', '--at', '2026-12-20T12:05:00Z', '--json'])
+        self.assertEqual(rc_cx, 0)
+        res_cx = json.loads(out_cx.getvalue())
+        self.assertTrue(res_cx['recorded'])
+        self.assertEqual(res_cx['plan_type'], 'team')
+        self.assertEqual(res_cx['rate_limits']['five_hour']['used_percent'], 20.0)
+
+        # Dedup per scope: repeating identical codex values is unchanged
+        out_dup = io.StringIO()
+        with contextlib.redirect_stdout(out_dup):
+            rc_dup = main(['--db', str(self.db), 'quota', 'snapshot', '--harness', 'codex', '--plan', 'team',
+                           '--5h', '20%', '--at', '2026-12-20T12:06:00Z', '--json'])
+        self.assertEqual(rc_dup, 0)
+        self.assertFalse(json.loads(out_dup.getvalue())['recorded'])
+
+        # quota_status.collect surfaces recorded non-Claude snapshots immediately
+        now = datetime(2026, 12, 20, 12, 10, tzinfo=timezone.utc)
+        rows = quota_status.collect([], [], claude=None, now=now, extra_snapshots=snap_file)
+        by_key = {(r['harness'], r['account'], r['plan_type'], r['minutes']): r['used_percent'] for r in rows}
+        self.assertEqual(by_key[('antigravity', 'gemini', None, 300)], 25.0)
+        self.assertEqual(by_key[('antigravity', 'gemini', None, 10080)], 40.0)
+        self.assertEqual(by_key[('codex', None, 'team', 300)], 20.0)
+
+        # Validation: conflicting flags, wrong harness flags, out-of-range
+        for bad in (
+            ['quota', 'snapshot', '--harness', 'antigravity', '--5h', '10%', '--remaining-5h', '90%'],
+            ['quota', 'snapshot', '--harness', 'codex', '--bucket', 'gemini', '--5h', '10%'],
+            ['quota', 'snapshot', '--harness', 'antigravity', '--plan', 'pro', '--5h', '10%'],
+            ['quota', 'snapshot', '--harness', 'antigravity', '--remaining-5h', '120%'],
+        ):
+            with contextlib.redirect_stderr(io.StringIO()):
+                rc_bad = main(['--db', str(self.db), *bad])
+            self.assertNotEqual(rc_bad, 0, bad)
+
+        # Symlink target is refused
+        if os.name != 'nt':
+            link_db = self.db.parent / 'symlink-case' / 'history.sqlite3'
+            link_db.parent.mkdir(parents=True)
+            real = self.db.parent / 'real.jsonl'
+            real.write_text('')
+            os.symlink(real, link_db.parent / statusline.SNAPSHOT_NAME)
+            with self.assertRaises(ValueError):
+                statusline.record_snapshot('antigravity', {'rate_limits': {'five_hour': {'used_percentage': 10}}},
+                                           link_db, now, account='gemini')
+
     @unittest.skipUnless(os.path.isdir('/dev/fd'), 'counts open descriptors through /dev/fd')
     def test_no_descriptor_stays_open_after_any_record_path(self):
         """An open handle blocks replacing or deleting the file on Windows, so every path must close what it opens."""

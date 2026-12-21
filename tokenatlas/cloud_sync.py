@@ -41,6 +41,18 @@ def _retention_days():
 
 
 SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+AG_SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+AG_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
+AG_ORIGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+AG_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/\-]{0,95}")
+AG_DISPLAY_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/\-() ]{0,95}")
+AG_QUOTA_ERROR = re.compile(
+    r"429 RESOURCE_EXHAUSTED \((individual quota|daily quota|weekly quota|quota)\)"
+    r"( resets at \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2}))?"
+)
+AG_COUNTERS = ("input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens", "reasoning_tokens")
+AG_PRIMARY = ("input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens")
+CODEX_COUNTERS = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens", "reasoning_output_tokens")
 REL_PATH = re.compile(r"(subagents/(workflows/wf_[A-Za-z0-9_-]{1,64}/)?agent-[A-Za-z0-9_-]{1,64}\.jsonl)?")
 DEDUPE_KEY = re.compile(r"[0-9a-f]{64}")
 ROW_KEYS = ("uuid", "timestamp", "sessionId", "requestId", "cwd", "entrypoint", "version", "effort", "gitBranch",
@@ -95,9 +107,101 @@ def _usage(usage):
     return out
 
 
+def _safe_cwd_label(raw):
+    return "cloud:" + (re.sub(r"[^\w.\-]", "_", raw.rstrip("/").rsplit("/", 1)[-1])[:64] or "unknown")
+
+
+def clean_antigravity_row(row):
+    """Reduce an Antigravity cloud digest row to its strict allowlist, or None."""
+    if not isinstance(row, dict) or row.get("type") not in ("USER_INPUT", "PLANNER_RESPONSE", "ERROR_MESSAGE"):
+        return None
+    out = {"harness": "antigravity", "type": row["type"]}
+    if (step := _count(row.get("step_index"))) is not None:
+        out["step_index"] = step
+    src = row.get("source")
+    if src in ("USER_EXPLICIT", "USER", "MODEL"):
+        out["source"] = src
+    ts = row.get("created_at") or row.get("timestamp")
+    if isinstance(ts, str) and len(ts) <= 64 and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})", ts):
+        out["created_at"] = ts
+    else:
+        return None
+    origin = row.get("origin")
+    out["origin"] = origin if isinstance(origin, str) and AG_ORIGIN.fullmatch(origin) else "antigravity-web"
+    if isinstance(row.get("cwd"), str) and len(row["cwd"]) <= 512:
+        out["cwd"] = row["cwd"]
+    parent_cid = row.get("parent_conversation_id")
+    if isinstance(parent_cid, str) and ".." not in parent_cid and AG_SESSION_ID.fullmatch(parent_cid):
+        out["parent_conversation_id"] = parent_cid
+    if isinstance(row.get("model"), str) and AG_MODEL.fullmatch(row["model"]):
+        out["model"] = row["model"]
+    if isinstance(row.get("display_model"), str) and AG_DISPLAY_MODEL.fullmatch(row["display_model"]):
+        out["display_model"] = row["display_model"]
+    if isinstance(row.get("turn_id"), str) and AG_ID.fullmatch(row["turn_id"]):
+        out["turn_id"] = row["turn_id"]
+    if isinstance(row.get("response_id"), str) and AG_ID.fullmatch(row["response_id"]):
+        out["response_id"] = row["response_id"]
+    if row["type"] == "PLANNER_RESPONSE":
+        counters = _counters(row, AG_COUNTERS)
+        if not any(k in counters for k in AG_PRIMARY) or sum(counters.get(k, 0) for k in AG_PRIMARY) <= 0:
+            return None
+        out.update(counters)
+    elif row["type"] == "ERROR_MESSAGE":
+        err = row.get("error")
+        if not isinstance(err, str) or not AG_QUOTA_ERROR.fullmatch(err):
+            return None
+        out["error"] = err
+    return out
+
+
+def clean_codex_cloud_row(row):
+    """Reduce a Codex Cloud digest row (origin='codex-cloud') to its strict allowlist, or None."""
+    if not isinstance(row, dict):
+        return None
+    ts = row.get("timestamp")
+    if not (isinstance(ts, str) and len(ts) <= 64 and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})", ts)):
+        return None
+    counters = _counters(row, CODEX_COUNTERS)
+    if not counters or sum(counters.values()) <= 0:
+        return None
+    out = {"harness": "codex", "origin": "codex-cloud", "timestamp": ts, **counters}
+    for key in ("session_id", "task_id", "turn_id", "request_id", "response_id", "dedupe_key"):
+        val = row.get(key)
+        if isinstance(val, str) and AG_ID.fullmatch(val):
+            out[key] = val
+    for key, pat in (("model", AG_MODEL), ("effort", re.compile(r"[\w.\-]{1,32}")), ("service_tier", re.compile(r"[\w.\-]{1,32}"))):
+        val = row.get(key)
+        if isinstance(val, str) and pat.fullmatch(val):
+            out[key] = val
+    if isinstance(row.get("cwd"), str) and len(row["cwd"]) <= 512:
+        out["cwd"] = row["cwd"]
+    return out
+
+
+def _row_harness(row):
+    """Canonical harness name for a raw cloud event row, or None when unsupported."""
+    if not isinstance(row, dict):
+        return None
+    h = row.get("harness")
+    if h == "antigravity":
+        return "antigravity"
+    if h == "codex" or row.get("origin") == "codex-cloud" or row.get("entrypoint") == "codex-cloud":
+        return "codex"
+    if h in (None, "claude"):
+        return "claude"
+    return None
+
+
 def clean_row(row):
     """The row reduced to what a digest may carry, or None when it is not a digest row at all."""
-    if not isinstance(row, dict) or row.get("type") not in ("assistant", "user"):
+    harness = _row_harness(row)
+    if harness == "antigravity":
+        return clean_antigravity_row(row)
+    if harness == "codex":
+        return clean_codex_cloud_row(row)
+    if harness != "claude":
+        return None
+    if row.get("type") not in ("assistant", "user"):
         return None
     out = {k: row[k] for k in ROW_KEYS if isinstance(row.get(k), (str, bool)) and (not isinstance(row[k], str) or len(row[k]) <= 512)}
     message = row.get("message") if isinstance(row.get("message"), dict) else {}
@@ -123,16 +227,24 @@ def clean_envelope(line):
     seq, key, session, path = env.get("seq"), env.get("dedupe_key"), env.get("session_id"), env.get("rel_path", "")
     if not (isinstance(seq, int) and not isinstance(seq, bool) and 0 <= seq < INT_LIMIT and isinstance(key, str) and DEDUPE_KEY.fullmatch(key)):
         return None
-    if not (isinstance(session, str) and SESSION_ID.fullmatch(session) and isinstance(path, str) and REL_PATH.fullmatch(path)):
+    raw_row = env.get("row")
+    harness = _row_harness(raw_row)
+    if harness in ("antigravity", "codex"):
+        if not (isinstance(session, str) and ".." not in session and AG_SESSION_ID.fullmatch(session) and path == ""):
+            return None
+    elif harness == "claude":
+        if not (isinstance(session, str) and SESSION_ID.fullmatch(session) and isinstance(path, str) and REL_PATH.fullmatch(path)):
+            return None
+    else:
         return None
-    row = clean_row(env.get("row"))
+    row = clean_row(raw_row)
     if row is None:
         return None
     text = lambda v, n: v if isinstance(v, str) and len(v) <= n and re.fullmatch(r"[\w.:\-]*", v) else ""
     received = env.get("received_at")
     received = received if isinstance(received, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,9})?Z", received) else ""
     if isinstance(row.get("cwd"), str):  # a cloud path is a label only: a non-absolute id never reaches local project discovery
-        row["cwd"] = "cloud:" + (re.sub(r"[^\w.\-]", "_", row["cwd"].rstrip("/").rsplit("/", 1)[-1])[:64] or "unknown")
+        row["cwd"] = _safe_cwd_label(row["cwd"])
     return dict(seq=seq, dedupe_key=key, session_id=session, rel_path=path, source=text(env.get("source"), 64),
                 token_id=text(env.get("token_id"), 64), received_at=received), row
 
@@ -369,13 +481,72 @@ def _write_private(target, rows):
         raise
 
 
+def _codex_rollout_lines(session, raw_rows):
+    """Convert stored Codex Cloud digest rows into Codex rollout JSONL lines."""
+    if not raw_rows:
+        return []
+    first = json.loads(raw_rows[0][0])
+    meta = {
+        "type": "session_meta",
+        "timestamp": first.get("timestamp"),
+        "payload": {
+            "id": session,
+            "originator": "codex-cloud",
+            "model_provider": "openai",
+            "source": "codex-cloud",
+            **({"cwd": first["cwd"]} if first.get("cwd") else {}),
+        },
+    }
+    out = [(json.dumps(meta, separators=(",", ":")),)]
+    current_model = None
+    for idx, (raw,) in enumerate(raw_rows):
+        row = json.loads(raw)
+        model = row.get("model")
+        effort = row.get("effort")
+        if model and model != current_model:
+            current_model = model
+            tc = {
+                "type": "turn_context",
+                "timestamp": row.get("timestamp"),
+                "payload": {
+                    "model": model,
+                    **({"effort": effort} if effort else {}),
+                    **({"cwd": row["cwd"]} if row.get("cwd") else {}),
+                    **({"turn_id": row["turn_id"]} if row.get("turn_id") else {}),
+                },
+            }
+            out.append((json.dumps(tc, separators=(",", ":")),))
+        usage = {k: int(row.get(k, 0)) for k in CODEX_COUNTERS}
+        usage["total_tokens"] = (
+            usage["input_tokens"]
+            + usage["output_tokens"]
+        )
+        ev = {
+            "type": "event_msg",
+            "timestamp": row.get("timestamp"),
+            "ordinal": row.get("request_id") or row.get("response_id") or row.get("dedupe_key") or f"cloud-{idx}",
+            "payload": {
+                "type": "token_count",
+                "info": {"last_token_usage": usage},
+                **({"turn_id": row["turn_id"]} if row.get("turn_id") else {}),
+            },
+        }
+        out.append((json.dumps(ev, separators=(",", ":")),))
+    return out
+
+
 def _write_root(c, folder, sessions):
     """Rebuild the transcripts of the given (session, revision) pairs from the stored events, in delivery order.
 
+    Claude rows go under ``projects/cloud/``, Antigravity rows under
+    ``antigravity/brain/<cid>/.system_generated/logs/transcript.jsonl``, and Codex Cloud rows under
+    ``codex/sessions/rollout-<session>.jsonl``.
     Each session is rebuilt under the store's write lock (BEGIN IMMEDIATE), from the marker check through the file replacement to the
     marker deletion: no other puller can store an event or publish a transcript in between, so an older rebuild can never land
     over a newer one, and a marker is only cleared for rows that were written. Another writer's finished work shows as no marker."""
-    root = folder / "projects" / "cloud"
+    claude_root = folder / "projects" / "cloud"
+    ag_root = folder / "antigravity" / "brain"
+    codex_root = folder / "codex" / "sessions"
     published = 0
     for session in sorted(s for s, _ in sessions):
         c.execute("BEGIN IMMEDIATE")
@@ -383,11 +554,35 @@ def _write_root(c, folder, sessions):
             if c.execute("SELECT 1 FROM dirty WHERE session_id=?", (session,)).fetchone() is None:
                 c.rollback()  # somebody else rebuilt it already
                 continue
-            paths = [r[0] for r in c.execute("SELECT DISTINCT rel_path FROM events WHERE session_id=?", (session,))]
-            for rel in paths:
-                target = root / (f"{session}.jsonl" if not rel else f"{session}/{rel}")
+            rows_all = c.execute(
+                "SELECT rel_path, row FROM events WHERE session_id=? ORDER BY generation, seq", (session,)
+            ).fetchall()
+            claude_by_rel = {}
+            ag_rows = []
+            codex_rows = []
+            for rel, raw in rows_all:
+                try:
+                    h = json.loads(raw).get("harness")
+                except (ValueError, AttributeError):
+                    h = None
+                if h == "antigravity":
+                    ag_rows.append((raw,))
+                elif h == "codex":
+                    codex_rows.append((raw,))
+                else:
+                    claude_by_rel.setdefault(rel, []).append((raw,))
+            for rel, rows in claude_by_rel.items():
+                target = claude_root / (f"{session}.jsonl" if not rel else f"{session}/{rel}")
                 _private_dirs(folder, target.parent)
-                _write_private(target, c.execute("SELECT row FROM events WHERE session_id=? AND rel_path=? ORDER BY generation, seq", (session, rel)))
+                _write_private(target, rows)
+            if ag_rows:
+                target = ag_root / session / ".system_generated" / "logs" / "transcript.jsonl"
+                _private_dirs(folder, target.parent)
+                _write_private(target, ag_rows)
+            if codex_rows:
+                target = codex_root / f"rollout-{session}.jsonl"
+                _private_dirs(folder, target.parent)
+                _write_private(target, _codex_rollout_lines(session, codex_rows))
             c.execute("DELETE FROM dirty WHERE session_id=?", (session,))
             c.commit()
             published += 1
@@ -403,6 +598,14 @@ def _flush(c, folder):
     if not root.is_dir():
         with c:
             c.execute("INSERT OR IGNORE INTO dirty (session_id) SELECT DISTINCT session_id FROM events")
+    has_ag = c.execute("SELECT 1 FROM events WHERE json_extract(row, '$.harness')='antigravity' LIMIT 1").fetchone() is not None
+    if has_ag and not (folder / "antigravity" / "brain").is_dir():
+        with c:
+            c.execute("INSERT OR IGNORE INTO dirty (session_id) SELECT DISTINCT session_id FROM events WHERE json_extract(row, '$.harness')='antigravity'")
+    has_codex = c.execute("SELECT 1 FROM events WHERE json_extract(row, '$.harness')='codex' LIMIT 1").fetchone() is not None
+    if has_codex and not (folder / "codex" / "sessions").is_dir():
+        with c:
+            c.execute("INSERT OR IGNORE INTO dirty (session_id) SELECT DISTINCT session_id FROM events WHERE json_extract(row, '$.harness')='codex'")
     pending = [(r[0], r[1]) for r in c.execute("SELECT session_id, rev FROM dirty")]
     published = _write_root(c, folder, pending)
     _private_dirs(folder, root)
@@ -521,6 +724,10 @@ def pull(db, now=None):
         try:
             try:
                 result["sessions_rebuilt"] = _flush(c, folder)  # also after an interrupted pull: committed pages always reach the root
+                if (folder / "antigravity" / "brain").is_dir():
+                    result["antigravity_root"] = str(folder / "antigravity")
+                if (folder / "codex" / "sessions").is_dir():
+                    result["codex_root"] = str(folder / "codex" / "sessions")
             except (OSError, sqlite3.Error) as exc:
                 problem = _store_problem(exc, folder, "could not rebuild the cloud transcripts; the events are stored and the next sync-cloud retries")
                 if earlier is not None:
@@ -554,7 +761,9 @@ def session_gaps(c, now=None):
     out = []
     for session, last_type, stop in c.execute(
             "SELECT e.session_id, json_extract(e.row, '$.type'), json_extract(e.row, '$.message.stop_reason') FROM events e "
-            "WHERE e.rel_path = '' AND e.rowid = (SELECT rowid FROM events y WHERE y.session_id = e.session_id AND y.rel_path = '' "
+            "WHERE e.rel_path = '' AND COALESCE(json_extract(e.row, '$.harness'), 'claude') = 'claude' "
+            "AND e.rowid = (SELECT rowid FROM events y WHERE y.session_id = e.session_id AND y.rel_path = '' "
+            "AND COALESCE(json_extract(y.row, '$.harness'), 'claude') = 'claude' "
             "ORDER BY y.generation DESC, y.seq DESC LIMIT 1) ORDER BY e.session_id").fetchall():
         if not (last_type == "user" or (last_type == "assistant" and stop == "tool_use")):
             continue

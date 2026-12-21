@@ -68,7 +68,8 @@ def clean_usage(raw):
                'cache_creation_input_tokens', 'cached_input_tokens',
                'cache_write_input_tokens', 'reasoning_output_tokens', 'total_tokens',
                'total_input_tokens', 'total_output_tokens',
-               'input', 'output', 'reasoning', 'cacheRead', 'cacheWrite', 'totalTokens')
+               'input', 'output', 'reasoning', 'cacheRead', 'cacheWrite', 'totalTokens',
+               'promptTokenCount', 'cachedContentTokenCount', 'candidatesTokenCount', 'thoughtsTokenCount')
     result = {k: counter(raw[k]) for k in allowed if k in raw}
     for name, keys in (('cache_creation', ('ephemeral_5m_input_tokens', 'ephemeral_1h_input_tokens')),
                        ('output_tokens_details', ('thinking_tokens',)),
@@ -184,6 +185,23 @@ def normalize(record, machine):
         tokens = dict(fresh_input=raw.get('input_tokens'), cache_read=raw.get('cache_read_input_tokens'),
                       cache_write=raw.get('cache_write_input_tokens'), output=raw.get('output_tokens'),
                       reasoning=raw.get('reasoning_output_tokens'))
+    elif record.harness == 'gemini':
+        # Gemini API semantics: promptTokenCount includes cachedContentTokenCount;
+        # thoughtsTokenCount is separate from candidatesTokenCount, so fold it into output
+        # to preserve TokenAtlas's invariant that reasoning is a subset of output.
+        prompt_total = raw.get('promptTokenCount')
+        cached = raw.get('cachedContentTokenCount')
+        cached_val = 0 if cached is None else cached
+        candidates = raw.get('candidatesTokenCount')
+        thoughts = raw.get('thoughtsTokenCount')
+        thoughts_val = 0 if thoughts is None else thoughts
+        fresh = prompt_total - cached_val if prompt_total is not None else None
+        if fresh is not None and fresh < 0:
+            fresh = None
+            warnings.append('cache_exceeds_input')
+        output = (candidates + thoughts_val) if candidates is not None else None
+        tokens = dict(fresh_input=fresh, cache_read=cached_val, cache_write=0,
+                      output=output, reasoning=thoughts)
     else:
         raise ValueError(f'unsupported harness {record.harness}')
     output_final = getattr(record, 'output_final', None)
@@ -835,6 +853,8 @@ class History:
                 result['errors'].append(f'{type(exc).__name__}: {exc}')
             if harness == 'antigravity':
                 valid_root = root.is_dir() or (root.is_file() and (root.suffix == '.db' or root.name == 'transcript.jsonl'))
+            elif harness == 'gemini':
+                valid_root = root.is_dir() or (root.is_file() and root.suffix == '.json')
             else:
                 valid_root = root.is_file() if expects_file else root.is_dir()
             if not valid_root:
@@ -846,6 +866,8 @@ class History:
                 paths = [root]
             elif harness == 'antigravity':
                 paths = why.antigravity_sources(root, onerror=walk_error)
+            elif harness == 'gemini':
+                paths = why.gemini_sources(root, onerror=walk_error)
             else:
                 pattern = {'claude':'*.jsonl', 'codex':'rollout-*.jsonl', 'pi':'*.jsonl'}[harness]
                 listed = [Path(directory) / name
@@ -862,7 +884,8 @@ class History:
             result['files_seen'] += len(paths)
             collect = {'claude':why.collect_claude, 'codex':why.collect_codex,
                        'pi':why.collect_pi, 'opencode':why.collect_opencode,
-                       'antigravity':why.collect_antigravity}[harness]
+                       'antigravity':why.collect_antigravity,
+                       'gemini':why.collect_gemini}[harness]
             for number, path in enumerate(paths, 1):
                 progress.count(number - 1, len(paths))
                 try:
@@ -898,6 +921,13 @@ class History:
                         records = collect(root, datetime(1970,1,1,tzinfo=timezone.utc),
                                           datetime(9999,1,1,tzinfo=timezone.utc), paths=[path], strict=True,
                                           decoder=zstd_state['decoder'], diagnostics=diagnostics, **extra)
+                    elif harness == 'gemini':
+                        collect_diag = dict.fromkeys(DIAGNOSTIC_KEYS, 0)
+                        records = collect(root, datetime(1970,1,1,tzinfo=timezone.utc),
+                                          datetime(9999,1,1,tzinfo=timezone.utc), paths=[path], strict=True,
+                                          diagnostics=collect_diag)
+                        for k in DIAGNOSTIC_KEYS:
+                            diagnostics[k] += collect_diag.get(k, 0)
                     elif not is_sqlite:
                         with path.open('rb') as handle:
                             for raw in handle:

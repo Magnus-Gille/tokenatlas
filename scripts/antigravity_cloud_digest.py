@@ -15,12 +15,20 @@ swallows all errors, and always exits 0. Standard library only.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
+import http.client
 import json
+import math
 import os
 import re
+import stat
 import sys
 import time
+import urllib.error
+import urllib.request
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 try:
@@ -32,6 +40,19 @@ DEFAULT_ORIGIN = "antigravity-web"
 MAX_COUNTER = 2**53 - 1
 MAX_SCAN_BYTES = 8 * 1024 * 1024  # cap memory per hook run; remainder is picked up on subsequent runs
 LOCK_WAIT = 1.0
+STATE_LOCK_WAIT = 1.0
+_hook_deadline: float | None = None
+CLIENT_PROTOCOL = "2"  # X-TokenAtlas-Client: matches cloud-ingest/src/handler.ts
+USER_AGENT = f"tokenatlas-antigravity-digest/{CLIENT_PROTOCOL}"
+MAX_ROWS = 200
+MAX_BODY = 250 * 1024
+MAX_ROW = 16 * 1024
+MAX_PENDING_BYTES = 16 * 1024 * 1024
+BUDGET = 4.5
+POST_TIMEOUT = 3.0
+QUARANTINE_CAP = 1024 * 1024
+MAX_RETRY_AFTER = 24 * 3600
+PERMANENT = ("conflict", "rejected", "row_too_large", "suppressed")
 CONVERSATION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", re.ASCII)
 ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", re.ASCII)
 ORIGIN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", re.ASCII)
@@ -312,8 +333,143 @@ def _infer_cid_from_path(transcript: Path) -> str | None:
     return _valid_cid(transcript.parent.name)
 
 
+def _is_link_or_reparse(st: os.stat_result) -> bool:
+    """True for POSIX symlinks or Windows reparse points (symlinks, junctions, mount points)."""
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)
+
+
+def _reject_symlink_file(path: Path) -> None:
+    """Refuse symlinks/reparse points and non-regular files via lstat before open (needed on Windows where O_NOFOLLOW is absent)."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if _is_link_or_reparse(st) or not stat.S_ISREG(st.st_mode):
+        raise PermissionError(errno.EPERM, f"{path} is a symlink, a reparse point or not a regular file")
+
+
+def _ensure_private_dir(path: Path) -> None:
+    """Create (0700 on POSIX) or verify directory chain without following symlinks or Windows reparse points."""
+    parts: list[Path] = []
+    cur = path
+    while True:
+        parts.append(cur)
+        try:
+            st = os.lstat(cur)
+            if _is_link_or_reparse(st) or not stat.S_ISDIR(st.st_mode):
+                raise PermissionError(errno.EPERM, f"{cur} is a symlink, a reparse point or not a directory")
+            break
+        except FileNotFoundError:
+            parent = cur.parent
+            if parent == cur:
+                raise
+            cur = parent
+    for target in reversed(parts[:-1]):
+        try:
+            os.mkdir(target, 0o700)
+        except FileExistsError:
+            pass
+        st = os.lstat(target)
+        if _is_link_or_reparse(st) or not stat.S_ISDIR(st.st_mode):
+            raise PermissionError(errno.EPERM, f"{target} is a symlink, a reparse point or not a directory")
+        if os.name != "nt":
+            _chmod_quiet(target, 0o700)
+    if os.name != "nt":
+        _chmod_quiet(path, 0o700)
+
+
+def _open_private_append(path: Path):
+    """Open a regular file for append without following symlinks (0600 on POSIX)."""
+    _reject_symlink_file(path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(errno.EPERM, f"{path} is not a regular file")
+        if os.name != "nt" and hasattr(os, "fchmod"):
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+        return os.fdopen(fd, "a", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _open_private_lock(path: Path):
+    """Open a regular lock file without following symlinks (0600 on POSIX)."""
+    _reject_symlink_file(path)
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(errno.EPERM, f"{path} is not a regular file")
+        if os.name != "nt" and hasattr(os, "fchmod"):
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+        return os.fdopen(fd, "r+", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _read_private_bytes(path: Path, max_bytes: int | None = None) -> bytes:
+    """Read a regular file without following symlinks (bounded by max_bytes when set)."""
+    _reject_symlink_file(path)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(errno.EPERM, f"{path} is not a regular file")
+        with os.fdopen(fd, "rb") as fh:
+            return fh.read() if max_bytes is None else fh.read(max_bytes)
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def _write_private_atomic(path: Path, data: bytes | str) -> None:
+    """Atomically write bytes/text to a regular file (0600 on POSIX) without following symlinks."""
+    _reject_symlink_file(path)
+    raw = data.encode("utf-8") if isinstance(data, str) else data
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    _reject_symlink_file(tmp)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp, flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(errno.EPERM, f"{tmp} is not a regular file")
+        if os.name != "nt" and hasattr(os, "fchmod"):
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def _locked(state: Path, cid: str):
-    lock = (state / f"{cid}.lock").open("w")
+    try:
+        lock = _open_private_lock(state / f"{cid}.lock")
+    except OSError:
+        return None
     end = time.monotonic() + LOCK_WAIT
     while fcntl:
         try:
@@ -334,9 +490,305 @@ def _chmod_quiet(path: Path, mode: int) -> None:
         pass
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None  # a redirected POST would silently become a GET with no body
+
+
+class PostResult:
+    """Outcome of one POST. Truthy only for a 2xx; ``status`` is None when no HTTP answer arrived at all."""
+
+    def __init__(self, status=None, retry_after=None, body=b"", api_header=None):
+        self.status, self.retry_after, self.body, self.api_header = status, retry_after, body, api_header
+
+    def __bool__(self):
+        return self.status is not None and 200 <= self.status < 300
+
+
+def _retry_seconds(value) -> int | None:
+    """Retry-After as seconds from now: delta-seconds or an HTTP-date."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    value = value.strip()
+    if value.isascii() and value.isdigit():
+        return int(value) if len(value) <= 10 else MAX_RETRY_AFTER
+    try:
+        when = parsedate_to_datetime(value)
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        return max(0, math.ceil(when.timestamp() - time.time()))
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
+def _post(url: str, token: str, body: bytes, timeout: float = POST_TIMEOUT) -> PostResult:
+    local = re.match(r"http://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?/", url)
+    if not url.startswith("https://") and not local:
+        return PostResult()  # never send a bearer token in clear text
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/x-ndjson",
+            "Authorization": f"Bearer {token}",
+            "X-TokenAtlas-Client": CLIENT_PROTOCOL,
+            "User-Agent": USER_AGENT,
+        },
+    )
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect).open(
+            req, timeout=max(0.2, timeout)
+        ) as resp:
+            api_hdr = resp.headers.get("X-TokenAtlas-Api") if resp.headers else None
+            return PostResult(resp.status, None, resp.read(1024 * 1024), api_hdr)
+    except urllib.error.HTTPError as exc:
+        retry = _retry_seconds(exc.headers.get("Retry-After") if exc.headers else None)
+        api_hdr = exc.headers.get("X-TokenAtlas-Api") if exc.headers else None
+        try:
+            return PostResult(exc.code, retry, exc.read(1024 * 1024), api_hdr)
+        except (OSError, http.client.HTTPException):
+            return PostResult(exc.code, retry, b"", api_hdr)
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
+        return PostResult()
+
+
+def _load_send_state(state: Path) -> dict:
+    try:
+        data = json.loads(_read_private_bytes(state / "send-state.json", 256 * 1024).decode("utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _mutate_state(state: Path, change) -> bool:
+    try:
+        with _open_private_lock(state / ".state.lock") as lock:
+            end = time.monotonic() + STATE_LOCK_WAIT
+            if _hook_deadline is not None:
+                end = min(end, _hook_deadline)
+            while fcntl:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    if time.monotonic() >= end:
+                        return False
+                    time.sleep(0.02)
+            now = _load_send_state(state)
+            change(now)
+            _write_private_atomic(state / "send-state.json", json.dumps(now, separators=(",", ":")))
+        return True
+    except OSError:
+        return False
+
+
+def _save_send_state(state: Path, data: dict, before: dict, session: str) -> bool:
+    def change(now: dict) -> None:
+        for key in ("backoff_until", "failures", "disabled_for", "last_ok"):
+            if data.get(key) != before.get(key):
+                if data.get(key) is None:
+                    now.pop(key, None)
+                else:
+                    now[key] = data[key]
+        if data.get("retry_until") != before.get("retry_until"):
+            now["retry_until"] = max(float(now.get("retry_until", 0)), float(data["retry_until"]))
+        now["quarantined"] = int(now.get("quarantined", 0)) + int(data.get("quarantined", 0)) - int(before.get("quarantined", 0))
+        if session in data.get("queued", {}):
+            now.setdefault("queued", {})[session] = data["queued"][session]
+
+    return _mutate_state(state, change)
+
+
+def _token_tag(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()[:16]
+
+
+def _warn(state: Path, text: str) -> None:
+    try:
+        _write_private_atomic(state / "WARNING.txt", f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {text}\n")
+    except OSError:
+        pass
+
+
+def _quarantine(state: Path, send: dict, line: bytes, status: str, code: str | None = None) -> None:
+    send["quarantined"] = int(send.get("quarantined", 0)) + 1
+    path = state / "quarantine.jsonl"
+    try:
+        if path.exists():
+            st = os.lstat(path)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > QUARANTINE_CAP:
+                return
+        with _open_private_append(path) as fh:
+            fh.write(json.dumps({"status": status, "code": code, "row": line.decode("utf-8", "replace").strip()}, separators=(",", ":")) + "\n")
+    except OSError:
+        pass
+
+
+def _backoff(send: dict, retry_after: int | None, fixed: int | None = None) -> None:
+    send["failures"] = int(send.get("failures", 0)) + 1
+    if retry_after is not None:
+        send["retry_until"] = max(float(send.get("retry_until", 0)), time.time() + min(max(retry_after, 1), MAX_RETRY_AFTER))
+        return
+    send["backoff_until"] = time.time() + (fixed if fixed is not None else min(30 * 2 ** (send["failures"] - 1), 3600))
+
+
+def _from_worker(res: PostResult) -> bool:
+    if not res.api_header:
+        return False
+    try:
+        return isinstance(json.loads(res.body).get("error"), dict)
+    except (ValueError, AttributeError, TypeError):
+        return False
+
+
+def _take(lines: list[bytes], max_rows: int) -> int:
+    count, size = 0, 0
+    for line in lines[:max_rows]:
+        if count and size + len(line) > MAX_BODY:
+            break
+        count, size = count + 1, size + len(line)
+    return max(count, 1)
+
+
+def _write_queue(pending: Path, lines: list[bytes]) -> None:
+    _write_private_atomic(pending, b"".join(lines))
+
+
+def _count_rows(path: Path) -> int:
+    count = 0
+    try:
+        data = _read_private_bytes(path, MAX_PENDING_BYTES)
+        count = data.count(b"\n")
+    except OSError:
+        pass
+    return count
+
+
+def _fallback_floor(state: Path) -> float:
+    try:
+        return float(_read_private_bytes(state / "retry_until.fallback", 256).decode("utf-8"))
+    except (OSError, ValueError):
+        return 0.0
+
+
+def _keep_fallback(state: Path, until: float) -> None:
+    try:
+        _write_private_atomic(state / "retry_until.fallback", str(max(until, _fallback_floor(state))))
+    except OSError:
+        pass
+
+
+def _retry_deadline(state: Path, send: dict) -> float:
+    return max(float(send.get("retry_until", 0)), float(_load_send_state(state).get("retry_until", 0) or 0), _fallback_floor(state))
+
+
+def _with_wire_meta(line: bytes, cid: str) -> bytes:
+    try:
+        row = json.loads(line)
+    except ValueError:
+        return line
+    if isinstance(row, dict):
+        changed = False
+        if row.get("harness") != "antigravity":
+            row["harness"] = "antigravity"
+            changed = True
+        if "session" not in row:
+            row["session"] = cid
+            changed = True
+        if changed:
+            return json.dumps(row, separators=(",", ":")).encode("utf-8") + b"\n"
+    return line
+
+
+def _send_queue(pending: Path, cid: str, url: str, token: str, state: Path, deadline: float, last_chance: bool = False) -> None:
+    send = _load_send_state(state)
+    before = json.loads(json.dumps(send))
+    lines: list[bytes] = []
+    queued = _count_rows(pending)
+    read = False
+    try:
+        if send.get("disabled_for") in (_token_tag(token), f"426:{CLIENT_PROTOCOL}"):
+            return
+        if time.time() < _retry_deadline(state, send):
+            return
+        if time.time() < float(send.get("backoff_until", 0)) and not last_chance:
+            return
+        lines = [l for l in _read_private_bytes(pending, MAX_PENDING_BYTES).splitlines(keepends=True) if l.endswith(b"\n") and l.strip()]
+        read = True
+        max_rows = MAX_ROWS
+        while lines and deadline - time.monotonic() > 0.5:
+            if len(lines[0]) > MAX_ROW:
+                _quarantine(state, send, lines.pop(0), "row_too_large", "client_size_check")
+                _write_queue(pending, lines)
+                continue
+            if time.time() < _retry_deadline(state, send):
+                break
+            n = _take(lines, max_rows)
+            batch = [_with_wire_meta(l, cid) for l in lines[:n]]
+            res = _post(url, token, b"".join(batch), min(POST_TIMEOUT, deadline - time.monotonic() - 0.2))
+            if res.status == 200:
+                try:
+                    by_line = {}
+                    for r in json.loads(res.body)["results"]:
+                        number = r["line"]
+                        if type(number) is not int or number in by_line:
+                            raise ValueError("bad or repeated line number")
+                        by_line[number] = (r["status"], r.get("code"))
+                    if sorted(by_line) != list(range(1, len(batch) + 1)):
+                        raise ValueError("incomplete receipt")
+                    statuses = [by_line[i] for i in range(1, len(batch) + 1)]
+                except (ValueError, KeyError, TypeError):
+                    _backoff(send, None)
+                    break
+                kept = []
+                for line, (status, code) in zip(batch, statuses):
+                    if status in ("accepted", "duplicate"):
+                        continue
+                    if status in PERMANENT:
+                        _quarantine(state, send, line, status, code)
+                    else:
+                        kept.append(line)
+                lines = kept + lines[n:]
+                _write_queue(pending, lines)
+                if kept:
+                    _backoff(send, None, fixed=300)
+                    break
+                send["failures"], send["last_ok"] = 0, time.time()
+            elif res.status == 413:
+                if not _from_worker(res):
+                    _backoff(send, None)
+                    break
+                if n > 1:
+                    max_rows = max(1, n // 2)
+                    continue
+                _quarantine(state, send, lines.pop(0), "row_too_large", "http_413")
+                _write_queue(pending, lines)
+            elif res.status in (401, 403, 426) and not _from_worker(res):
+                _backoff(send, None)
+                break
+            elif res.status in (401, 403):
+                send["disabled_for"] = _token_tag(token)
+                _warn(state, f"ingest token rejected (HTTP {res.status}); sending is off until TOKENATLAS_CLOUD_TOKEN changes")
+                break
+            elif res.status == 426:
+                send["disabled_for"] = f"426:{CLIENT_PROTOCOL}"
+                _warn(state, "ingest endpoint requires a newer antigravity_cloud_digest.py (HTTP 426); sending is off until it is updated")
+                break
+            else:
+                _backoff(send, res.retry_after if res.status in (429, 503) else None)
+                break
+    finally:
+        send.setdefault("queued", {})[cid] = len(lines) if read else queued
+        if send != before and not _save_send_state(state, send, before, cid) and send.get("retry_until") != before.get("retry_until"):
+            _keep_fallback(state, float(send["retry_until"]))
+
+
 def _run(payload: object, state: Path) -> int:
+    global _hook_deadline
     if not isinstance(payload, dict):
         return 0
+    deadline = _hook_deadline = time.monotonic() + BUDGET
     raw_transcript = payload.get("transcriptPath") or payload.get("transcript_path")
     if not isinstance(raw_transcript, str) or not raw_transcript.strip():
         return 0
@@ -360,40 +812,65 @@ def _run(payload: object, state: Path) -> int:
         or payload.get("workspace_path")
         or payload.get("cwd")
     )
+    event = payload.get("hook_event_name") or payload.get("hookEventName")
+    url, token = os.getenv("TOKENATLAS_CLOUD_URL"), os.getenv("TOKENATLAS_CLOUD_TOKEN", "")
 
-    state.mkdir(parents=True, exist_ok=True, mode=0o700)
-    _chmod_quiet(state, 0o700)
-
-    if not transcript.is_file():
+    try:
+        _ensure_private_dir(state)
+    except OSError:
         return 0
 
     lock = _locked(state, cid)
     if lock is None:
         return 0
 
+    pending = state / f"{cid}.pending.jsonl"
+    digested_count = 0
     with lock:
-        offset_file = state / f"{cid}.offset"
         try:
-            saved = json.loads(offset_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            saved = None
+            if transcript.is_file():
+                offset_file = state / f"{cid}.offset"
+                try:
+                    saved = json.loads(_read_private_bytes(offset_file, 64 * 1024).decode("utf-8"))
+                except (OSError, ValueError):
+                    saved = None
 
-        rows, new_offset, head, hashed = _scan(transcript, saved, origin=origin, cwd=cwd)
-        if rows:
-            spool = state / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
-            spool.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            with spool.open("a", encoding="utf-8") as fh:
-                fh.write("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows))
-            _chmod_quiet(spool, 0o600)
-
-        tmp_offset = state / f"{cid}.offset.{os.getpid()}.tmp"
-        tmp_offset.write_text(
-            json.dumps({"offset": new_offset, "head": head, "hashed": hashed}, separators=(",", ":")),
-            encoding="utf-8",
-        )
-        _chmod_quiet(tmp_offset, 0o600)
-        os.replace(tmp_offset, offset_file)
-        return len(rows)
+                rows, new_offset, head, hashed = _scan(transcript, saved, origin=origin, cwd=cwd)
+                if rows:
+                    spool = state / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+                    _ensure_private_dir(spool.parent)
+                    with _open_private_append(spool) as fh:
+                        fh.write("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows))
+                    wire_rows = [{**r, "harness": "antigravity", "session": cid} for r in rows if r.get("created_at")]
+                    if wire_rows:
+                        try:
+                            cur_size = os.lstat(pending).st_size if pending.exists() else 0
+                        except OSError:
+                            cur_size = MAX_PENDING_BYTES
+                        if cur_size < MAX_PENDING_BYTES:
+                            payload_text = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in wire_rows)
+                            if cur_size + len(payload_text.encode("utf-8")) <= MAX_PENDING_BYTES:
+                                with _open_private_append(pending) as fh:
+                                    fh.write(payload_text)
+                _write_private_atomic(
+                    offset_file,
+                    json.dumps({"offset": new_offset, "head": head, "hashed": hashed}, separators=(",", ":")),
+                )
+                digested_count = len(rows)
+        except OSError:
+            return digested_count
+        finally:
+            try:
+                pst = os.lstat(pending)
+                has_pending = stat.S_ISREG(pst.st_mode) and pst.st_size > 0
+            except OSError:
+                has_pending = False
+            if url and has_pending:
+                try:
+                    _send_queue(pending, cid, url, token, state, deadline, event == "SessionEnd")
+                except Exception:  # noqa: BLE001 - offline or refused: keep the lines queued
+                    pass
+    return digested_count
 
 
 def run(payload: object, state: Path | None = None) -> int:
@@ -404,6 +881,7 @@ def run(payload: object, state: Path | None = None) -> int:
         return _run(payload, target)
     finally:
         os.umask(old_umask)
+        globals()["_hook_deadline"] = None
 
 
 def main() -> int:

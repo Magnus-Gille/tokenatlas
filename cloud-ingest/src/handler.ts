@@ -5,7 +5,8 @@ import { decodeCursor, encodeCursor } from "./cursor.ts";
 import type { Deps, HttpRequest, HttpResponse, SqlValue, Stmt } from "./ports.ts";
 import { parseToken, type Scope } from "./tokens.ts";
 import { sha256Hex } from "./dedupe.ts";
-import { validateLine } from "./validate.ts";
+import { parseOtelPayload } from "./otel.ts";
+import { validateLine, type Valid } from "./validate.ts";
 
 export const API_VERSION = "1";
 export const CLIENT_VERSION = "2";
@@ -111,40 +112,31 @@ function chunks(cands: Candidate[]): Candidate[][] {
   return out;
 }
 
-async function ingest(deps: Deps, req: HttpRequest): Promise<HttpResponse> {
-  if (req.method !== "POST") return errorResponse(405, "method_not_allowed", "use POST");
-  if (req.headers["x-tokenatlas-client"] !== CLIENT_VERSION) {
-    return errorResponse(426, "upgrade_required", `send header X-TokenAtlas-Client: ${CLIENT_VERSION}`);
-  }
-  const who = await authenticate(deps, req.headers.authorization, "ingest");
-  if ("status" in who) return who;
-  // note: a host adapter must also cap the body while reading it; this check runs after buffering
-  if (new TextEncoder().encode(req.body).length > MAX_BODY_BYTES) return errorResponse(413, "payload_too_large", "request over 256 KB");
-  const lines = req.body.split("\n").map((l) => l.replace(/\r$/, ""));
-  while (lines.length && lines[lines.length - 1] === "") lines.pop();
-  if (!lines.length) return errorResponse(400, "empty", "no rows");
-  if (lines.length > MAX_ROWS_PER_REQUEST) return errorResponse(413, "too_many_rows", `at most ${MAX_ROWS_PER_REQUEST} rows per request`);
-
+async function storeValidated(
+  deps: Deps,
+  who: Principal,
+  entries: { index: number; valid: Valid }[],
+  results: { line: number; status: Status; code?: string }[],
+): Promise<void> {
   const received = deps.clock.now().toISOString();
   const day = received.slice(0, 10);
-  const results: { line: number; status: Status; code?: string }[] = lines.map((_, i) => ({ line: i + 1, status: "rejected" as Status }));
   const writeId = crypto.randomUUID(); // unique per request: receipts and quota charges attribute rows by this, never by the clock
   const valid: { index: number; key: string; hash: string }[] = []; // every valid line, in order
   const firstOfKey = new Map<string, Candidate>();
   const toCheck: Candidate[] = [];
 
-  for (const [i, line] of lines.entries()) {
-    const v = validateLine(line);
-    if (!v.ok) {
-      results[i] = { line: i + 1, status: v.code === "row_too_large" ? "row_too_large" : "rejected", code: v.code };
-      continue;
-    }
+  for (const { index: i, valid: v } of entries) {
     const lid = await lineId(v.row as { uuid?: string });
     const key = await dedupeKey(who.tenant, who.source, v.session, v.relPath, lid);
     const hash = await contentHash(v.row);
     valid.push({ index: i, key, hash });
     if (firstOfKey.has(key)) continue; // database work happens once per key; every line is classified at the end
-    const cand: Candidate = { index: i, key, hash, item: { k: key, s: v.session, p: v.relPath, l: lid, r: typeof v.row.requestId === "string" ? v.row.requestId : null, t: v.row.timestamp as string, h: hash, j: JSON.stringify(v.row) } };
+    const cand: Candidate = {
+      index: i,
+      key,
+      hash,
+      item: { k: key, s: v.session, p: v.relPath, l: lid, r: v.requestId, t: v.timestamp, h: hash, j: JSON.stringify(v.row) },
+    };
     firstOfKey.set(key, cand);
     toCheck.push(cand);
   }
@@ -199,10 +191,65 @@ async function ingest(deps: Deps, req: HttpRequest): Promise<HttpResponse> {
     else status = stored.get(v.key) === v.hash ? "duplicate" : "conflict";
     results[v.index] = { line: v.index + 1, status };
   }
+}
+
+async function ingest(deps: Deps, req: HttpRequest): Promise<HttpResponse> {
+  if (req.method !== "POST") return errorResponse(405, "method_not_allowed", "use POST");
+  if (req.headers["x-tokenatlas-client"] !== CLIENT_VERSION) {
+    return errorResponse(426, "upgrade_required", `send header X-TokenAtlas-Client: ${CLIENT_VERSION}`);
+  }
+  const who = await authenticate(deps, req.headers.authorization, "ingest");
+  if ("status" in who) return who;
+  // note: a host adapter must also cap the body while reading it; this check runs after buffering
+  if (new TextEncoder().encode(req.body).length > MAX_BODY_BYTES) return errorResponse(413, "payload_too_large", "request over 256 KB");
+  const lines = req.body.split("\n").map((l) => l.replace(/\r$/, ""));
+  while (lines.length && lines[lines.length - 1] === "") lines.pop();
+  if (!lines.length) return errorResponse(400, "empty", "no rows");
+  if (lines.length > MAX_ROWS_PER_REQUEST) return errorResponse(413, "too_many_rows", `at most ${MAX_ROWS_PER_REQUEST} rows per request`);
+
+  const results: { line: number; status: Status; code?: string }[] = lines.map((_, i) => ({ line: i + 1, status: "rejected" as Status }));
+  const entries: { index: number; valid: Valid }[] = [];
+  for (const [i, line] of lines.entries()) {
+    const v = validateLine(line);
+    if (!v.ok) {
+      results[i] = { line: i + 1, status: v.code === "row_too_large" ? "row_too_large" : "rejected", code: v.code };
+      continue;
+    }
+    entries.push({ index: i, valid: v });
+  }
+  await storeValidated(deps, who, entries, results);
 
   const counts: Record<string, number> = {};
   for (const r of results) counts[r.status] = (counts[r.status] ?? 0) + 1;
   return json(200, { results, counts });
+}
+
+const OTEL_PATHS = new Set(["/v1/otel", "/v1/otel/v1/metrics", "/v1/otel/v1/logs"]);
+
+async function ingestOtel(deps: Deps, req: HttpRequest): Promise<HttpResponse> {
+  if (req.method !== "POST") return errorResponse(405, "method_not_allowed", "use POST");
+  const who = await authenticate(deps, req.headers.authorization, "ingest");
+  if ("status" in who) return who;
+  const contentType = (req.headers["content-type"] ?? "").split(";", 1)[0].trim().toLowerCase();
+  if (contentType && contentType !== "application/json") {
+    return errorResponse(415, "unsupported_media_type", "set OTEL_EXPORTER_OTLP_PROTOCOL=http/json (application/json required)");
+  }
+  if (new TextEncoder().encode(req.body).length > MAX_BODY_BYTES) return errorResponse(413, "payload_too_large", "request over 256 KB");
+  const parsed = await parseOtelPayload(req.body, deps.clock.now().toISOString());
+  if (!parsed.ok) return errorResponse(parsed.status, parsed.code, parsed.message);
+
+  const results: { line: number; status: Status; code?: string }[] = parsed.rows.map((_, i) => ({ line: i + 1, status: "rejected" as Status }));
+  if (parsed.rows.length) {
+    await storeValidated(
+      deps,
+      who,
+      parsed.rows.map((valid, index) => ({ index, valid })),
+      results,
+    );
+  }
+  const counts: Record<string, number> = {};
+  for (const r of results) counts[r.status] = (counts[r.status] ?? 0) + 1;
+  return json(200, { partialSuccess: {}, results, counts, skipped: parsed.skipped });
 }
 
 interface TenantState {
@@ -278,6 +325,7 @@ export async function handle(deps: Deps, req: HttpRequest): Promise<HttpResponse
   try {
     if (req.path === "/v1/health") return req.method === "GET" ? json(200, { ok: true, api: 1 }) : errorResponse(405, "method_not_allowed", "use GET");
     if (req.path === "/v1/ingest") return await ingest(deps, req);
+    if (OTEL_PATHS.has(req.path)) return await ingestOtel(deps, req);
     if (req.path === "/v1/events") return await pull(deps, req);
     return errorResponse(404, "not_found", "unknown path");
   } catch (e) {

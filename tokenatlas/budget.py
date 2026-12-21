@@ -519,6 +519,23 @@ def derive_auto(points, keep=KEEP, now=None):
         found = [p for p in found if p['window_end'] in recent]
         values = [p['usd'] for p in found]
         lo, hi = min(values), max(values)
+        excluded_low = None
+        if len(values) >= AUTO_MIN_POINTS and len(recent) >= AUTO_MIN_WINDOWS and hi / lo > AUTO_MAX_SPREAD:
+            # A limit_hit's locally logged cost is a lower bound: off-device/cloud usage can produce
+            # artificially low partial-coverage hits. Drop only low-side limit_hit outliers when the
+            # remaining cluster meets minimum evidence and spread rules.
+            cutoff = hi / AUTO_MAX_SPREAD
+            dropped = [p for p in found if p['source'] == 'limit_hit' and p['usd'] < cutoff]
+            kept = [p for p in found if not (p['source'] == 'limit_hit' and p['usd'] < cutoff)]
+            if dropped and len(kept) >= AUTO_MIN_POINTS and max(p['at'] for p in dropped) <= max(p['at'] for p in kept):
+                kept_windows = {p['window_end'] for p in kept}
+                kept_vals = [p['usd'] for p in kept]
+                if len(kept_windows) >= AUTO_MIN_WINDOWS and max(kept_vals) / min(kept_vals) <= AUTO_MAX_SPREAD:
+                    found = kept
+                    values = kept_vals
+                    recent = kept_windows
+                    lo, hi = min(values), max(values)
+                    excluded_low = dict(count=len(dropped), min_usd=round(min(p['usd'] for p in dropped), 2))
         if len(values) < AUTO_MIN_POINTS:
             reason = f'not enough evidence yet ({len(values)} of {AUTO_MIN_POINTS} points)'
         elif len(recent) < AUTO_MIN_WINDOWS:
@@ -527,9 +544,12 @@ def derive_auto(points, keep=KEEP, now=None):
             reason = f'points disagree too much (spread ×{hi / lo:.1f})'
         else:
             reason = None
-        out[key] = dict(budget_usd=statistics.median(values), source='+'.join(x for x in AUTO if any(p['source'] == x for p in found)), readings=len(values), points=len(values),
-                        by_source={x: sum(p['source'] == x for p in found) for x in AUTO if any(p['source'] == x for p in found)}, windows=len(recent), spread=[lo, hi],
-                        first_date=min(p['at'] for p in found).date().isoformat(), date=max(p['at'] for p in found).date().isoformat(), used=reason is None, not_used=reason)
+        entry = dict(budget_usd=statistics.median(values), source='+'.join(x for x in AUTO if any(p['source'] == x for p in found)), readings=len(values), points=len(values),
+                     by_source={x: sum(p['source'] == x for p in found) for x in AUTO if any(p['source'] == x for p in found)}, windows=len(recent), spread=[lo, hi],
+                     first_date=min(p['at'] for p in found).date().isoformat(), date=max(p['at'] for p in found).date().isoformat(), used=reason is None, not_used=reason)
+        if excluded_low is not None:
+            entry['excluded_low_limit_hits'] = excluded_low
+        out[key] = entry
         if now is not None:
             seconds = (now - max(recent)).total_seconds()
             age = int(seconds // (key[1] * 60))
@@ -755,8 +775,11 @@ def render(data, derived, now, keep, auto=None, skipped=None, unfit=0):
         lines.append('automatic budgets (computed from your history, not stored; manual readings and `quota set` win):')
         for (h, m, p), v in sorted(auto.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2] or '')):
             lo, hi = v['spread']
+            ex = v.get('excluded_low_limit_hits')
+            ex_note = (f"; {ex['count']} low limit hit{'s' * (ex['count'] != 1)} from ${ex['min_usd']:,.2f} excluded as partial coverage" if ex else '')
             lines.append(f"  {h}{' ' + p if p else ''} {name[m]}: ≈ ${v['budget_usd']:,.2f} ({v['source'].replace('_', ' ').replace('+', ' + ')}, median of {v['points']} point{'s' * (v['points'] != 1)} in {v['windows']} window{'s' * (v['windows'] != 1)}, "
                          f"range ${lo:,.2f}-${hi:,.2f}, {v['first_date']} to {v['date']}"
+                         + ex_note
                          + (f"; STALE: no newer point for {v['age_windows']} window{'s' * (v['age_windows'] != 1)}" if v.get('stale') else '') + ') ' + {'used': 'used for shares', 'overridden': 'overridden by your calibration',
                                                                                                    'not_used': f"NOT USED: {v.get('not_used')}"}[auto_status(derived, (h, m, p), v)])
     if unfit:

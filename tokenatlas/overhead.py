@@ -575,7 +575,7 @@ def scan(harness, root):
     message id; Codex distinct cumulative totals; Pi responseId/entry id; OpenCode assistant messages with tokens;
     Antigravity model calls with tokens)."""
     return {'claude': _scan_claude, 'codex': _scan_codex, 'pi': _scan_pi, 'opencode': _scan_opencode,
-            'antigravity': _scan_antigravity}[harness](root)
+            'antigravity': _scan_antigravity, 'gemini': lambda _root: []}[harness](root)
 
 
 def ensure(db):
@@ -1037,7 +1037,7 @@ def run(args):
     from tokenatlas.history import History
     if not args.refresh and not args.db.expanduser().is_file():
         raise NotFound('history database does not exist; run refresh or overhead --refresh first')
-    roots = {h: [why.harness_root(h)[0]] for h in ('claude', 'codex', 'pi', 'opencode')}
+    roots = {h: [why.harness_root(h)[0]] for h in ('claude', 'codex', 'pi', 'opencode', 'gemini')}
     roots['antigravity'] = list(why.antigravity_roots())
     scanned, skipped = [], []
     with History(args.db, read_only=not args.refresh) as history:
