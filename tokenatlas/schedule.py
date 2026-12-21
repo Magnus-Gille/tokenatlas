@@ -18,8 +18,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Iterable
+
+
+_sleep = time.sleep
+_monotonic = time.monotonic
+_TRANSIENT_BOOTSTRAP_RCS = (5, 37)  # EIO (race during unload), EALREADY (still tearing down)
 
 
 MARKER = "tokenatlas schedule"
@@ -457,14 +463,59 @@ def _plan(interval: int, remotes: list[str], backend: str, platform: str, db: Pa
     return {"backend": backend, "files": [], "commands": [], "argv": _argv(remotes, db), "log": str(log), "interval_seconds": interval}
 
 
-def _launch_state(path: Path) -> str:
+def _launch_loaded(uid: int) -> bool | None:
+    result = _probe(["launchctl", "print", f"gui/{uid}/{LABEL}"])
+    if result.returncode in (3, 113):
+        return False
+    if result.returncode == 0:
+        return True
+    return None
+
+
+def _wait_unloaded(uid: int, attempts: int = 60, delay: float = 0.5, timeout: float = 30.0) -> bool:
+    deadline = _monotonic() + timeout
+    for i in range(attempts):
+        loaded = _launch_loaded(uid)
+        if loaded is False:
+            return True
+        if loaded is None:
+            return False  # fail fast on probe errors/timeouts instead of looping
+        remaining = deadline - _monotonic()
+        if i + 1 < attempts and remaining > 0:
+            _sleep(min(delay, remaining))
+        elif remaining <= 0:
+            return False
+    return False
+
+
+def _bootstrap_with_retry(uid: int, path: Path, attempts: int = 5) -> subprocess.CompletedProcess[str]:
+    last = None
+    for i in range(attempts):
+        last = _probe(["launchctl", "bootstrap", f"gui/{uid}", str(path)])
+        if last.returncode == 0 or last.returncode not in _TRANSIENT_BOOTSTRAP_RCS:
+            return last
+        if i + 1 < attempts:
+            _sleep(min(0.5 * (2 ** i), 4))
+    assert last is not None
+    return last
+
+
+def _launch_inspect(path: Path) -> tuple[str, bool]:
+    """Return ``(state, running)`` from a single ``launchctl print`` call."""
     result = _probe(["launchctl", "print", f"gui/{getattr(os, 'getuid', lambda: 0)()}/{LABEL}"])
     if result.returncode in (3, 113):
-        return "absent"
+        return "absent", False
     if result.returncode:
-        return "error"
-    paths = [line.strip().partition(" = ")[2] for line in result.stdout.splitlines() if line.strip().startswith("path = ")]
-    return "owned" if paths == [str(path)] and _owned(path) else "foreign"
+        return "error", False
+    lines = [line.strip() for line in result.stdout.splitlines()]
+    paths = [line.partition(" = ")[2] for line in lines if line.startswith("path = ")]
+    running = any(line == "state = running" for line in lines)
+    state = "owned" if paths == [str(path)] and _owned(path) else "foreign"
+    return state, running
+
+
+def _launch_state(path: Path) -> str:
+    return _launch_inspect(path)[0]
 
 
 def _check_systemd_paths(service: Path, timer: Path):
@@ -482,7 +533,7 @@ def _install(interval: int, remotes: list[str], backend: str, platform: str, dry
         path, log = _mac_paths()
         if os.path.lexists(path) and not _owned(path):
             raise ScheduleError(f"refusing to replace existing non-TokenAtlas file: {path}")
-        state = _launch_state(path)
+        state, running = _launch_inspect(path)
         if state in ("foreign", "error"):
             raise ScheduleError("cannot establish ownership of existing launchd service")
         previous = path.read_bytes() if path.is_file() else None
@@ -496,25 +547,51 @@ def _install(interval: int, remotes: list[str], backend: str, platform: str, dry
         log.parent.mkdir(parents=True, exist_ok=True)
         _atomic_write(path, _plist(interval, remotes, log, db))
         uid = getattr(os, 'getuid', lambda: 0)()
-        if state == "owned":
-            try:
-                _checked(["launchctl", "bootout", f"gui/{uid}/{LABEL}"])
-            except (OSError, ScheduleError):
-                _atomic_write(path, previous)
-                raise
-        done = _probe(["launchctl", "bootstrap", f"gui/{uid}", str(path)])
-        if done.returncode:
-            if previous is None:
-                path.unlink(missing_ok=True)
-            else:
-                _atomic_write(path, previous)
-                if state == "owned":
-                    restored = _probe(["launchctl", "bootstrap", f"gui/{uid}", str(path)])
-                    if restored.returncode:
-                        raise ScheduleError("launchctl bootstrap failed; previous file restored but restart failed")
-            raise ScheduleError(f"launchctl bootstrap failed: {done.stderr.strip() or done.returncode}")
+        warnings: list[str] = []
+        restored_file = False
+        try:
+            if state == "owned":
+                if running:
+                    msg = "a running collect was stopped; it will run again at load (RunAtLoad)"
+                    warnings.append(msg)
+                    print(f"warning: {msg}", file=sys.stderr)
+                bootout = _probe(["launchctl", "bootout", f"gui/{uid}/{LABEL}"])
+                if bootout.returncode not in (0, 3, 113):
+                    detail = _redact_text(bootout.stderr.strip() or str(bootout.returncode))
+                    raise ScheduleError(f"launchctl bootout failed ({bootout.returncode}): {detail}")
+                if bootout.returncode == 0:
+                    _wait_unloaded(uid)
+            done = _bootstrap_with_retry(uid, path)
+            if done.returncode:
+                detail = _redact_text(done.stderr.strip() or str(done.returncode))
+                if state == "owned" and done.returncode in _TRANSIENT_BOOTSTRAP_RCS:
+                    hint = "run `tokenatlas schedule ...` again when no collect is running"
+                else:
+                    hint = "inspect launchd status and re-run `tokenatlas schedule ...`"
+                if previous is None:
+                    path.unlink(missing_ok=True)
+                    restored_file = True
+                else:
+                    _atomic_write(path, previous)
+                    restored_file = True
+                    if state == "owned":
+                        _wait_unloaded(uid)
+                        restored = _bootstrap_with_retry(uid, path)
+                        if restored.returncode:
+                            rdetail = _redact_text(restored.stderr.strip() or str(restored.returncode))
+                            raise ScheduleError(
+                                f"launchctl bootstrap failed ({detail}); previous file restored but restart failed ({rdetail}); {hint}"
+                            )
+                raise ScheduleError(f"launchctl bootstrap failed: {detail}; {hint}")
+        except BaseException:
+            if not restored_file:
+                if previous is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    _atomic_write(path, previous)
+            raise
         result["writes"] = [str(path)]
-        result["warnings"] = []
+        result["warnings"] = warnings
         return result
     if backend == "systemd":
         service, timer, log = _systemd_paths()
