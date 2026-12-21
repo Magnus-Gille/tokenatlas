@@ -21,6 +21,7 @@ from tokenatlas import plan_metadata, progress, prompts, quota_share
 FILE = 'quota-budget.json'
 WINDOWS = {'5h': 300, '7d': 10080}
 HARNESSES = ('claude', 'codex')
+AG_BUCKETS = ('gemini', 'third_party')
 PROVIDER = {'claude': 'anthropic', 'codex': 'openai'}  # the subscription's own provider; Codex can also run other providers (OpenRouter, ...) that do not count against it
 MIXED = '\0mixed'  # a turn whose requests ran on more than one plan: no budget fits it
 PLANNED = ('codex',)  # harnesses whose quota snapshots name a plan
@@ -281,12 +282,10 @@ class SeenIndex:
         return out
 
 
-def cost_seen(records, table, harness, start, end, plan=None, default_limit=False, index=None):
-    """(list-price USD, unpriced requests, excluded requests) of one harness's requests on its subscription provider in [start, end]; ambiguous (id_synthetic)
-    requests are left out. For Codex only requests of `plan` count (a request on another plan is another account's usage and is ignored); a request without
-    a quota snapshot has an unknown plan and is left out and counted as excluded. With `default_limit`, a request that ran under another limit id (a per-model
-    limit) is left out too: it is not usage of the default limit's counter."""
+def _cost_seen_details(records, table, harness, start, end, plan=None, default_limit=False, index=None):
+    """(list-price USD, unpriced requests, excluded requests, unpriced_models, excluded_summary) for one harness window."""
     total, unpriced, excluded = 0.0, 0, 0
+    unpriced_models, excluded_models = {}, {}
     if index is None:
         index = SeenIndex(records, table, harness)
     for r, c in index.between(start, end):  # in `records` order, so the sum is the full scan's
@@ -296,13 +295,29 @@ def cost_seen(records, table, harness, start, end, plan=None, default_limit=Fals
             p = plan_of(r)
             if p is None:
                 excluded += 1
+                m = r.get('model') or 'unknown'
+                excluded_models[m] = excluded_models.get(m, 0) + 1
                 continue
             if p != plan:
                 continue
         if c is None:
             unpriced += 1
+            m = r.get('model') or 'unknown'
+            unpriced_models[m] = unpriced_models.get(m, 0) + 1
         else:
             total += c
+    unpriced_sorted = dict(sorted(unpriced_models.items(), key=lambda kv: (-kv[1], kv[0])))
+    excluded_summary = (dict(unknown_plan=excluded, models=dict(sorted(excluded_models.items(), key=lambda kv: (-kv[1], kv[0]))))
+                        if excluded else {})
+    return total, unpriced, excluded, unpriced_sorted, excluded_summary
+
+
+def cost_seen(records, table, harness, start, end, plan=None, default_limit=False, index=None):
+    """(list-price USD, unpriced requests, excluded requests) of one harness's requests on its subscription provider in [start, end]; ambiguous (id_synthetic)
+    requests are left out. For Codex only requests of `plan` count (a request on another plan is another account's usage and is ignored); a request without
+    a quota snapshot has an unknown plan and is left out and counted as excluded. With `default_limit`, a request that ran under another limit id (a per-model
+    limit) is left out too: it is not usage of the default limit's counter."""
+    total, unpriced, excluded, _, _ = _cost_seen_details(records, table, harness, start, end, plan, default_limit, index)
     return total, unpriced, excluded
 
 
@@ -328,13 +343,41 @@ def resolve_plan(records, table, harness, start, taken, plan=None):
     raise ValueError('no Codex plan is known from the history; pass --plan (e.g. --plan pro)')
 
 
-def make_reading(records, table, harness, window, used, resets=None, at=None, now=None, plan=None, compare=False):
+def _ag_cost_seen(records, table, start, end, bucket=None):
+    """(list-price USD, unpriced requests, unpriced_models) for Antigravity requests in [start, end], optionally filtered by bucket."""
+    from tokenatlas.usage import _ag_bucket_of_record
+    total, unpriced = 0.0, 0
+    unpriced_models = {}
+    for r in records or ():
+        if r.get('harness') != 'antigravity' or r.get('id_synthetic'):
+            continue
+        if bucket is not None and _ag_bucket_of_record(r) != bucket:
+            continue
+        ts = prompts._t(r['ts'])
+        if ts < start or ts > end:
+            continue
+        c = prompts._cost(r, table)
+        if c is None:
+            unpriced += 1
+            m = r.get('model') or 'unknown'
+            unpriced_models[m] = unpriced_models.get(m, 0) + 1
+        else:
+            total += c
+    return total, unpriced, dict(sorted(unpriced_models.items(), key=lambda kv: (-kv[1], kv[0])))
+
+
+def make_reading(records, table, harness, window, used, resets=None, at=None, now=None, plan=None, compare=False, bucket=None):
     """A validated reading with the cost seen in [resets - window, at] for Claude when --resets is given; otherwise (always for Codex, whose windows are
     rolling and whose reset time moves) in [at - window, at], marked `approximate` only for Claude without --resets.
-    With `compare` (the read-only `quota show --used`) 0% and a window with no priced cost are allowed, and only requests charged to the default limit counter count (as for
-    automatic budgets and shares); a calibration needs both a positive percentage and cost."""
-    if harness not in HARNESSES:
-        raise ValueError(f'--harness {harness!r} must be one of {", ".join(HARNESSES)}')
+    With `compare` (the read-only `quota show --used`) 0%, Antigravity (--bucket gemini|third_party), and a window with no priced cost are allowed, and only
+    requests charged to the default limit counter count (as for automatic budgets and shares); a calibration needs both a positive percentage and cost."""
+    if bucket is not None and harness != 'antigravity':
+        raise ValueError('--bucket is only valid with --harness antigravity')
+    if bucket is not None and bucket not in AG_BUCKETS:
+        raise ValueError(f'--bucket {bucket!r} must be one of {", ".join(AG_BUCKETS)}')
+    allowed = (*HARNESSES, 'antigravity') if compare else HARNESSES
+    if harness not in allowed:
+        raise ValueError(f'--harness {harness!r} must be one of {", ".join(allowed)}')
     minutes, fraction = window_minutes(window), parse_used(used, compare)
     now = now or datetime.now(timezone.utc)
     taken = parse_time(at, '--at') if at else now
@@ -349,18 +392,37 @@ def make_reading(records, table, harness, window, used, resets=None, at=None, no
         if end - taken > span:
             raise ValueError(f'--resets {resets!r} is more than a {window} window after the reading time')
     start = taken - span if rolling or end is None else end - span
+    if harness == 'antigravity':
+        if plan:
+            raise ValueError('--plan is only for Codex: antigravity readings carry no plan information')
+        cost, unpriced, unpriced_models = _ag_cost_seen(records, table, start, taken, bucket=bucket)
+        out = dict(harness=harness, minutes=minutes, used=fraction, resets_at=None if end is None else end.isoformat(), taken_at=taken.isoformat(),
+                   cost_usd=cost, unpriced_requests=unpriced, excluded_requests=0, approximate=approximate, table=table_id(table), plan=None,
+                   bucket=bucket, attribution_revision=ATTRIBUTION_REVISION)
+        if unpriced_models:
+            out['unpriced_models'] = unpriced_models
+        return out
     plan = resolve_plan(records, table, harness, start, taken, plan)
     if plan and plan in multi_counter_plans(records, start, taken):
         raise ValueError(f'more than one {harness} account on the {plan} plan was active in the window (their counters differ), so a calibration cannot tell whose '
                          f'usage the percentage counts; calibration needs a single account. Use `quota set --harness {harness} --window {window} --plan {plan} --budget-usd N` instead')
-    cost, unpriced, excluded = cost_seen(records, table, harness, start, taken, plan, default_limit=compare)
+    if compare:
+        cost, unpriced, excluded, unpriced_models, excluded_summary = _cost_seen_details(records, table, harness, start, taken, plan, default_limit=True)
+    else:
+        cost, unpriced, excluded = cost_seen(records, table, harness, start, taken, plan, default_limit=False)
+        unpriced_models, excluded_summary = {}, {}
     if cost <= 0 and not compare:
         raise ValueError(f'tokenatlas saw no priced {harness}{" " + plan + "-plan" if plan else ""} usage between {start.isoformat(timespec="minutes")} and {taken.isoformat(timespec="minutes")}, '
                          'so a budget cannot be derived from this reading; check the harness, the window and the reset time, or refresh the history first, '
                          f'or set a budget directly with `quota set --harness {harness} --window {window} --budget-usd N`' + (f'; {excluded} {harness} requests in the window carry no plan and were left out' if excluded else ''))
-    return dict(harness=harness, minutes=minutes, used=fraction, resets_at=None if end is None else end.isoformat(), taken_at=taken.isoformat(),
-                cost_usd=cost, unpriced_requests=unpriced, excluded_requests=excluded, approximate=approximate, table=table_id(table), plan=plan,
-                attribution_revision=ATTRIBUTION_REVISION)
+    out = dict(harness=harness, minutes=minutes, used=fraction, resets_at=None if end is None else end.isoformat(), taken_at=taken.isoformat(),
+               cost_usd=cost, unpriced_requests=unpriced, excluded_requests=excluded, approximate=approximate, table=table_id(table), plan=plan,
+               attribution_revision=ATTRIBUTION_REVISION)
+    if unpriced_models:
+        out['unpriced_models'] = unpriced_models
+    if excluded_summary:
+        out['excluded_summary'] = excluded_summary
+    return out
 
 
 def add_reading(path, reading):
@@ -703,7 +765,41 @@ def mark_turns(items, derived, costs):
     return items
 
 
-def run(args, db, records_fn, table_fn, out, auto_fn=None, cap_fn=None):
+def latest_vendor_meter(rows, harness, minutes, plan=None, bucket=None, now=None):
+    """Pick the latest matching quota_status row for (harness, minutes, plan/bucket) and tag its freshness state."""
+    if harness == 'antigravity' and bucket is None:
+        return None
+    now = now or datetime.now(timezone.utc)
+    candidates = [r for r in (rows or ()) if r.get('harness') == harness and r.get('minutes') == minutes]
+    if bucket is not None:
+        candidates = [r for r in candidates if r.get('account') == bucket]
+    if plan is not None:
+        exact = [r for r in candidates if r.get('plan_type') == plan]
+        candidates = exact if exact else [r for r in candidates if r.get('plan_type') is None]
+    if not candidates:
+        return None
+    best = max(candidates, key=lambda r: prompts._t(r['observed_at']) if r.get('observed_at') else datetime.min.replace(tzinfo=timezone.utc))
+    used, resets, seen = best.get('used_percent'), best.get('resets_at'), best.get('observed_at')
+    resets_t = prompts._t(resets) if resets else None
+    seen_t = prompts._t(seen) if seen else None
+    if used is None:
+        state = 'unknown'
+    elif resets_t is not None and resets_t <= now:
+        state = 'awaiting'
+    elif seen_t is None or (now - seen_t).total_seconds() > 1800:
+        state = 'last_known'
+    else:
+        state = 'current'
+    return dict(
+        used_percent=None if state == 'awaiting' else used,
+        resets_at=resets,
+        observed_at=seen,
+        state=state,
+        plan_type=best.get('plan_type'),
+    )
+
+
+def run(args, db, records_fn, table_fn, out, auto_fn=None, cap_fn=None, vendor_meter_fn=None):
     """The `quota` command; `records_fn()` and `table_fn()` are only called by calibrate; `auto_fn(keep)` -> (automatic budgets, skipped) and `cap_fn(auto, manual)` -> turns the used ones do not fit are called by show."""
     from tokenatlas.cli_contract import payload
     json_mode=getattr(args,'json',False)
@@ -741,16 +837,19 @@ def run(args, db, records_fn, table_fn, out, auto_fn=None, cap_fn=None):
         derived = derive(data, now, args.keep)
         auto, skipped = auto_fn(args.keep) if auto_fn else ({}, {})
         found = None
-        if not getattr(args, 'used', None) and (getattr(args, 'resets', None) or getattr(args, 'at', None) or getattr(args, 'plan', None)):
-            raise ValueError('--resets, --at and --plan only apply with --used')
+        if not getattr(args, 'used', None) and (getattr(args, 'resets', None) or getattr(args, 'at', None) or getattr(args, 'plan', None) or getattr(args, 'bucket', None)):
+            raise ValueError('--resets, --at, --plan and --bucket only apply with --used')
         if getattr(args, 'used', None):
+            if getattr(args, 'bucket', None) and getattr(args, 'harness', None) != 'antigravity':
+                raise ValueError('--bucket is only valid with --harness antigravity')
             if records_fn is None:
                 raise ValueError('--used compares with the logged history, which does not exist yet; run refresh first')
             with progress.step('Compare with your reading'):
-                reading = make_reading(records_fn(), table_fn(), args.harness, args.window, args.used, args.resets, args.at, now, args.plan, compare=True)
+                reading = make_reading(records_fn(), table_fn(), args.harness, args.window, args.used, args.resets, args.at, now, args.plan, compare=True, bucket=getattr(args, 'bucket', None))
                 # The comparison cost is priced with today's table, so the budget it is compared with is repriced the same way (as `top` and the report do).
                 gap_derived = derive(reprice(data, table_fn(), records_fn), now, args.keep)
-                found = gap(reading, gap_derived, auto)  # never stored
+                vm = vendor_meter_fn(reading) if vendor_meter_fn is not None else None
+                found = gap(reading, gap_derived, auto, vendor_meter=vm)  # never stored
         unfit = cap_fn(auto, derived) if cap_fn and auto else 0
         bad = invalid_entries(data)
         if args.json:
@@ -769,7 +868,7 @@ FOOTER = ("List price is a proxy: the budget drifts with the model mix. Usage ou
           "window you are in now it can leave the shares of the logged turns adding up to less than the percentage the vendor shows.")
 
 
-def gap(reading, derived, auto=None):
+def gap(reading, derived, auto=None, vendor_meter=None):
     """What `quota show --used` prints (TOKEN-218), read-only and never stored. `reading` is make_reading's dict. Compares the percentage the vendor shows with the list
     price tokenatlas saw in the window over the budget in use (a manual or readings budget, else a usable automatic one). The unexplained amount is used x budget - seen, as a
     range over the budget's spread when it has one; negative means more was logged than the budget predicts (the budget is too small). The point value is weak: the budget moves 2-3x between windows."""
@@ -780,7 +879,24 @@ def gap(reading, derived, auto=None):
     used, seen = reading['used'], reading['cost_usd']
     out = dict(harness=reading['harness'], minutes=reading['minutes'], used_percent=used * 100, cost_seen_usd=seen, unpriced_requests=reading['unpriced_requests'],
                approximate=reading['approximate'], excluded_requests=reading.get('excluded_requests', 0), budget_usd=None, budget_source=None)
+    if reading.get('bucket') is not None:
+        out['bucket'] = reading['bucket']
+    if reading.get('unpriced_models'):
+        out['unpriced_models'] = reading['unpriced_models']
+    if reading.get('excluded_summary'):
+        out['excluded_summary'] = reading['excluded_summary']
     if b is None:
+        if vendor_meter is not None:
+            vm_used = vendor_meter.get('used_percent')
+            gap_pp = round(used * 100 - float(vm_used), 1) if vm_used is not None else None
+            out['vendor_meter'] = dict(
+                used_percent=vm_used,
+                resets_at=vendor_meter.get('resets_at'),
+                observed_at=vendor_meter.get('observed_at'),
+                state=vendor_meter.get('state'),
+                plan_type=vendor_meter.get('plan_type'),
+                gap_pp=gap_pp,
+            )
         return out
     lo, hi = b['spread'] or [b['budget_usd']] * 2
     out.update(budget_usd=b['budget_usd'], budget_source=where, budget_spread=[lo, hi], logged_percent=100 * seen / b['budget_usd'],
@@ -791,11 +907,34 @@ def gap(reading, derived, auto=None):
 
 def render_gap(g):
     name = {300: '5-hour', 10080: 'weekly'}[g['minutes']]
+    who = f"{g['harness']} {g['bucket']}" if g.get('bucket') else g['harness']
     unpriced = (f" + {g['unpriced_requests']} unpriced requests" if g['unpriced_requests'] else '') + (f" + {g['excluded_requests']} requests of unknown plan" if g['excluded_requests'] else '')
-    lines = [f"{g['harness']} {name} window: the vendor shows {g['used_percent']:g}% used; tokenatlas logged ${g['cost_seen_usd']:,.2f} list price{unpriced}"
+    lines = [f"{who} {name} window: the vendor shows {g['used_percent']:g}% used; tokenatlas logged ${g['cost_seen_usd']:,.2f} list price{unpriced}"
              f"{' (approximate window: no --resets)' if g['approximate'] else ''}."]
+    if g.get('unpriced_models'):
+        lines.append('unpriced by model: ' + ', '.join(f'{m} ({n})' for m, n in g['unpriced_models'].items()))
+    ex = g.get('excluded_summary') or {}
+    if ex.get('models'):
+        lines.append('unknown plan by model: ' + ', '.join(f'{m} ({n})' for m, n in ex['models'].items()))
     if g['budget_usd'] is None:
-        lines.append('no budget to compare with yet (`quota calibrate` or a usable automatic budget); the logs alone cannot say what share they explain.')
+        vm = g.get('vendor_meter')
+        if vm and vm.get('used_percent') is not None:
+            meta = []
+            if vm.get('state') and vm['state'] != 'current':
+                label = vm['state'].replace('_', ' ')
+                if vm.get('observed_at'):
+                    meta.append(f"{label}, observed {vm['observed_at']}")
+                else:
+                    meta.append(label)
+            if vm.get('resets_at'):
+                meta.append(f"resets {vm['resets_at']}")
+            meta_txt = f" ({'; '.join(meta)})" if meta else ''
+            other = 'ChatGPT web or other devices' if g['harness'] == 'codex' else 'other devices or surfaces'
+            gap_txt = (f"; UI shows {g['used_percent']:g}% (gap {vm['gap_pp']:+g} pp, e.g. {other})"
+                       if vm.get('gap_pp') is not None else '')
+            lines.append(f"latest vendor meter in logs: {vm['used_percent']:g}% used{meta_txt}{gap_txt}")
+        else:
+            lines.append('no budget to compare with yet (`quota calibrate` or a usable automatic budget); the logs alone cannot say what share they explain.')
     else:
         lo, hi = g['unexplained_usd_range']
         head = (f"At the {g['budget_source']} budget of ≈ ${g['budget_usd']:,.0f} (range ${g['budget_spread'][0]:,.0f}-${g['budget_spread'][1]:,.0f}{', STALE' if g['stale'] else ''}) "

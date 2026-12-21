@@ -713,7 +713,8 @@ def _main(argv=None):
     show.add_argument('--json',action='store_true')
     show.add_argument('--keep',type=int,default=8,help='Ignore readings older than this many windows (default 8).')
     show.add_argument('--used',help='Compare with the percentage the vendor shows now (e.g. 43%%): prints the list price logged in that window, the share the budget in use gives and the part not in the logs. Read-only, nothing is stored.')
-    show.add_argument('--harness',choices=('claude','codex'),default='claude',help='With --used: the harness (default claude).')
+    show.add_argument('--harness',choices=('claude','codex','antigravity'),default='claude',help='With --used: the harness (default claude).')
+    show.add_argument('--bucket',choices=('gemini','third_party'),help='With --used, Antigravity only: quota bucket (gemini or third_party).')
     show.add_argument('--window',choices=('5h','7d'),default='7d',help='With --used: the window (default 7d).')
     show.add_argument('--resets',help='With --used: when the window resets, as shown (see calibrate); without it the window is the trailing one and the comparison is approximate.')
     show.add_argument('--plan',help='With --used, Codex only: the plan the reading is for.')
@@ -1058,7 +1059,23 @@ def _main(argv=None):
                                 if 'computed_auto' in cache:
                                     budget.save_auto_cache(auto_cpath,auto_key,cache['computed_auto'][0],cache['computed_auto'][1],unfit)
                                 return unfit
-                        return budget.run(args,args.db,cached_records,lambda:table_cached,_printing(done),automatic,over_cap) or 0
+                        def vendor_meter(reading):
+                            from tokenatlas import quota_status
+                            if reading['harness'] not in ('codex', 'antigravity'):
+                                return None
+                            recs = cached_records()
+                            evs = cache.get('events') or ()
+                            extra_snaps = _quota_snapshots(args.db)
+                            rows = quota_status.collect(recs, evs, claude=None, now=now_utc, extra_snapshots=extra_snaps)
+                            return budget.latest_vendor_meter(
+                                rows,
+                                reading['harness'],
+                                reading['minutes'],
+                                plan=reading.get('plan'),
+                                bucket=reading.get('bucket'),
+                                now=now_utc,
+                            )
+                        return budget.run(args,args.db,cached_records,lambda:table_cached,_printing(done),automatic,over_cap,vendor_meter_fn=vendor_meter) or 0
                 return budget.run(args,args.db,None,pricing.load_prices,_printing(done)) or 0
             if not args.db.expanduser().is_file():raise NotFound('history database does not exist; run refresh first')
             with History(args.db) as history:
@@ -1127,7 +1144,7 @@ def _main(argv=None):
                         with progress.step('Thread titles and outcomes'):_usage.enrich_threads(result['threads'],selected,assign(selected),local,universe=(everything,assigned),memo=titles_memo)
                     if args.window:
                         scope=_select_records(everything,None,None,args.harness,args.project,provider=args.provider,provider_aliases=aliases)
-                        result['windows'],result['windows_skipped']=_usage.scoped_windows(scope,rows,table,args.window,now,assign,memo,max(1,args.threads),{r['harness'] for r in scope},(lambda view,rs:_usage.enrich_threads(view,rs,assign(rs),local,universe=(everything,assigned),memo=titles_memo)) if args.titles else None)
+                        result['windows'],result['windows_skipped']=_usage.scoped_windows(scope,rows,table,args.window,now,assign,memo,max(1,args.threads),{r['harness'] for r in scope},(lambda view,rs:_usage.enrich_threads(view,rs,assign(rs),local,universe=(everything,assigned),memo=titles_memo)) if args.titles else None,quota_events=events)
                 if args.by:result['trend']=_usage.trend(selected,table,args.by,zone,memo,start,end,now)
                 if args.messages:
                     with progress.step('Messages over time'):

@@ -6,10 +6,13 @@ All notable changes to this project are documented in this file. The project fol
 
 ### Added
 
+- `tokenatlas quota show --used --harness antigravity [--bucket gemini|third_party]` compares an Antigravity UI reading read-only against observed list price in that bucket's window (and latest `quota_status` meter when present), without storing anything (TOKEN-297).
+- `tokenatlas quota show --used --harness codex` now compares against the latest matching vendor meter in logs (`vendor_meter` with `gap_pp`) when no calibrated/automatic budget exists yet, and breaks down unpriced and unknown-plan requests by model (TOKEN-296).
 - Automatically import unseen Claude Desktop quota samples (`fh` 5h %, `sd` 7d %) from local `plan-usage-history.json` into `claude-quota.jsonl` during `collect` (symlink-safe, mode `0600`, drops org UUID, deduplicated via `claude-desktop-quota.last`) so Claude readings stay fresh even without statusline hooks (TOKEN-294).
 
 ### Fixed
 
+- `tokenatlas usage --window 5h|7d` emits per-bucket (`gemini` / `third_party`) window views for multi-counter Antigravity instead of skipping it with `several counters (accounts) for this harness`, and keeps stale resets labelled `[stale reset ...]` (TOKEN-297).
 - `tokenatlas usage` no longer labels local-provider requests (such as `homebox` `qwen4-35b-a3b`) as `unpriced` in harness/model summaries; they now report `N local req (no list price)` (TOKEN-298).
 - `tokenatlas usage` marks Antigravity bucket reset timestamps older than the bucket window as `[stale reset ...]` instead of presenting them as current resets (TOKEN-297).
 - `tokenatlas quota show --used --harness <h>` filters the displayed budgets to the requested harness so unrelated Claude auto-budget noise is hidden when inspecting Codex (TOKEN-296).

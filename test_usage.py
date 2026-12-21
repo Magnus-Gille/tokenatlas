@@ -690,3 +690,33 @@ class BenchmarkP2FixTests(unittest.TestCase):
         out['antigravity_buckets']['5h']['gemini']['anchored_to_reset'] = False
         text = usage.render_text(out, timezone.utc)
         self.assertIn('[stale reset ', text)
+
+
+class AntigravityScopedWindowTests(unittest.TestCase):
+    def test_multi_counter_antigravity_emits_per_bucket_windows_instead_of_skipping(self):
+        from datetime import timedelta
+        gem = dict(rec('antigravity', 'gemini-4-hydrogen', 'google', i=1, fresh_input=1000), ts=(NOW - timedelta(hours=1)).isoformat())
+        tp = dict(rec('antigravity', 'claude-sonnet-5-5', 'anthropic', i=2, fresh_input=500), ts=(NOW - timedelta(hours=2)).isoformat())
+        rows = [
+            dict(harness='antigravity', account='gemini', plan_type=None, minutes=300, used_percent=40.0,
+                 resets_at='2026-12-01T12:00:00+00:00', observed_at='2026-12-01T11:00:00+00:00'),
+            dict(harness='antigravity', account='third_party', plan_type=None, minutes=300, used_percent=20.0,
+                 resets_at=(NOW + timedelta(hours=2)).isoformat(), observed_at=(NOW - timedelta(minutes=5)).isoformat()),
+        ]
+        windows, skipped = usage.scoped_windows([gem, tp], rows, pricing.load_prices(), '5h', NOW, lambda rs: [None] * len(rs))
+        self.assertEqual(skipped, [])
+        self.assertEqual([(w['meter']['harness'], w['bucket']) for w in windows], [
+            ('antigravity', 'gemini'),
+            ('antigravity', 'third_party'),
+        ])
+        self.assertEqual(windows[0]['totals']['total_tokens'], 1000)
+        self.assertEqual(windows[1]['totals']['total_tokens'], 500)
+        rendered = '\n'.join(usage._window_text(w, NOW, timezone.utc)[1] for w in windows)
+        self.assertIn('antigravity gemini 5h window', rendered)
+        self.assertIn('[stale reset ', rendered)
+        self.assertIn('antigravity third_party 5h window', rendered)
+
+    def test_antigravity_with_no_reading_or_activity_is_skipped(self):
+        windows, skipped = usage.scoped_windows([], [], pricing.load_prices(), '5h', NOW, lambda rs: [], harnesses=('antigravity',))
+        self.assertEqual(windows, [])
+        self.assertEqual(skipped, [dict(harness='antigravity', window='5h', reason='no reading or activity for this window')])
