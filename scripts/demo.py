@@ -711,7 +711,7 @@ def seed_cloud_store(cloud_dir, cloud_sessions):
         db.close()
 
 
-def build_home(home, seed):
+def build_home(home, seed, *, return_cloud=False):
     rng = random.Random(seed)
     w = {'claude': home / '.claude/projects', 'codex': home / '.codex/sessions', 'pi': home / '.pi/agent/sessions',
          'script': Script(seed)}
@@ -768,7 +768,7 @@ def build_home(home, seed):
     antigravity_sessions(home / '.gemini/antigravity', rng, w['script'])
     add_codex_quota(w)
     cloud_sessions = add_cloud_sessions(w, rng, w['script'])
-    return ids, cloud_sessions
+    return (ids, cloud_sessions) if return_cloud else ids
 
 
 def outcomes(path, agent_ids):
@@ -859,7 +859,7 @@ def main(argv=None):
         home, state = tmp / 'home', tmp / 'state'
         home.mkdir()
         (state / 'tokenatlas').mkdir(parents=True)
-        ids, cloud_sessions = build_home(home, args.seed)
+        ids, cloud_sessions = build_home(home, args.seed, return_cloud=True)
         seed_cloud_store(state / 'tokenatlas' / 'cloud', cloud_sessions)
         db, outc = state / 'tokenatlas' / 'history.sqlite3', state / 'tokenatlas' / 'outcomes.jsonl'
         outcomes(outc, ids)
