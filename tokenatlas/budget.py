@@ -703,8 +703,11 @@ def run(args, db, records_fn, table_fn, out, auto_fn=None, cap_fn=None):
         if args.json:
             result(dict(derived=public(derived), automatic=[dict(x, status=auto_status(derived, (x['harness'], x['minutes'], x['plan']), auto[(x['harness'], x['minutes'], x['plan'])])) for x in public(auto)], automatic_skipped=skipped, automatic_turns_over_100_percent=unfit, gap=found, readings=data['readings'], budgets=data['budgets'], keep_windows=args.keep, file=str(path), invalid_entries=bad))
         else:
+            focus_harness = getattr(args, 'harness', None) if getattr(args, 'used', None) else None
+            show_derived = {k: v for k, v in derived.items() if focus_harness is None or k[0] == focus_harness}
+            show_auto = {k: v for k, v in (auto or {}).items() if focus_harness is None or k[0] == focus_harness}
             stale = sum(_valid(x) and x.get('table') != table_id(table_fn()) for x in data['readings']) if table_fn else 0
-            out(render(data, derived, now, args.keep, auto, skipped, unfit) + (f'\nnote: {stale} reading{"s" * (stale != 1)} priced with another price table; `top` and the report reprice from the history' if stale else '')
+            out(render(data, show_derived, now, args.keep, show_auto, skipped if focus_harness is None else {}, unfit if focus_harness is None else 0) + (f'\nnote: {stale} reading{"s" * (stale != 1)} priced with another price table; `top` and the report reprice from the history' if stale else '')
                 + (f'\nwarning: {bad} malformed entr{"y" if bad == 1 else "ies"} in {path} ignored' if bad else '') + ('\n\n' + render_gap(found) if found else ''))
 
 

@@ -1001,14 +1001,22 @@ def _money(c, complete):
 def _price_note(g):
     """Short text for a model row's price status: free, local, unpriced n/N req, or nothing when fully priced."""
     status, n = g.get('price_status'), g['requests']
+    counts = g.get('price_status_counts') or {}
+    local_n = counts.get('local', 0)
+    missing_n = counts.get('missing', 0) if counts else g['unpriced_requests']
     if status == 'free':
         return 'free ($0 list price)'
     if status == 'local':
         return 'local model, no list price'
     if status == 'missing':
-        return f"unpriced {g['unpriced_requests']}/{n} req"
+        return f"unpriced {missing_n}/{n} req"
     if status == 'partial':
-        return f"unpriced {g['unpriced_requests']}/{n} req" if g['unpriced_requests'] else 'some token classes unpriced'
+        if missing_n:
+            suffix = f", {local_n} local" if local_n else ''
+            return f"unpriced {missing_n}/{n} req{suffix}"
+        if local_n:
+            return f"{local_n} local req (no list price)"
+        return 'some token classes unpriced'
     return ''
 
 
@@ -1114,10 +1122,13 @@ def render_text(result, tz=None):
                 seg = f"{title}: {_tok(b)} ({b['requests']:,} req, {_money(b.get('cost'), b.get('cost_complete'))})"
                 if b.get('latest_reset_at'):
                     rdt = _t(b['latest_reset_at'])
+                    span = timedelta(hours=5) if win == '5h' else timedelta(days=7)
                     if b.get('anchored_to_reset') and rdt <= now:
                         seg += f" [since reset {_local(b['latest_reset_at'], tz)}]"
-                    else:
+                    elif rdt >= now - span:
                         seg += f" [reset {_local(b['latest_reset_at'], tz)}]"
+                    else:
+                        seg += f" [stale reset {_local(b['latest_reset_at'], tz)}]"
                 parts.append(seg)
             if parts:
                 ag_lines.append(f"  {win:<3} " + ' · '.join(parts))

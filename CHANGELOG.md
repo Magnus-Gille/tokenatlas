@@ -6,6 +6,14 @@ All notable changes to this project are documented in this file. The project fol
 
 ### Fixed
 
+- `tokenatlas usage` no longer labels local-provider requests (such as `homebox` `qwen4-35b-a3b`) as `unpriced` in harness/model summaries; they now report `N local req (no list price)` (TOKEN-298).
+- `tokenatlas usage` marks Antigravity bucket reset timestamps older than the bucket window as `[stale reset ...]` instead of presenting them as current resets (TOKEN-297).
+- `tokenatlas quota show --used --harness <h>` filters the displayed budgets to the requested harness so unrelated Claude auto-budget noise is hidden when inspecting Codex (TOKEN-296).
+
+### Documentation
+
+- Document the ChatGPT unified meter / Analytics external boundary in `docs/cloud-sessions.md` (TOKEN-299).
+
 - `tokenatlas schedule` on macOS now waits for asynchronous `launchctl bootout` to finish (polling `launchctl print` for up to ~30 s) and retries `launchctl bootstrap` with exponential backoff (both on install and on rollback), warns when stopping a running `collect` (restarted by `RunAtLoad`), and includes a recovery hint on final failure (TOKEN-291).
 - `cloud-ingest` now accepts percent-encoded `Bearer%20` (and case-insensitive `bearer`) in the `Authorization` header because Claude Code's OTel exporter sends `OTEL_EXPORTER_OTLP_HEADERS` without percent-decoding; strict token validation is unchanged (TOKEN-290).
 - `tokenatlas schedule` now preserves `TOKENATLAS_CLOUD_URL`, `TOKENATLAS_CLOUD_PULL_URL` (`https://` or loopback `http://`), and `TOKENATLAS_CLOUD_READ_TOKEN` (printable ASCII without spaces) in LaunchAgent, systemd, Task Scheduler, and cron environments instead of dropping them via the `is_absolute()` path filter; invalid cloud values warn on stderr and tokens are redacted in `--dry-run` and `--status` output (TOKEN-289).

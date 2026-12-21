@@ -663,3 +663,30 @@ class StaleMeterPruningTests(unittest.TestCase):
         text = usage.render_text(out, timezone.utc)
         self.assertIn('1 older expired scope hidden', text)
         self.assertNotIn('legacy', text)
+
+
+class BenchmarkP2FixTests(unittest.TestCase):
+    def test_price_note_separates_local_models_from_unpriced(self):
+        note = usage._price_note({
+            'price_status': 'partial',
+            'requests': 2929,
+            'unpriced_requests': 2031,
+            'price_status_counts': {'priced': 898, 'local': 2031, 'missing': 0},
+        })
+        self.assertEqual(note, '2031 local req (no list price)')
+        self.assertNotIn('unpriced', note)
+
+        mixed = usage._price_note({
+            'price_status': 'partial',
+            'requests': 100,
+            'unpriced_requests': 50,
+            'price_status_counts': {'priced': 50, 'local': 40, 'missing': 10},
+        })
+        self.assertEqual(mixed, 'unpriced 10/100 req, 40 local')
+
+    def test_antigravity_stale_reset_labeled_stale_in_text(self):
+        out = usage.build([rec('antigravity', 'gemini-4-hydrogen', 'google', i=1, fresh_input=100)], pricing.load_prices(), now=NOW)
+        out['antigravity_buckets']['5h']['gemini']['latest_reset_at'] = '2026-12-01T12:00:00+00:00'
+        out['antigravity_buckets']['5h']['gemini']['anchored_to_reset'] = False
+        text = usage.render_text(out, timezone.utc)
+        self.assertIn('[stale reset ', text)
