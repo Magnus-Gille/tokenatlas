@@ -2275,6 +2275,81 @@ class AntigravityReviewRound2Tests(unittest.TestCase):
         self.assertEqual(q_ind_wk["reached"], "weekly")
         self.assertEqual(q_ind_wk["windows"][0]["minutes"], 10080)
 
+    def test_antigravity_buckets_post_reset_and_future_reset_window_math(self):
+        from tokenatlas import pricing, usage
+
+        table = pricing.load_prices()
+        now = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+
+        def ag_rec(i, ts, provider="google", model="gemini-4-neon", fresh_input=1000, output=100):
+            return dict(
+                id=f"ag-{i}", ts=ts, harness="antigravity", provider=provider, model=model,
+                project_id="/work/p", project_label="p", session="s1", parent_session=None,
+                turn_id=f"t{i}", turn_confidence="observed", effort="medium", thread_kind="main",
+                agent="a", origin="antigravity-app",
+                tokens=dict(fresh_input=fresh_input, cache_read=0, cache_write=0, output=output, reasoning=0),
+                complete=True, id_synthetic=False, warnings=[], raw_usage={}, machine="m",
+            )
+
+        def ag_reset(i, ts, resets_at, limit_id="gemini", reached="weekly", minutes=10080):
+            return dict(
+                id=f"ev-{i}", ts=ts, harness="antigravity", provider="google" if limit_id == "gemini" else "anthropic",
+                model="gemini-4-neon" if limit_id == "gemini" else "claude-sonnet-5-5",
+                quota=dict(status="rejected", limit_id=limit_id, reached=reached, resets_at=resets_at,
+                           windows=[dict(minutes=minutes, used_percent=100.0, resets_at=resets_at)]),
+            )
+
+        # Case 1: past reset inside last 7d -> lo = latest_reset_at (excludes pre-reset traffic)
+        recs = [
+            ag_rec(1, "2026-12-15T10:00:00+00:00", fresh_input=9000),  # before reset on Dec 18
+            ag_rec(2, "2026-12-19T10:00:00+00:00", fresh_input=1500),  # after reset on Dec 18
+            # Third-party: future 5h reset at 16:30 (NOW=12:00) -> rolling trailing lo = 07:00
+            ag_rec(3, "2026-12-20T06:00:00+00:00", provider="anthropic", model="claude-sonnet-5-5", fresh_input=5000),
+            ag_rec(4, "2026-12-20T10:00:00+00:00", provider="anthropic", model="claude-sonnet-5-5", fresh_input=700),
+        ]
+        events = [
+            ag_reset(1, "2026-12-17T10:00:00+00:00", "2026-12-18T12:00:00+00:00", limit_id="gemini", reached="weekly", minutes=10080),
+            ag_reset(2, "2026-12-20T11:30:00+00:00", "2026-12-20T16:30:00+00:00", limit_id="third_party", reached="five_hour", minutes=300),
+        ]
+        ag = usage.antigravity_buckets(recs, table, now=now, quota_events=events)
+        g7 = ag["7d"]["gemini"]
+        self.assertEqual(g7["requests"], 1)
+        self.assertEqual(g7["total_tokens"], 1600)
+        self.assertTrue(g7["anchored_to_reset"])
+        self.assertEqual(g7["window_start"], "2026-12-18T12:00:00+00:00")
+
+        # Future reset 16:30 at NOW=12:00 uses rolling now - 5h (includes 10:00 request, excludes 06:00)
+        tp5 = ag["5h"]["third_party"]
+        self.assertEqual(tp5["requests"], 1)
+        self.assertEqual(tp5["total_tokens"], 800)
+        self.assertFalse(tp5["anchored_to_reset"])
+        self.assertEqual(tp5["window_start"], "2026-12-20T07:00:00+00:00")
+
+        # Far-future reset (> now + 5h) still uses trailing now - 5h, never lo > now
+        far_ev = [ag_reset(4, "2026-12-20T11:50:00+00:00", "2026-12-21T02:00:00+00:00", limit_id="third_party", reached="five_hour", minutes=300)]
+        ag_far = usage.antigravity_buckets(recs, table, now=now, quota_events=far_ev)
+        self.assertFalse(ag_far["5h"]["third_party"]["anchored_to_reset"])
+        self.assertEqual(ag_far["5h"]["third_party"]["window_start"], "2026-12-20T07:00:00+00:00")
+        self.assertEqual(ag_far["5h"]["third_party"]["requests"], 1)
+
+        # Bucket without reset falls back to trailing rolling window (anchored_to_reset=False)
+        g5 = ag["5h"]["gemini"]
+        self.assertFalse(g5["anchored_to_reset"])
+        self.assertEqual(g5["window_start"], "2026-12-20T07:00:00+00:00")
+
+        # Past reset older than span falls back to now - span
+        old_ev = [ag_reset(3, "2026-12-01T10:00:00+00:00", "2026-12-02T10:00:00+00:00", limit_id="gemini", reached="weekly", minutes=10080)]
+        ag_old = usage.antigravity_buckets(recs[:2], table, now=now, quota_events=old_ev)
+        self.assertFalse(ag_old["7d"]["gemini"]["anchored_to_reset"])
+        self.assertEqual(ag_old["7d"]["gemini"]["window_start"], "2026-12-13T12:00:00+00:00")
+        self.assertEqual(ag_old["7d"]["gemini"]["requests"], 2)
+
+        # Text rendering distinguishes post-reset vs active future reset
+        built = usage.build(recs, table, now=now, quota_events=events)
+        text = usage.render_text(built, tz=timezone.utc)
+        self.assertIn("[since reset ", text)
+        self.assertIn("[reset ", text)
+
 
 if __name__ == "__main__":
     unittest.main()
