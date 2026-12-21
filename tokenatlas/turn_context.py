@@ -561,10 +561,12 @@ def _claude(sources: object, session: str, turn_id: str) -> dict | None:
         end = next((i for i in range(begin + 1, len(rows))
                     if _is_genuine_user_row(rows[i]) and not rows[i].get("isSidechain")), len(rows))
         head = rows[begin]
-        titles = [r.get("customTitle") for r in rows if r.get("type") == "custom-title"]
-        generated = [r.get("aiTitle") for r in rows if r.get("type") == "ai-title"]  # Claude Code's own generated title (TOKEN-227)
-        raw["title"], raw["title_source"] = (titles[-1], "custom-title") if titles and titles[-1] else (
-            (generated[-1], "ai-title") if generated and isinstance(generated[-1], str) and generated[-1] else (None, None))
+        titles = [r.get("customTitle") for r in rows if r.get("type") == "custom-title"
+                  and isinstance(r.get("customTitle"), str) and r["customTitle"].strip()]
+        generated = [r.get("aiTitle") for r in rows if r.get("type") == "ai-title"
+                     and isinstance(r.get("aiTitle"), str) and r["aiTitle"].strip()]  # Claude Code's own generated title (TOKEN-227)
+        raw["title"], raw["title_source"] = (titles[-1], "custom-title") if titles else (
+            (generated[-1], "ai-title") if generated else (None, None))
         body = [r for r in rows[begin + 1:end] if not r.get("isSidechain")]
         message = _mapping(head.get("message"))
         raw["inputs"] = [_strip_claude_wrappers(_blocks_text(message.get("content", head.get("content"))))]
@@ -1463,6 +1465,160 @@ def _finish(raw: dict, limit: int, start: object, end: object) -> dict:
     out["outcomes"]["prs"] = _prs(raw["cmds"], raw["final"])
     out["outcomes"]["commits"] = git_commits(cwd, raw["start"] or start, raw["end"] or end)
     return out
+
+
+def _session_title_claude(sources: object, limit: int) -> tuple[str | None, str | None]:
+    fallback_prompt: str | None = None
+    for path in _first_file(sources):
+        rows = _rows(path)
+        titles = [r.get("customTitle") for r in rows if r.get("type") == "custom-title"
+                  and isinstance(r.get("customTitle"), str) and r["customTitle"].strip()]
+        if titles:
+            got = sanitize(titles[-1], limit)
+            if got:
+                return got, "custom-title"
+        generated = [r.get("aiTitle") for r in rows if r.get("type") == "ai-title"
+                     and isinstance(r.get("aiTitle"), str) and r["aiTitle"].strip()]
+        if generated:
+            got = sanitize(generated[-1], limit)
+            if got:
+                return got, "ai-title"
+        if fallback_prompt is None:
+            for row in rows:
+                if row.get("isSidechain") or not _is_genuine_user_row(row):
+                    continue
+                message = _mapping(row.get("message"))
+                text = _strip_claude_wrappers(_blocks_text(message.get("content", row.get("content"))))
+                got = sanitize(text, limit)
+                if got:
+                    fallback_prompt = got
+                    break
+    return (fallback_prompt, "first_prompt") if fallback_prompt else (None, None)
+
+
+def _session_title_codex(sources: object, session: str, index: Path, limit: int) -> tuple[str | None, str | None]:
+    title = sanitize(_codex_title(index, session), limit)
+    if title:
+        return title, "thread_name"
+    for path in _first_file(sources):
+        for row in _rows(path):
+            payload = _mapping(row.get("payload"))
+            row_type, event_type = row.get("type"), payload.get("type")
+            if row_type == "session_meta":
+                continue
+            if _codex_genuine(row_type, event_type, payload):
+                got = sanitize(_codex_prompt(_codex_text(row, payload)), limit)
+                if got:
+                    return got, "first_prompt"
+    return None, None
+
+
+def _session_title_opencode(sources: object, session: str, limit: int) -> tuple[str | None, str | None]:
+    for path in _first_file(sources, parent_only=False):
+        try:
+            with _open_sqlite_readonly(path) as db:
+                db.row_factory = sqlite3.Row
+                ses = db.execute("SELECT title FROM session WHERE id=?", (session,)).fetchone()
+                if ses is not None and isinstance(ses["title"], str) and ses["title"].strip():
+                    got = sanitize(ses["title"], limit)
+                    if got:
+                        return got, "session.title"
+                msgs = db.execute("SELECT id, data FROM message WHERE session_id=? ORDER BY time_created, id", (session,)).fetchall()
+                for m in msgs:
+                    try:
+                        data = _load(m["data"])
+                    except ValueError:
+                        continue
+                    if data.get("role") != "user":
+                        continue
+                    parts = db.execute("SELECT data FROM part WHERE message_id=? AND session_id=? ORDER BY time_created, id",
+                                       (m["id"], session)).fetchall()
+                    texts = []
+                    for p in parts:
+                        try:
+                            pdata = _load(p["data"])
+                        except ValueError:
+                            continue
+                        if pdata.get("type") == "text" and isinstance(pdata.get("text"), str) and not pdata.get("synthetic"):
+                            texts.append(pdata["text"])
+                    got = sanitize("\n".join(texts), limit)
+                    if got:
+                        return got, "first_prompt"
+        except (sqlite3.Error, OSError):
+            continue
+    return None, None
+
+
+def _session_title_pi(sources: object, limit: int) -> tuple[str | None, str | None]:
+    for path in _first_file(sources):
+        rows = _rows(path)
+        names = [r.get("name") for r in rows if r.get("type") == "session_info"
+                 and isinstance(r.get("name"), str) and r["name"].strip()]
+        if names:
+            got = sanitize(names[-1], limit)
+            if got:
+                return got, "session_info"
+        for row in rows:
+            if row.get("type", "message") == "message" and _mapping(row.get("message")).get("role") == "user":
+                got = sanitize(_blocks_text(_mapping(row.get("message")).get("content")), limit)
+                if got:
+                    return got, "first_prompt"
+    return None, None
+
+
+def _session_title_antigravity(sources: object, session: str, limit: int) -> tuple[str | None, str | None]:
+    db_path: Path | None = None
+    transcript_path: Path | None = None
+    for path in _first_file(sources):
+        if path.suffix == ".db" and path.name != "conversation_summaries.db":
+            cid, _ = _ag_db_identity(path)
+            if cid == session:
+                db_path = db_path or path
+        elif path.name in ("transcript.jsonl", "transcript_full.jsonl"):
+            cid = _ag_transcript_cid(path)
+            if cid == session or cid is None:
+                transcript_path = transcript_path or path
+    if transcript_path is None and db_path is not None:
+        transcript_path = _antigravity_transcript_for(db_path, session)
+    if db_path is None and transcript_path is None:
+        return None, None
+    app_dir = _antigravity_app_dir(db_path or transcript_path)
+    summaries = _antigravity_root_metadata(app_dir)
+    summary = summaries.get(session) or (summaries.get(db_path.stem) if db_path else None) or {}
+    if summary.get("title"):
+        got = sanitize(summary["title"], limit)
+        if got:
+            return got, "summary"
+    if transcript_path is not None:
+        for row in _rows(transcript_path):
+            if _ag_is_user_row(row):
+                got = sanitize(_strip_antigravity_wrappers(_ag_user_content(row)), limit)
+                if got:
+                    return got, "first_prompt"
+    return None, None
+
+
+def session_title(harness: str, sources: object, session: object, limit: int = 200,
+                  codex_index: str | Path | None = None) -> tuple[str | None, str | None]:
+    """Best-effort sanitized `(title, title_source)` for a root session from local logs only.
+    Order: explicit title (`custom-title` / `ai-title` / `thread_name` / `session.title` / `session_info` / `summary`)
+    then sanitized first genuine user prompt (`first_prompt`). Never raises and never writes."""
+    try:
+        if not isinstance(session, str) or not session:
+            return None, None
+        if harness == "claude":
+            return _session_title_claude(sources, limit)
+        if harness == "codex":
+            return _session_title_codex(sources, session, Path(codex_index) if codex_index else codex_session_index(), limit)
+        if harness == "opencode":
+            return _session_title_opencode(sources, session, limit)
+        if harness == "pi":
+            return _session_title_pi(sources, limit)
+        if harness == "antigravity":
+            return _session_title_antigravity(sources, session, limit)
+    except _ERRORS:
+        return None, None
+    return None, None
 
 
 def turn_context(harness: str, sources: object, session: object, turn_id: object, start: object = None,

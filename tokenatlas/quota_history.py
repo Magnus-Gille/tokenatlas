@@ -15,6 +15,7 @@ from bisect import bisect_left, bisect_right
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from statistics import median
 
 from tokenatlas import harnesses, insights, plan_metadata, prompts, quota_status, usage_profiles
 from tokenatlas.terminal import terminal_safe
@@ -508,12 +509,82 @@ def build_window_history(
 
     five_hour_rows = [build_entry(end_dt, slot) for end_dt, slot in kept_five]
     weekly_rows = [build_entry(end_dt, slot) for end_dt, slot in kept_week]
+    _annotate_unlogged_gaps(five_hour_rows)
+    _annotate_unlogged_gaps(weekly_rows)
 
     notes = [
         'Window percentages come from provider readings and limit rejections; token and USD breakdowns count only requests TokenAtlas observed locally during each window.',
         'Costs are API-equivalent list prices, not subscription charges; "≥" marks lower bounds where requests lack a price or complete counters.',
     ]
     return dict(five_hour=five_hour_rows, weekly=weekly_rows, notes=notes)
+
+
+def _annotate_unlogged_gaps(rows):
+    """Flag rejected_hit windows whose locally logged cost is below 25% of the median full-window cost
+    for the same (harness, minutes, plan_type) (or (harness, minutes) when plan_type is None),
+    given >= 2 full windows with positive cost."""
+    def _gap_key(w):
+        plan = w.get('plan_type')
+        return (w['harness'], w['minutes'], plan) if plan is not None else (w['harness'], w['minutes'])
+
+    full_costs: dict[tuple, list[float]] = {}
+    for w in rows:
+        is_full = w.get('status') == 'rejected_hit' or (
+            w.get('peak_used_percent') is not None and w['peak_used_percent'] >= 100
+        )
+        cost = w.get('cost')
+        if is_full and isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost > 0:
+            full_costs.setdefault(_gap_key(w), []).append(float(cost))
+    for w in rows:
+        if w.get('status') != 'rejected_hit':
+            continue
+        samples = full_costs.get(_gap_key(w), ())
+        if len(samples) < 2:
+            continue
+        med = float(median(samples))
+        cost = w.get('cost')
+        local_cost = float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else 0.0
+        if med > 0 and local_cost < 0.25 * med:
+            w['unlogged_usage_likely'] = True
+            w['coverage_note'] = (
+                f"Local logs show {_money(cost, w.get('cost_complete', True))} vs median "
+                f"${med:,.2f} across {len(samples)} full {w['window']} windows; most of the quota "
+                "was likely consumed on an unlogged surface (cloud/web/remote)."
+            )
+
+
+def enrich_titles(view, records, assigned=None, local=frozenset(), memo=None):
+    """Opt-in (`quota history --titles`): attach live-read thread titles to each window's top_threads.
+    Read-only from local logs in `local`; never persisted. Cloud/remote sessions stay None."""
+    from tokenatlas import provenance, turn_context
+    records_list = list(records or ())
+    assigned_list = prompts.assign_prompts(records_list) if assigned is None else list(assigned)
+    local_set = frozenset(local or ())
+    memo = {} if memo is None else memo
+    if 'session_sources' not in memo:
+        ss: dict[tuple[str, str], set[str]] = {}
+        for r, a in zip(records_list, assigned_list):
+            if a and a[3] == 'own' and not r.get('id_synthetic'):
+                locs = [x for x in provenance.local_sources(r.get('sources')) if x in local_set]
+                if locs:
+                    ss.setdefault((a[0], a[1]), set()).update(locs)
+        memo['session_sources'] = ss
+    ss = memo['session_sources']
+    with turn_context.reading_once():
+        for section in ('five_hour', 'weekly'):
+            for w in (view or {}).get(section) or ():
+                for t in w.get('top_threads') or ():
+                    key = (t.get('harness'), t.get('session'))
+                    sources = ss.get(key)
+                    if not sources:
+                        t['title'] = None
+                        t['title_source'] = None
+                        continue
+                    tkey = ('__session_title__', key[0], key[1], tuple(sorted(sources)))
+                    if tkey not in memo:
+                        memo[tkey] = turn_context.session_title(key[0], sorted(sources), key[1])
+                    t['title'], t['title_source'] = memo[tkey]
+    return view
 
 
 _PUBLIC_ACCOUNTS = frozenset(('gemini', 'third_party'))
@@ -541,6 +612,8 @@ def redact(view, *, shared=False, account_alias=None, plan_alias=None, project_a
         clean_threads = []
         for t in row.get('top_threads') or ():
             ct = dict(t)
+            ct.pop('title', None)
+            ct.pop('title_source', None)
             proj_key = ct.pop('project_id', None) or ct.get('project')
             ct['session'] = session_alias(ct['harness'], ct['session']) if session_alias is not None and ct.get('session') is not None else None
             ct['project'] = project_alias(proj_key) if project_alias is not None and proj_key is not None else None
@@ -628,6 +701,15 @@ def render_window_history_text(view, tz=None) -> list[str]:
                 if surf_bits:
                     detail.append('surfaces: ' + ', '.join(surf_bits[:4]))
                 lines.append('    ' + ' · '.join(detail))
+            if w.get('coverage_note'):
+                lines.append('    note: ' + terminal_safe(str(w['coverage_note'])))
+            titled = [
+                f"{terminal_safe(t['title'])[:48] + ('…' if len(t['title']) > 48 else '')} ({_compact(t['total_tokens'])})"
+                for t in (w.get('top_threads') or ())
+                if isinstance(t.get('title'), str) and t['title'].strip()
+            ]
+            if titled:
+                lines.append('    threads: ' + ' · '.join(titled))
         return lines
 
     out.extend(render_section('5-hour limits', five))

@@ -557,5 +557,52 @@ class InterruptedTurns(unittest.TestCase):
         self.assertIn(' · spans 3.0 days, includes 2 child requests from 2 subagents', render_top(res).splitlines()[1])
 
 
+class TopTitlesFlagTest(unittest.TestCase):
+    def test_top_titles_flag_reads_live_titles_without_storing(self):
+        import contextlib, io, tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from tokenatlas.__main__ import main
+        from tokenatlas.history import History
+        from tokenatlas import history as history_mod, prompt_store
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            db = base / 'history.sqlite3'
+            log = base / 'desktop.jsonl'
+            rows = [
+                {'type': 'user', 'uuid': 'u1', 'timestamp': '2026-11-01T10:00:00Z', 'sessionId': 's1', 'cwd': str(base),
+                 'message': {'role': 'user', 'content': 'Explain quota gap sk-abcdefghijklmnop'}},
+                {'type': 'assistant', 'uuid': 'a1', 'requestId': 'r1', 'timestamp': '2026-11-01T10:00:05Z', 'sessionId': 's1', 'cwd': str(base),
+                 'message': {'role': 'assistant', 'id': 'm1', 'model': 'claude-opus-4-5', 'stop_reason': 'end_turn',
+                             'usage': {'input_tokens': 1000, 'output_tokens': 200}, 'content': [{'type': 'text', 'text': 'done'}]}},
+            ]
+            log.write_text(''.join(json.dumps(r) + '\n' for r in rows))
+            with History(db) as h:
+                h.refresh('claude', base)
+            # Without --titles: no title field in JSON, no top-prompts.json written.
+            out_plain = io.StringIO()
+            with contextlib.redirect_stdout(out_plain):
+                rc = main(['--db', str(db), 'top', '--json'])
+            self.assertEqual(rc, 0)
+            p_plain = json.loads(out_plain.getvalue())['prompts'][0]
+            self.assertNotIn('title', p_plain)
+            self.assertFalse(prompt_store.store_path(db).exists())
+            # With --titles --json: live sanitized title returned, final omitted, still nothing stored.
+            out_json = io.StringIO()
+            with contextlib.redirect_stdout(out_json):
+                rc = main(['--db', str(db), 'top', '--titles', '--json'])
+            self.assertEqual(rc, 0)
+            p_titled = json.loads(out_json.getvalue())['prompts'][0]
+            self.assertEqual(p_titled['title'], 'Explain quota gap [redacted]')
+            self.assertNotIn('final', p_titled)
+            self.assertFalse(prompt_store.store_path(db).exists())
+            # Text output includes title line.
+            out_text = io.StringIO()
+            with contextlib.redirect_stdout(out_text):
+                rc = main(['--db', str(db), 'top', '--titles'])
+            self.assertEqual(rc, 0)
+            self.assertIn('Explain quota gap [redacted]', out_text.getvalue())
+
+
 if __name__ == '__main__':
     unittest.main()

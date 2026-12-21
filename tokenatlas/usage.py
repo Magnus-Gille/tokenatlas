@@ -260,7 +260,7 @@ def enrich_threads(view, records, assigned, local=frozenset(), max_turns=15, uni
     runs whether or not they succeeded, and commit subjects are the (at most five) subjects git showed during the turn. Outcomes cover each sampled turn whole, even where a window cuts it.
     `universe` = (records, assigned) of the whole history: a turn's parent log paths come from there, since the parent request may lie outside `records`' range.
     `memo` is shared between calls so a turn both tables sample is read once."""
-    from tokenatlas import prompt_store, provenance, turn_context
+    from tokenatlas import prompt_store, prompt_text, provenance, turn_context
     by_thread = {}
     for r, a in zip(records, assigned):
         if a and not r.get('id_synthetic'):
@@ -268,9 +268,14 @@ def enrich_threads(view, records, assigned, local=frozenset(), max_turns=15, uni
     memo = {} if memo is None else memo
     if 'sources' not in memo:
         memo['sources'] = {}
+        memo['session_sources'] = {}
         for r, a in zip(*(universe or (records, assigned))):
-            if a and a[2] and a[3] == 'own' and not r.get('id_synthetic'):
-                memo['sources'].setdefault((a[0], a[1], a[2]), set()).update(x for x in provenance.local_sources(r.get('sources')) if x in local)
+            if a and a[3] == 'own' and not r.get('id_synthetic'):
+                locs = [x for x in provenance.local_sources(r.get('sources')) if x in local]
+                if locs:
+                    memo['session_sources'].setdefault((a[0], a[1]), set()).update(locs)
+                    if a[2]:
+                        memo['sources'].setdefault((a[0], a[1], a[2]), set()).update(locs)
     with turn_context.reading_once():
         for row in (view or {}).get('rows', ()):
             if row['unassigned']:
@@ -283,7 +288,8 @@ def enrich_threads(view, records, assigned, local=frozenset(), max_turns=15, uni
                 t['tokens'] += sum((r.get('tokens') or {}).get(k) or 0 for k in KINDS)
                 t['first'], t['last'] = min(t['first'], r['ts']), max(t['last'], r['ts'])
             chosen = sorted(turns.items(), key=lambda kv: (-kv[1]['tokens'], kv[0]))[:max_turns]
-            title, refs, creates, subjects, edits, subagents, readable, edits_seen = None, set(), 0, set(), 0, 0, 0, 0
+            title, title_source, first_input = None, None, None
+            refs, creates, subjects, edits, subagents, readable, edits_seen = set(), 0, set(), 0, 0, 0, 0
             added = removed = 0
             lines_seen = lines_missing = False
             for turn_id, t in sorted(chosen, key=lambda kv: kv[1]['first']):
@@ -297,7 +303,13 @@ def enrich_threads(view, records, assigned, local=frozenset(), max_turns=15, uni
                 if prompt_store._blank(ctx):
                     continue  # deleted log, textless digest or unknown format: unreadable, not "did nothing"
                 readable += 1
-                title = title or ctx.get('title')
+                if not title and ctx.get('title'):
+                    title = ctx.get('title')
+                    title_source = ctx.get('title_source')
+                if not first_input:
+                    inp_first = (ctx.get('inputs') or {}).get('first')
+                    if isinstance(inp_first, str) and inp_first.strip():
+                        first_input = inp_first
                 prs = ctx['outcomes']['prs']
                 refs.update(x.lstrip('#') for x in prs if x != 'created')
                 creates += 'created' in prs  # turns where `gh pr create` ran; a turn counts once
@@ -313,7 +325,18 @@ def enrich_threads(view, records, assigned, local=frozenset(), max_turns=15, uni
                     lines_seen = True
                 if isinstance(act.get('subagents'), int):
                     subagents += act['subagents']
+            if not title:
+                sess_sources = memo.get('session_sources', {}).get((row['harness'], row['session']))
+                if sess_sources:
+                    tkey = ('__session_title__', row['harness'], row['session'], tuple(sorted(sess_sources)))
+                    if tkey not in memo:
+                        memo[tkey] = turn_context.session_title(row['harness'], sorted(sess_sources), row['session'])
+                    title, title_source = memo[tkey]
+                if not title and first_input:
+                    title = prompt_text.sanitize(first_input, 200)
+                    title_source = 'first_prompt' if title else None
             row['title'] = title
+            row['title_source'] = title_source
             row['context_turns'] = dict(read=readable, sampled=len(chosen), of=len(turns))
             row['made'] = None if not readable else dict(
                 pr_refs=sorted(refs, key=lambda x: (len(x), x)), pr_create_commands=creates, commit_subjects=len(subjects),
