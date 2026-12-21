@@ -1246,16 +1246,34 @@ def _made_text(g, indent):
 def _window_text(scoped, now, tz):
     m = scoped['meter']
     t = scoped['totals']
-    head = f"{m['harness']} {m['window']} window ({_local(scoped['window']['start'], tz)} to now{'' if m['harness'] == 'codex' else ', resets ' + _local(m['resets_at'], tz)})"
+    bucket = scoped.get('bucket') or (m.get('account') if m['harness'] == 'antigravity' else None)
+    who = f"{m['harness']} {bucket}" if bucket else m['harness']
+    if m['harness'] == 'codex':
+        tail = ''
+    elif m.get('resets_at') and m.get('state') == 'current':
+        tail = ', resets ' + _local(m['resets_at'], tz)
+    elif m.get('resets_at') and m['harness'] == 'antigravity':
+        span = timedelta(hours=5) if m['window'] == '5h' else timedelta(days=7)
+        rdt = _t(m['resets_at'])
+        if now - span < rdt <= now:
+            tail = ', since reset ' + _local(m['resets_at'], tz)
+        elif rdt > now:
+            tail = ', resets ' + _local(m['resets_at'], tz)
+        else:
+            tail = f" [stale reset {_local(m['resets_at'], tz)}]"
+    else:
+        tail = ''
+    head = f"{who} {m['window']} window ({_local(scoped['window']['start'], tz)} to now{tail})"
     out = ['', f"Inside the current {head}: {('' if t['tokens_complete'] else '≥') + compact(t['total_tokens'])} tokens, list price {_money(t['cost'], t['cost_complete'])}"]
     out.extend(_threads_text(scoped.get('threads'), tz, '  '))
     return out
 
 
-def scoped_windows(records, rows, table, window, now, assigned_of, memo=None, top_threads=10, harnesses=(), enrich=None):
+def scoped_windows(records, rows, table, window, now, assigned_of, memo=None, top_threads=10, harnesses=(), enrich=None, quota_events=()):
     """One section per harness with a meter for `window`: the requests of that harness inside the window. Claude's windows are anchored at
-    their reset (`[resets_at - length, now]`); Codex's are rolling (`[now - length, now]`, as limits._fill). Only a meter in state `current` scopes a
-    window; a harness (in `harnesses` or with a meter) without one, with an old or expired reading, or with several counters, is listed under
+    their reset (`[resets_at - length, now]`); Codex's are rolling (`[now - length, now]`, as limits._fill). For Antigravity, emit per-bucket
+    (`gemini`, `third_party`) window views when those buckets have a reset, meter, or activity. Only a meter in state `current` scopes a
+    Claude/Codex window; a harness (in `harnesses` or with a meter) without one, with an old or expired reading, or with several counters, is listed under
     `skipped` with the reason, never guessed."""
     out, skipped = [], []
     by_scope = {}
@@ -1263,8 +1281,42 @@ def scoped_windows(records, rows, table, window, now, assigned_of, memo=None, to
         if m['window'] == window:
             by_scope.setdefault(m['harness'], []).append(m)
     minutes = {v: k for k, v in WINDOW_LABEL.items()}[window]
-    for harness in sorted(set(by_scope) | {h for h in harnesses if h in ('claude', 'codex')}):
+    for harness in sorted(set(by_scope) | {h for h in harnesses if h in ('claude', 'codex', 'antigravity')}):
         ms = by_scope.get(harness, [])
+        if harness == 'antigravity':
+            ag_b = antigravity_buckets(records, table, now=now, quota_events=quota_events, memo=memo)
+            wb = (ag_b or {}).get(window) or {}
+            emitted = False
+            for bucket in ('gemini', 'third_party'):
+                bm = [m for m in ms if m.get('account') == bucket]
+                m = max(bm, key=lambda x: _t(x['observed_at']) if x.get('observed_at') else datetime.min.replace(tzinfo=timezone.utc)) if bm else None
+                b = wb.get(bucket) or {}
+                if not b.get('requests') and not b.get('latest_reset_at') and m is None:
+                    continue
+                if b.get('anchored_to_reset') and b.get('window_start'):
+                    start = _t(b['window_start'])
+                elif m and m.get('state') == 'current' and m.get('resets_at'):
+                    start = _t(m['resets_at']) - timedelta(minutes=minutes)
+                else:
+                    start = now - timedelta(minutes=minutes)
+                chosen = [r for r in records if not r.get('id_synthetic') and r['harness'] == 'antigravity' and _ag_bucket_of_record(r) == bucket and start <= _t(r['ts']) <= now]
+                built = build(chosen, table, [], start, None, now, memo, assigned_of(chosen), top_threads)
+                if m is not None:
+                    built['meter'] = dict(m, account=bucket)
+                else:
+                    built['meter'] = dict(
+                        harness='antigravity', account=bucket, plan_type=None, minutes=minutes, window=window,
+                        used_percent=None, last_used_percent=None, remaining_percent=None,
+                        resets_at=b.get('latest_reset_at'), observed_at=None, state='unknown',
+                    )
+                built['bucket'] = bucket
+                if enrich is not None:
+                    enrich(built['threads'], chosen)
+                out.append(built)
+                emitted = True
+            if not emitted:
+                skipped.append(dict(harness=harness, window=window, reason='no reading or activity for this window'))
+            continue
         if not ms:
             skipped.append(dict(harness=harness, window=window, reason='no reading for this window'))
             continue

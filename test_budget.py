@@ -1163,5 +1163,138 @@ class AutoBudgetCacheTests(unittest.TestCase):
                 self.assertIsNone(budget.load_auto_cache(link, key))
 
 
+class CodexVendorMeterAndBreakdownTests(unittest.TestCase):
+    def test_codex_gap_without_budget_uses_vendor_meter_and_shows_gap_pp(self):
+        reading = dict(harness='codex', minutes=10080, used=0.64, cost_usd=12.5,
+                       unpriced_requests=0, excluded_requests=0, approximate=False, plan='team')
+        vm = dict(used_percent=61.0, resets_at='2026-10-10T12:00:00+00:00',
+                  observed_at='2026-10-03T11:50:00+00:00', state='current', plan_type='team')
+        g = budget.gap(reading, {}, {}, vendor_meter=vm)
+        self.assertIsNone(g['budget_usd'])
+        self.assertEqual(g['vendor_meter'], {
+            'used_percent': 61.0,
+            'resets_at': '2026-10-10T12:00:00+00:00',
+            'observed_at': '2026-10-03T11:50:00+00:00',
+            'state': 'current',
+            'plan_type': 'team',
+            'gap_pp': 3.0,
+        })
+        text = budget.render_gap(g)
+        self.assertIn('latest vendor meter in logs: 61% used', text)
+        self.assertIn('UI shows 64% (gap +3 pp, e.g. ChatGPT web or other devices)', text)
+        self.assertNotIn('no budget to compare with yet', text)
+
+    def test_render_gap_surfaces_last_known_state_and_observed_at(self):
+        reading = dict(harness='codex', minutes=10080, used=0.64, cost_usd=12.5,
+                       unpriced_requests=0, excluded_requests=0, approximate=False, plan='team')
+        vm = dict(used_percent=61.0, resets_at='2026-10-10T12:00:00+00:00',
+                  observed_at='2026-10-03T10:00:00+00:00', state='last_known', plan_type='team')
+        g = budget.gap(reading, {}, {}, vendor_meter=vm)
+        text = budget.render_gap(g)
+        self.assertIn('last known', text)
+        self.assertIn('observed 2026-10-03T10:00:00+00:00', text)
+        self.assertIn('UI shows 64% (gap +3 pp', text)
+
+    def test_latest_vendor_meter_filters_and_handles_awaiting(self):
+        rows = [
+            dict(harness='codex', account=None, plan_type='team', minutes=10080, used_percent=50.0,
+                 resets_at='2026-10-10T12:00:00+00:00', observed_at='2026-10-03T10:00:00+00:00'),
+            dict(harness='codex', account=None, plan_type='team', minutes=10080, used_percent=61.0,
+                 resets_at='2026-10-10T12:00:00+00:00', observed_at='2026-10-03T11:50:00+00:00'),
+            dict(harness='codex', account=None, plan_type='plus', minutes=10080, used_percent=10.0,
+                 resets_at='2026-10-10T12:00:00+00:00', observed_at='2026-10-03T11:55:00+00:00'),
+            dict(harness='codex', account=None, plan_type='expired', minutes=10080, used_percent=99.0,
+                 resets_at='2026-10-01T00:00:00+00:00', observed_at='2026-09-30T12:00:00+00:00'),
+            dict(harness='antigravity', account='gemini', plan_type=None, minutes=300, used_percent=25.0,
+                 resets_at='2026-10-03T16:00:00+00:00', observed_at='2026-10-03T11:50:00+00:00'),
+            dict(harness='antigravity', account='third_party', plan_type=None, minutes=300, used_percent=75.0,
+                 resets_at='2026-10-03T16:00:00+00:00', observed_at='2026-10-03T11:55:00+00:00'),
+        ]
+        got = budget.latest_vendor_meter(rows, 'codex', 10080, plan='team', now=NOW)
+        self.assertEqual((got['used_percent'], got['state'], got['plan_type']), (61.0, 'current', 'team'))
+        exp = budget.latest_vendor_meter(rows, 'codex', 10080, plan='expired', now=NOW)
+        self.assertEqual((exp['used_percent'], exp['state']), (None, 'awaiting'))
+        # Antigravity without bucket must return None instead of mixing buckets
+        self.assertIsNone(budget.latest_vendor_meter(rows, 'antigravity', 300, bucket=None, now=NOW))
+        ag_gem = budget.latest_vendor_meter(rows, 'antigravity', 300, bucket='gemini', now=NOW)
+        self.assertEqual(ag_gem['used_percent'], 25.0)
+
+    def test_compare_reports_unpriced_models_and_unknown_plan_breakdown(self):
+        known = rec('k1', NOW - timedelta(hours=1), harness='codex', plan='team')
+        unpriced = dict(rec('u1', NOW - timedelta(hours=2), harness='codex', plan='team'), model='gpt-unpriced-x')
+        no_plan = dict(rec('n1', NOW - timedelta(hours=3), harness='codex', plan=None), model='gpt-mystery', quota=None)
+        no_plan2 = dict(rec('n2', NOW - timedelta(hours=4), harness='codex', plan=None), model='gpt-mystery', quota=None)
+        r = budget.make_reading([known, unpriced, no_plan, no_plan2], TABLE, 'codex', '7d', '40%', at=NOW.isoformat(), now=NOW, compare=True)
+        self.assertEqual(r['unpriced_requests'], 1)
+        self.assertEqual(r['unpriced_models'], {'gpt-unpriced-x': 1})
+        self.assertEqual(r['excluded_requests'], 2)
+        self.assertEqual(r['excluded_summary'], {'unknown_plan': 2, 'models': {'gpt-mystery': 2}})
+        g = budget.gap(r, {}, {})
+        text = budget.render_gap(g)
+        self.assertIn('unpriced by model: gpt-unpriced-x (1)', text)
+        self.assertIn('unknown plan by model: gpt-mystery (2)', text)
+
+
+class AntigravityQuotaCompareTests(unittest.TestCase):
+    def _ag_rec(self, id, when, provider, model, out=1_000_000):
+        return dict(id=id, ts=when.isoformat(), harness='antigravity', provider=provider, machine='m',
+                    session='ag1', turn_id=id, thread_kind='main', agent='main', model=model,
+                    complete=True, id_synthetic=False, effort=None, origin=None,
+                    turn_confidence='observed', parent_session=None, project_id=None, project_label=None,
+                    cwd=None, warnings=[], sources=[], raw_usage={}, tariff=None, quota=None,
+                    tokens=dict(fresh_input=0, cache_read=0, cache_write=0, output=out, reasoning=0))
+
+    def test_bucket_filtering_and_validation(self):
+        gem = self._ag_rec('g1', NOW - timedelta(hours=1), 'google', 'gemini-4-hydrogen')
+        tp = self._ag_rec('t1', NOW - timedelta(hours=1), 'anthropic', MODEL)
+        old_gem = self._ag_rec('g0', NOW - timedelta(hours=10), 'google', 'gemini-4-hydrogen')
+        rg = budget.make_reading([gem, tp, old_gem], TABLE, 'antigravity', '5h', '30%', at=NOW.isoformat(), now=NOW, compare=True, bucket='gemini')
+        rt = budget.make_reading([gem, tp, old_gem], TABLE, 'antigravity', '5h', '50%', at=NOW.isoformat(), now=NOW, compare=True, bucket='third_party')
+        self.assertEqual((rg['bucket'], rg['approximate']), ('gemini', True))
+        self.assertAlmostEqual(rg['cost_usd'], prompts._cost(gem, TABLE))
+        self.assertAlmostEqual(rt['cost_usd'], prompts._cost(tp, TABLE))
+        # Anchored with --resets
+        ra = budget.make_reading([gem, old_gem], TABLE, 'antigravity', '5h', '30%',
+                                 resets=(NOW + timedelta(hours=2)).isoformat(), at=NOW.isoformat(), now=NOW, compare=True, bucket='gemini')
+        self.assertFalse(ra['approximate'])
+        # Validation
+        with self.assertRaisesRegex(ValueError, '--bucket is only valid with --harness antigravity'):
+            budget.make_reading([gem], TABLE, 'codex', '5h', '30%', at=NOW.isoformat(), now=NOW, compare=True, bucket='gemini')
+        with self.assertRaisesRegex(ValueError, 'must be one of'):
+            budget.make_reading([gem], TABLE, 'antigravity', '5h', '30%', at=NOW.isoformat(), now=NOW, compare=True, bucket='other')
+        with self.assertRaisesRegex(ValueError, 'must be one of'):
+            budget.make_reading([gem], TABLE, 'antigravity', '5h', '30%', at=NOW.isoformat(), now=NOW, compare=False, bucket='gemini')
+
+    def test_cli_quota_show_used_antigravity_bucket_read_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / 'history.sqlite3'
+            gem = self._ag_rec('g1', NOW - timedelta(hours=1), 'google', 'gemini-4-hydrogen')
+            tp = self._ag_rec('t1', NOW - timedelta(hours=1), 'anthropic', MODEL)
+            with History(db) as h:
+                h._insert(h.connection, _encode(gem))
+                h._insert(h.connection, _encode(tp))
+                h.connection.commit()
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+                code = main(['--db', str(db), 'quota', 'show', '--used', '35%', '--harness', 'antigravity',
+                             '--bucket', 'gemini', '--window', '5h', '--at', NOW.isoformat(), '--json'])
+            self.assertEqual(code, 0)
+            data = json.loads(buf.getvalue())
+            self.assertEqual(data['gap']['harness'], 'antigravity')
+            self.assertEqual(data['gap']['bucket'], 'gemini')
+            self.assertAlmostEqual(data['gap']['cost_seen_usd'], prompts._cost(gem, TABLE))
+            self.assertFalse(budget.path_for(db).exists())
+
+    def test_calibrate_set_forget_reject_antigravity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / budget.FILE
+            with self.assertRaisesRegex(ValueError, 'must be one of'):
+                budget.make_reading([], TABLE, 'antigravity', '5h', '30%', at=NOW.isoformat(), now=NOW, compare=False)
+            with self.assertRaisesRegex(ValueError, 'must be one of'):
+                budget.set_budget(path, 'antigravity', '5h', 50.0, NOW)
+            with self.assertRaisesRegex(ValueError, 'must be one of'):
+                budget.forget(path, 'antigravity', '5h')
+
+
 if __name__ == '__main__':
     unittest.main()
