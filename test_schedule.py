@@ -351,6 +351,98 @@ class ScheduleTest(unittest.TestCase):
         self.assertEqual(result["schedules"][0]["enabled"], "disabled")
         self.assertEqual(result["schedules"][0]["active"], "inactive")
 
+    def test_cloud_env_preserved_for_valid_urls_and_tokens_across_backends(self):
+        import plistlib
+        import stat
+        url = "https://tokenatlas-ingest.example.workers.dev/v1/events"
+        ingest_url = "https://tokenatlas-ingest.example.workers.dev/v1/ingest"
+        token = "tka_read_abc123_XYZ_secret_value"
+        env = {
+            "TOKENATLAS_CLOUD_URL": ingest_url,
+            "TOKENATLAS_CLOUD_PULL_URL": url,
+            "TOKENATLAS_CLOUD_READ_TOKEN": token,
+            "CODEX_HOME": "relative/path",  # must still be dropped
+        }
+        with patch.dict(os.environ, env, clear=False), patch.object(schedule, "_executable", return_value=[str(self.root / "bin" / "tokenatlas")]):
+            plist_bytes = schedule._plist(1800, [], self.root / "log")
+            doc = plistlib.loads(plist_bytes)
+            self.assertEqual(doc["EnvironmentVariables"]["TOKENATLAS_CLOUD_URL"], ingest_url)
+            self.assertEqual(doc["EnvironmentVariables"]["TOKENATLAS_CLOUD_PULL_URL"], url)
+            self.assertEqual(doc["EnvironmentVariables"]["TOKENATLAS_CLOUD_READ_TOKEN"], token)
+            self.assertNotIn("CODEX_HOME", doc["EnvironmentVariables"])
+
+            service, _ = schedule._units(1800, [], self.root / "log")
+            self.assertIn(f"TOKENATLAS_CLOUD_PULL_URL={url}", service)
+            self.assertIn(f"TOKENATLAS_CLOUD_READ_TOKEN={token}", service)
+
+            script = schedule._windows_script([], self.root / "log")
+            self.assertIn(url, script)
+            self.assertIn(token, script)
+
+            # Dry-run redacts the token on launchd, systemd, schtasks, and cron
+            dry_mac = schedule._install(1800, [], "launchd", "darwin", True)
+            self.assertNotIn(token, dry_mac["content"])
+            self.assertIn("tka_read_<redacted>", dry_mac["content"])
+
+            with patch.object(schedule, "_check_systemd_paths"):
+                dry_sys = schedule._install(1800, [], "systemd", "linux", True)
+            service_path = str(schedule._systemd_paths()[0])
+            self.assertNotIn(token, dry_sys["content"][service_path])
+            self.assertIn("tka_read_<redacted>", dry_sys["content"][service_path])
+
+            with patch.object(schedule, "_task_state", return_value="absent"):
+                dry_win = schedule._install(1800, [], "schtasks", "windows", True)
+            self.assertNotIn(token, dry_win["content"])
+            self.assertIn("tka_read_<redacted>", dry_win["content"])
+
+            cron_line = schedule._cron_line(1800, [], self.home / "log")
+            with patch.object(schedule, "_crontab", return_value=(cron_line + "\n", True)), patch.object(schedule, "_run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+                dry_cron = schedule._cron_install(1800, [], self.home / "log", True)
+                cron_status = schedule.status("linux")
+            self.assertNotIn(token, dry_cron["entry"])
+            self.assertNotIn(token, dry_cron["stdin"])
+            self.assertIn("tka_read_<redacted>", dry_cron["entry"])
+            self.assertNotIn(token, cron_status["schedules"][0]["entry"])
+            self.assertIn("tka_read_<redacted>", cron_status["schedules"][0]["entry"])
+
+            if os.name != "nt":
+                with patch.object(schedule, "_run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+                    schedule._install(1800, [], "launchd", "darwin", False)
+                plist_path, _ = schedule._mac_paths()
+                self.assertEqual(stat.S_IMODE(plist_path.stat().st_mode), 0o600)
+
+    def test_cloud_env_accepts_loopback_and_warns_on_invalid_values(self):
+        import contextlib
+        import io
+        for loopback in (
+            "http://127.0.0.1:8787/v1/events",
+            "http://localhost/v1/events",
+            "http://[::1]:8787/v1/events",
+        ):
+            with patch.dict(os.environ, {"TOKENATLAS_CLOUD_PULL_URL": loopback, "TOKENATLAS_CLOUD_READ_TOKEN": "tka_read_ok"}, clear=False):
+                env = schedule._harness_environment()
+                self.assertEqual(env["TOKENATLAS_CLOUD_PULL_URL"], loopback)
+                self.assertEqual(env["TOKENATLAS_CLOUD_READ_TOKEN"], "tka_read_ok")
+
+        stderr = io.StringIO()
+        with patch.dict(os.environ, {"TOKENATLAS_CLOUD_PULL_URL": "http://evil.example/v1/events", "TOKENATLAS_CLOUD_READ_TOKEN": "tka_read_bad token"}, clear=False), contextlib.redirect_stderr(stderr):
+            env = schedule._harness_environment()
+        self.assertNotIn("TOKENATLAS_CLOUD_PULL_URL", env)
+        self.assertNotIn("TOKENATLAS_CLOUD_READ_TOKEN", env)
+        err = stderr.getvalue()
+        self.assertIn("TOKENATLAS_CLOUD_PULL_URL", err)
+        self.assertIn("TOKENATLAS_CLOUD_READ_TOKEN", err)
+
+    def test_schedule_warns_when_cloud_state_exists_without_cloud_env(self):
+        import contextlib
+        import io
+        db = self.home / ".local" / "state" / "tokenatlas" / "history.sqlite3"
+        (db.parent / "cloud").mkdir(parents=True)
+        stderr = io.StringIO()
+        with patch.object(schedule, "_platform", return_value="darwin"), patch.object(schedule, "_backend", return_value="launchd"), patch.object(schedule, "_crontab", return_value=("", False)), contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+            schedule.run(self.args(dry_run=True))
+        self.assertIn("TOKENATLAS_CLOUD", stderr.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

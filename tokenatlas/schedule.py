@@ -26,16 +26,22 @@ MARKER = "tokenatlas schedule"
 LABEL = "com.tokenatlas.collect"
 SYSTEMD_NAME = "tokenatlas-collect"
 WINDOWS_NAME = "TokenAtlas\\Collect"
-HARNESS_VARS = (
+PATH_VARS = (
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
     "XDG_DATA_HOME",
     "PI_CODING_AGENT_DIR",
     "ANTIGRAVITY_HOME",
+)
+CLOUD_VARS = (
     "TOKENATLAS_CLOUD_URL",
     "TOKENATLAS_CLOUD_PULL_URL",
     "TOKENATLAS_CLOUD_READ_TOKEN",
 )
+HARNESS_VARS = PATH_VARS + CLOUD_VARS
+_CLOUD_URL_VARS = ("TOKENATLAS_CLOUD_URL", "TOKENATLAS_CLOUD_PULL_URL")
+_CLOUD_TOKEN_RE = re.compile(r"[\x21-\x7e]+")
+_CLOUD_LOOPBACK_RE = re.compile(r"^http://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?/")
 _DURATION = re.compile(r"^(?P<n>[1-9][0-9]*)(?P<u>[smhd])$")
 _TAG = re.compile(r"^[A-Za-z0-9_-]+$")
 _HOST = re.compile(r"^[A-Za-z0-9._@:-]+$")
@@ -120,14 +126,72 @@ def _path_value() -> str:
     return os.pathsep.join(out)
 
 
+def _valid_cloud_url(value: str) -> bool:
+    if any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in value):
+        return False
+    return value.startswith("https://") or bool(_CLOUD_LOOPBACK_RE.match(value))
+
+
+def _redact_token(value: str) -> str:
+    if value.startswith("tka_read_"):
+        return "tka_read_<redacted>"
+    return "<redacted>"
+
+
+def _redact_text(text: str) -> str:
+    text = re.sub(
+        r"(<key>TOKENATLAS_CLOUD_READ_TOKEN</key>\s*<string>)([^<]*)(</string>)",
+        lambda m: m.group(1) + _redact_token(m.group(2)) + m.group(3),
+        text,
+    )
+    text = re.sub(
+        r'(TOKENATLAS_CLOUD_READ_TOKEN=)(?:"((?:\\.|[^"\\])*)"|\'([^\']*)\'|([^\s"\']+))',
+        lambda m: m.group(1) + (
+            f'"{_redact_token(m.group(2))}"' if m.group(2) is not None
+            else f"'{_redact_token(m.group(3))}'" if m.group(3) is not None
+            else _redact_token(m.group(4))
+        ),
+        text,
+    )
+    text = re.sub(
+        r'("TOKENATLAS_CLOUD_READ_TOKEN"\s*:\s*")((?:\\.|[^"\\])*)(")',
+        lambda m: m.group(1) + _redact_token(m.group(2)) + m.group(3),
+        text,
+    )
+    return text
+
+
 def _harness_environment() -> dict[str, str]:
-    # why.harness_root only accepts absolute values.  Match that rule here so a
-    # scheduled run cannot silently resolve a relative path against an arbitrary cwd.
+    # why.harness_root only accepts absolute values.  Match that rule for path
+    # vars so a scheduled run cannot silently resolve a relative path against an
+    # arbitrary cwd.  Cloud URLs and tokens follow cloud_sync.endpoint() rules.
     result = {"PATH": _path_value()}
-    for name in HARNESS_VARS:
+    for name in PATH_VARS:
         value = os.environ.get(name)
         if value and Path(value).is_absolute() and all(c not in value for c in "\x00\r\n"):
             result[name] = value
+    for name in _CLOUD_URL_VARS:
+        raw = os.environ.get(name)
+        if not raw or not raw.strip():
+            continue
+        if any(c in raw for c in "\x00\r\n"):
+            print(f"warning: ignoring invalid {name} (contains control character)", file=sys.stderr)
+            continue
+        value = raw.strip()
+        if _valid_cloud_url(value):
+            result[name] = value
+        else:
+            print(f"warning: ignoring invalid {name} (must be https:// or loopback http:// with no whitespace)", file=sys.stderr)
+    raw_token = os.environ.get("TOKENATLAS_CLOUD_READ_TOKEN")
+    if raw_token and raw_token.strip():
+        if any(c in raw_token for c in "\x00\r\n"):
+            print("warning: ignoring invalid TOKENATLAS_CLOUD_READ_TOKEN (contains control character)", file=sys.stderr)
+        else:
+            token = raw_token.strip()
+            if _CLOUD_TOKEN_RE.fullmatch(token):
+                result["TOKENATLAS_CLOUD_READ_TOKEN"] = token
+            else:
+                print("warning: ignoring invalid TOKENATLAS_CLOUD_READ_TOKEN (must be printable ASCII without spaces)", file=sys.stderr)
     return result
 
 
@@ -362,9 +426,9 @@ def _cron_install(interval: int, remotes: list[str], log: Path, dry_run: bool, d
             raise ScheduleError(f"could not install crontab: {done.stderr.strip() or done.returncode}")
     else:
         result["writes"] = []
-    result["entry"] = line
+    result["entry"] = _redact_text(line)
     if dry_run:
-        result["stdin"] = updated
+        result["stdin"] = _redact_text(updated)
     return result
 
 
@@ -427,7 +491,7 @@ def _install(interval: int, remotes: list[str], backend: str, platform: str, dry
             result['commands'] = result['commands'][1:]
         if dry_run:
             result["writes"] = []
-            result["content"] = _plist(interval, remotes, log, db).decode()
+            result["content"] = _redact_text(_plist(interval, remotes, log, db).decode())
             return result
         log.parent.mkdir(parents=True, exist_ok=True)
         _atomic_write(path, _plist(interval, remotes, log, db))
@@ -466,7 +530,7 @@ def _install(interval: int, remotes: list[str], backend: str, platform: str, dry
         result = _plan(interval, remotes, backend, platform, db)
         if dry_run:
             result["writes"] = []
-            result["content"] = {str(service): service_text, str(timer): timer_text}
+            result["content"] = {str(service): _redact_text(service_text), str(timer): timer_text}
             return result
         log.parent.mkdir(parents=True, exist_ok=True)
         _atomic_write(service, service_text)
@@ -513,7 +577,7 @@ def _install(interval: int, remotes: list[str], backend: str, platform: str, dry
         result = _plan(interval, remotes, backend, platform, db)
         if dry_run:
             result["writes"] = []
-            result["content"] = _windows_script(remotes, log, db)
+            result["content"] = _redact_text(_windows_script(remotes, log, db))
             return result
         log.parent.mkdir(parents=True, exist_ok=True)
         _atomic_write(script, _windows_script(remotes, log, db))
@@ -648,7 +712,7 @@ def status(platform: str | None = None) -> dict:
             for line in _cron_owned_lines(cron):
                 tokens = shlex.split(line.replace(r"\%", "%"))
                 log = tokens[tokens.index('>>') + 1] if '>>' in tokens else str(_log_path(platform))
-                found.append(dict(backend="cron", location="crontab", argv=_shell_target(line), log=log, entry=line))
+                found.append(dict(backend="cron", location="crontab", argv=_shell_target(line), log=log, entry=_redact_text(line)))
         except ScheduleUnavailable: pass
         except (ScheduleError, ValueError, IndexError) as exc: errors.append(str(exc))
     for item in found:
@@ -748,6 +812,17 @@ def run(args) -> int:
             raise ScheduleError("a managed cron schedule exists; run schedule --remove before changing backend")
         if _cron_handwritten(cron):
             warnings.append("Another TokenAtlas collect cron schedule may also be installed; review it to avoid duplicate runs.")
+    cloud_dir = db.parent / "cloud"
+    url_set = any(os.environ.get(name, "").strip() for name in _CLOUD_URL_VARS)
+    tok_set = bool(os.environ.get("TOKENATLAS_CLOUD_READ_TOKEN", "").strip())
+    if cloud_dir.is_dir() and not (url_set and tok_set):
+        hint = (
+            "cloud sync state exists, but TOKENATLAS_CLOUD_PULL_URL/TOKENATLAS_CLOUD_URL "
+            "and TOKENATLAS_CLOUD_READ_TOKEN are not set; scheduled sync-cloud will be skipped "
+            "unless they are exported when running schedule."
+        )
+        warnings.append(hint)
+        print(f"warning: {hint}", file=sys.stderr)
     result = _install(interval, remotes, backend, platform, args.dry_run, db)
     result['warnings'] = [*result.get('warnings', []), *warnings]
     print(json.dumps(dict(result,schema='tokenatlas.schedule/1'), indent=2, sort_keys=True))

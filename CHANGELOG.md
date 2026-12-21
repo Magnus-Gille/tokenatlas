@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file. The project fol
 
 ## [Unreleased]
 
+### Fixed
+
+- `tokenatlas schedule` now preserves `TOKENATLAS_CLOUD_URL`, `TOKENATLAS_CLOUD_PULL_URL` (`https://` or loopback `http://`), and `TOKENATLAS_CLOUD_READ_TOKEN` (printable ASCII without spaces) in LaunchAgent, systemd, Task Scheduler, and cron environments instead of dropping them via the `is_absolute()` path filter; invalid cloud values warn on stderr and tokens are redacted in `--dry-run` and `--status` output (TOKEN-289).
+
 ## [1.38.0] - 2026-12-19
 
 ### Added
