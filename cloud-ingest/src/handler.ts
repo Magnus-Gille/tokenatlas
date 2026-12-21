@@ -37,8 +37,18 @@ export const errorResponse = (status: number, code: string, message: string, ext
   json(status, { error: { code, message } }, extra);
 
 async function authenticate(deps: Deps, header: string | undefined, scope: Scope): Promise<Principal | HttpResponse> {
-  const m = /^Bearer (\S+)$/.exec(header ?? "");
-  const token = m ? parseToken(m[1]) : null;
+  // Accept both literal spaces and percent-encoded %20 (Claude Code's OTel
+  // exporter sends OTEL_EXPORTER_OTLP_HEADERS without percent-decoding).
+  const m = /^Bearer(?: |%20)+(\S+)$/i.exec((header ?? "").trim());
+  const raw = m ? m[1] : null;
+  let token = raw ? parseToken(raw) : null;
+  if (!token && raw && raw.includes("%")) {
+    try {
+      token = parseToken(decodeURIComponent(raw));
+    } catch {
+      token = null;
+    }
+  }
   if (!token) return errorResponse(401, "unauthorized", "missing or malformed bearer token");
   const rows = await deps.db.all<{ token_id: string; tenant_id: string; source: string; scope: Scope; revoked_at: string | null; last_used_at: string | null; daily_row_cap: number }>(
     "SELECT token_id, tenant_id, source, scope, revoked_at, last_used_at, daily_row_cap FROM tokens WHERE secret_sha256 = ? AND token_id = ?",
