@@ -107,7 +107,11 @@ def read_claude(path):
                         if isinstance(used, bool) or not isinstance(used, (int, float)) or used != used or used in (float('inf'), float('-inf')) or due is None:
                             continue
                         wins.append((minutes, used, due))
-                    if t is None or t.tzinfo is None or not wins or not (session is None or isinstance(session, str)):
+                    if t is None or t.tzinfo is None or not (session is None or isinstance(session, str)):
+                        raise ValueError('not a snapshot')
+                    if not wins:
+                        if row.get('source') == 'claude-desktop':
+                            continue
                         raise ValueError('not a snapshot')
                 except (ValueError, KeyError, TypeError, AttributeError):
                     bad += 1

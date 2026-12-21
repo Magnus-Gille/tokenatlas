@@ -248,6 +248,12 @@ def _run(args,steps=None):
         def report():  # at most one build an hour while only the data changes (an option or privacy change always rebuilds)
             return lambda:_retry_busy(lambda:_quiet(main,'--db',str(db),'report','--html',str(state/'report.html'),'--private','--if-changed','--max-age','1h','--lang',args.lang),'report')
         failed=step('refresh',refresh)!=0
+        try:
+            from tokenatlas import statusline
+            imported=statusline.import_claude_desktop_quota(db)
+            if imported:log(f'claude-desktop quota: imported {imported} new reading(s)')
+        except (OSError,ValueError) as exc:
+            log(f'claude-desktop quota: skipped: {terminal_safe(exc)}')
         from tokenatlas import cloud_sync
         cloud_flag=getattr(args,'cloud',None)
         if cloud_flag is True or (cloud_flag is None and cloud_sync.is_configured()):

@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file. The project fol
 
 ## [Unreleased]
 
+### Added
+
+- Automatically import unseen Claude Desktop quota samples (`fh` 5h %, `sd` 7d %) from local `plan-usage-history.json` into `claude-quota.jsonl` during `collect` (symlink-safe, mode `0600`, drops org UUID, deduplicated via `claude-desktop-quota.last`) so Claude readings stay fresh even without statusline hooks (TOKEN-294).
+
 ### Fixed
 
 - Cache `tokenatlas quota show` automatic budgets and over-cap counts in `quota-auto-cache.json` keyed by history revision, sidecar change token, manual budget file token, price table, `--keep`, and UTC hour, and load only the requested harness/window for `--used` on cache hits — cutting repeat `quota show --used` from ~2.3 min to <1 s on large histories (TOKEN-295).
