@@ -754,5 +754,78 @@ class SessionGapTest(unittest.TestCase):
         self.assertEqual(cloud_sync.session_gaps(self.c), [])
 
 
+class OtelAndDigestDedupeTest(unittest.TestCase):
+    def test_digest_and_otel_rows_with_same_request_id_import_as_one_observation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "history.sqlite3"
+            events = []
+            seq = 0
+            # Order 1: remote_desktop digest first, then claude-otel
+            # Order 2: claude-otel first, then remote_desktop digest
+            cases = [
+                ("sess-order-1", "req-dedupe-1", ("remote_desktop", "claude-otel")),
+                ("sess-order-2", "req-dedupe-2", ("claude-otel", "remote_desktop")),
+            ]
+            for session, req_id, order in cases:
+                for idx, ep in enumerate(order):
+                    seq += 1
+                    row = {
+                        "type": "assistant",
+                        "uuid": f"{req_id}-{ep}",
+                        "requestId": req_id,
+                        "timestamp": f"2026-12-21T16:0{idx}:00.000Z",
+                        "sessionId": session,
+                        "cwd": "/workspace/demo",
+                        "entrypoint": ep,
+                        "message": {
+                            "id": f"msg-{req_id}",
+                            "model": "claude-sonnet-5-5",
+                            "role": "assistant",
+                            "stop_reason": "end_turn",
+                            "usage": {
+                                "input_tokens": 100,
+                                "cache_read_input_tokens": 20,
+                                "output_tokens": 30,
+                            },
+                        },
+                    }
+                    key = hashlib.sha256(f"{session}:{ep}:{req_id}".encode()).hexdigest()
+                    events.append({
+                        "seq": seq,
+                        "dedupe_key": key,
+                        "source": "claude-cloud" if ep == "claude-otel" else "cloud",
+                        "token_id": "tk-otel" if ep == "claude-otel" else "tk-hook",
+                        "session_id": session,
+                        "rel_path": "",
+                        "received_at": f"2026-12-21T16:0{idx}:01.000Z",
+                        "row": row,
+                    })
+
+            svc = Service(events)
+            self.addCleanup(svc.close)
+            env = {
+                **os.environ,
+                "TOKENATLAS_CLOUD_PULL_URL": svc.url,
+                "TOKENATLAS_CLOUD_READ_TOKEN": "tka_r",
+                "TOKENATLAS_NO_BROWSER": "1",
+            }
+            out = subprocess.run(
+                [sys.executable, "-m", "tokenatlas", "--db", str(db), "sync-cloud", "--json"],
+                capture_output=True, text=True, env=env, cwd=Path(__file__).parent,
+            )
+            self.assertEqual(out.returncode, 0, out.stderr)
+            from tokenatlas.history import History
+            with History(db) as hist:
+                recs = sorted(
+                    (
+                        (r.get("id"), r.get("origin"), (r.get("tokens") or {}).get("fresh_input"))
+                        for r in hist.records()
+                        if r.get("id") in ("req-dedupe-1", "req-dedupe-2")
+                    ),
+                    key=lambda item: item[0],
+                )
+            self.assertEqual(recs, [("req-dedupe-1", "remote_desktop", 100), ("req-dedupe-2", "remote_desktop", 100)])
+
+
 if __name__ == "__main__":
     unittest.main()

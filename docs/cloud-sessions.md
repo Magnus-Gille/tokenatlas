@@ -163,6 +163,13 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer tka_ingest_..."
 Notes:
 
 - `OTEL_EXPORTER_OTLP_PROTOCOL=http/json` is required (`application/x-protobuf` is rejected with HTTP 415).
+- `OTEL_EXPORTER_OTLP_HEADERS` accepts both `Authorization=Bearer tka_ingest_...` (literal space) and
+  `Authorization=Bearer%20tka_ingest_...` (percent-encoded space; Claude Code's OTel exporter does not percent-decode
+  header values before sending them, so `cloud-ingest` accepts both forms while keeping strict token parsing).
+- In Claude Code cloud environments, `OTEL_*` variables are stripped before reaching the Bash tool shell (only
+  Claude Code itself sees them). Check `/tmp/claude-preload.out` inside the container when debugging exporter errors.
+- Stop-hook digest (`scripts/cloud_digest.py`) remains the primary cloud ingestion path and OpenTelemetry is the backup
+  for redundancy; overlapping rows with the same `request_id` are deduplicated during `tokenatlas sync-cloud`.
 - Cumulative sum metrics (`aggregationTemporality: 2`) and records missing a valid `timeUnixNano` are skipped so retries
   and flushes are never double-counted or given nondeterministic dedupe keys.
 - Only `claude_code.token.usage` metric data points (`type`: `input`, `output`, `cacheRead`, `cacheCreation`, `model`,

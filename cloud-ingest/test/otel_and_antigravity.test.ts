@@ -446,3 +446,41 @@ describe("Antigravity cloud digest validation and ingest", () => {
     assert.equal(envRow.row.origin, "antigravity-web");
   });
 });
+
+describe("Authorization header handling (TOKEN-290)", () => {
+  it("accepts Bearer%20, lowercase bearer, and plain Bearer while rejecting malformed headers", async () => {
+    const s = await setup();
+    const post = (authorization: string) =>
+      handle(s.deps, {
+        method: "POST",
+        path: "/v1/otel/v1/logs",
+        query: {},
+        headers: { authorization, "content-type": "application/json" },
+        body: JSON.stringify({ resourceLogs: [] }),
+      });
+
+    for (const header of [
+      `Bearer ${s.ingest}`,
+      `Bearer%20${s.ingest}`,
+      `bearer ${s.ingest}`,
+      `bearer%20${s.ingest}`,
+      `  Bearer%20${s.ingest}  `,
+    ]) {
+      const res = await post(header);
+      assert.equal(res.status, 200, `expected 200 for ${header}, got ${res.status}: ${res.body}`);
+      assert.deepEqual(JSON.parse(res.body), { partialSuccess: {}, results: [], counts: {}, skipped: 0 });
+    }
+
+    for (const bad of [
+      "Bearer%20garbage",
+      "Bearer%20tka_ingest_aaaaaaaa_",
+      "Bearer%20%ZZ",
+      "Basic xyz",
+      s.ingest,
+    ]) {
+      const res = await post(bad);
+      assert.equal(res.status, 401, `expected 401 for ${bad}`);
+      assert.equal(JSON.parse(res.body).error.code, "unauthorized");
+    }
+  });
+});
