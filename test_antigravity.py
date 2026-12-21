@@ -1100,7 +1100,7 @@ class AntigravityIntegrationTests(unittest.TestCase):
         code, out, err = self.cli("report", "--html", str(priv_html), "--private", "--start", "2026-01-01", "--end", "2027-01-01", "--json")
         self.assertEqual(code, 0, err)
         priv_data = decode_report_payload(priv_html.read_text(encoding="utf-8"))
-        self.assertEqual(report.REDACTION_REVISION, 7)
+        self.assertEqual(report.REDACTION_REVISION, 8)
         self.assertEqual(
             set(priv_data["usage"]["source_keys"]),
             {"antigravity_app", "antigravity_cli", "antigravity_ide"},

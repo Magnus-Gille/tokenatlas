@@ -74,7 +74,7 @@ class RefreshThroughVariable(Base):
             with self.subTest(value=value):
                 code, by = self.refresh_all({var: value for var in VARS})
                 self.assertEqual(code, 0, by)
-                self.assertEqual({h: x['status'] for h, x in by.items()}, {h: 'ok' for h in LAYOUT})
+                self.assertEqual({h: x['status'] for h, x in by.items()}, {**{h: 'ok' for h in LAYOUT}, 'gemini': 'absent'})
 
     def test_explicit_root_beats_variable(self):
         var, value = self.moved('claude')
@@ -105,6 +105,8 @@ class Resolver(unittest.TestCase):
         self.assertEqual(self.resolve('pi', PI_CODING_AGENT_DIR=str(x)), (x / 'sessions', 'PI_CODING_AGENT_DIR'))
         self.assertEqual(self.resolve('opencode', XDG_DATA_HOME=str(x)), (x / 'opencode' / 'opencode.db', 'XDG_DATA_HOME'))
         self.assertEqual(self.resolve('antigravity', ANTIGRAVITY_HOME=str(x)), (x, 'ANTIGRAVITY_HOME'))
+        self.assertEqual(self.resolve('gemini', GEMINI_CLI_HOME=str(x)), (x / 'tmp', 'GEMINI_CLI_HOME'))
+        self.assertEqual(self.resolve('gemini'), (why.GEMINI_CLI_DIR / 'tmp', 'default'))
         self.assertEqual(self.resolve('pi'), (why.PI_SESSIONS, 'default'))
 
     def test_empty_and_relative_are_default(self):
@@ -151,7 +153,7 @@ class Doctor(Base):
         roots = json.loads(out)['roots']
         self.assertEqual(roots['codex'], {'path': str(codex / 'sessions'), 'source': 'CODEX_HOME'})
         self.assertEqual(roots['pi'], {'path': str(self.home / '.pi/agent/sessions'), 'source': 'default'})
-        self.assertEqual(set(roots), set(LAYOUT))
+        self.assertEqual(set(roots), set(LAYOUT) | {'gemini'})
         self.assertEqual(roots['antigravity']['paths'], [str(self.home / '.gemini' / d) for d in ('antigravity', 'antigravity-cli', 'antigravity-ide')])  # every surface refresh reads
 
 

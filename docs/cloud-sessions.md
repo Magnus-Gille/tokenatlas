@@ -123,3 +123,104 @@ A store from before the terminal-pull time was recorded reports no gaps until it
 the last pull that reached the end of the server's rows, so reopening a report never creates a gap. Any pull that brings rows, or
 restarts from zero after a `410`, withdraws the count until a later pull sees the end again, a lost tail after an intermediate row is invisible, a session that ends cleanly is only
 "no gap seen", and a session that never sent anything cannot be seen at all.
+
+## Claude Code OpenTelemetry ingest (`/v1/otel`, TOKEN-271, TOKEN-272)
+
+When a cloud or CI environment can export OTLP/HTTP JSON instead of running a Stop hook, `cloud-ingest` accepts
+Claude Code telemetry directly on:
+
+- `POST /v1/otel`
+- `POST /v1/otel/v1/metrics`
+- `POST /v1/otel/v1/logs`
+
+Configure Claude Code with an `ingest` bearer token (`tka_ingest_...`). **Enable only one exporter** — do **not**
+enable both `OTEL_LOGS_EXPORTER=otlp` and `OTEL_METRICS_EXPORTER=otlp` against `/v1/otel` simultaneously, or requests
+without a shared `request_id` can be counted twice:
+
+**Option A — Logs (preferred, carries `request_id` per API request):**
+
+```bash
+export CLAUDE_CODE_ENABLE_TELEMETRY=1
+export OTEL_LOGS_EXPORTER=otlp
+export OTEL_METRICS_EXPORTER=none
+export OTEL_EXPORTER_OTLP_PROTOCOL=http/json
+export OTEL_EXPORTER_OTLP_ENDPOINT="https://<your-worker-host>/v1/otel"
+export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer tka_ingest_..."
+```
+
+**Option B — Delta metrics:**
+
+```bash
+export CLAUDE_CODE_ENABLE_TELEMETRY=1
+export OTEL_METRICS_EXPORTER=otlp
+export OTEL_LOGS_EXPORTER=none
+export OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta
+export OTEL_EXPORTER_OTLP_PROTOCOL=http/json
+export OTEL_EXPORTER_OTLP_ENDPOINT="https://<your-worker-host>/v1/otel"
+export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer tka_ingest_..."
+```
+
+Notes:
+
+- `OTEL_EXPORTER_OTLP_PROTOCOL=http/json` is required (`application/x-protobuf` is rejected with HTTP 415).
+- Cumulative sum metrics (`aggregationTemporality: 2`) and records missing a valid `timeUnixNano` are skipped so retries
+  and flushes are never double-counted or given nondeterministic dedupe keys.
+- Only `claude_code.token.usage` metric data points (`type`: `input`, `output`, `cacheRead`, `cacheCreation`, `model`,
+  `session.id`) and `claude_code.api_request` log records (`model`, `input_tokens`, `output_tokens`, `cache_read_tokens`,
+  `cache_creation_tokens`, `session.id`, `request_id`) are accepted. No prompt, response, or arbitrary text attributes
+  are stored.
+- Rows are normalized into Claude-compatible digest rows with `entrypoint: "claude-otel"` (any incoming `entrypoint`
+  attribute is ignored) and deterministic `dedupe_key`s. When `request_id` is present, metrics and logs for the same
+  `(session, request_id)` omit `kind` from their seed so they converge to the same `uuid`/`dedupe_key`.
+- When `tokenatlas sync-cloud` imports OTEL rows alongside local transcripts, matching `request_id` rows merge cleanly
+  and local transcript metadata (including `entrypoint: None`) wins over `claude-otel` regardless of file order or
+  slight timestamp skew.
+
+## Antigravity cloud digest shipping (TOKEN-234)
+
+`scripts/antigravity_cloud_digest.py` spools text-free Antigravity digest rows under
+`<state>/brain/<cid>/.system_generated/logs/transcript.jsonl` and, when `TOKENATLAS_CLOUD_URL` (`https://` or loopback
+`http://` only, redirects refused) and `TOKENATLAS_CLOUD_TOKEN` are set, ships them to `/v1/ingest` with
+`harness: "antigravity"`.
+
+- Uses the same safety controls as `scripts/cloud_digest.py`: per-session pending queue (`<cid>.pending.jsonl`),
+  `413` batch halving, `429`/`503` `Retry-After` global backoff, `401`/`403`/`426` circuit breaker, quarantine cap
+  (1 MB), 0700/0600 permissions, bounded runtime (4.5 s), and always exits `0`.
+- `cloud-ingest` validates `harness: "antigravity"` strictly (allowlisted counters, IDs, models, `origin`, `cwd`, and
+  fixed-vocabulary sanitized `429 RESOURCE_EXHAUSTED` quota-error markers; zero free text).
+- `tokenatlas sync-cloud` reconstructs pulled Antigravity rows under
+  `<cloud-state>/antigravity/brain/<cid>/.system_generated/logs/transcript.jsonl` (with `origin: "antigravity-web"` by
+  default and `cwd` rewritten to `cloud:<folder>`) and imports them via `history.refresh('antigravity', ...)`.
+
+## Codex Cloud digest schema & upstream access boundary (TOKEN-267)
+
+ChatGPT / Codex Cloud web tasks do not currently expose a documented public per-task token-usage API or webhook for
+external collectors. TokenAtlas therefore does **not** scrape authenticated web UIs or private endpoints.
+
+Instead, TokenAtlas defines a strictly text-free digest schema and importer (`origin="codex-cloud"`) in
+`tokenatlas/why.py` (`codex_cloud_digest_row`, `collect_codex_cloud_digest`) and `tokenatlas/cloud_sync.py`
+(`clean_codex_cloud_row`, `_codex_rollout_lines`):
+
+- Allowlisted fields: `timestamp`, `input_tokens`, `cached_input_tokens`, `cache_write_input_tokens`, `output_tokens`,
+  `reasoning_output_tokens`, `session_id`, `task_id`, `turn_id`, `request_id`, `response_id`, `model`, `effort`,
+  `service_tier`, and `cwd` (rewritten to `cloud:<folder>`).
+- All prompt, patch, diff, message, and response text is dropped.
+- Each normalized row carries a deterministic SHA-256 `dedupe_key` (`codex_cloud_dedupe_key`) so repeated imports are
+  idempotent.
+- Pulled `harness: "codex"` cloud events are reconstructed under `<cloud-state>/codex/sessions/rollout-<session>.jsonl`
+  and imported via `history.refresh('codex', ...)`.
+
+## Standalone Gemini CLI collector (TOKEN-284)
+
+TokenAtlas registers `gemini` as a standalone harness reading `~/.gemini/tmp/*/chats/session-*.json` (override base
+directory with `GEMINI_CLI_HOME`). Paths containing any component starting with `antigravity` (case-insensitive) are
+strictly excluded so Antigravity logs under `~/.gemini/antigravity*` are never double-counted.
+
+Token normalization follows Gemini API semantics while preserving TokenAtlas's invariant that reasoning is a subset of
+output and never added twice:
+
+- `promptTokenCount` (Gemini CLI `input`) includes `cachedContentTokenCount` (`cached`), so
+  `fresh_input = max(0, promptTokenCount - cachedContentTokenCount)` and `cache_read = cachedContentTokenCount`.
+- `thoughtsTokenCount` (`thoughts`) is separate from `candidatesTokenCount` (`output`) in Gemini 2.5+, so
+  `output = candidatesTokenCount + thoughtsTokenCount` and `reasoning = thoughtsTokenCount`.
+- Total matches exactly: `fresh_input + cache_read + output == promptTokenCount + candidatesTokenCount + thoughtsTokenCount`.

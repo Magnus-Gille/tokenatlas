@@ -24,12 +24,12 @@ from tokenatlas import subscriptions as subscription_plans
 
 PUBLIC_NAMES = dict(
     provider=frozenset('anthropic openai openai-codex openrouter opencode berget google mistral'.split()),
-    origin=frozenset(('cli', 'claude-desktop', 'sdk-cli', 'sdk-py', 'sdk-ts', 'codex-tui', 'codex_cli_rs',
-                      'codex_exec', 'Codex Desktop', 'codex_work_desktop', 'vscode',
+    origin=frozenset(('cli', 'claude-desktop', 'claude-otel', 'remote_projects', 'sdk-cli', 'sdk-py', 'sdk-ts', 'codex-tui', 'codex_cli_rs',
+                      'codex_exec', 'codex-cloud', 'Codex Desktop', 'codex_work_desktop', 'vscode',
                       'antigravity-app', 'antigravity-cli', 'antigravity-ide', 'antigravity-web',
-                      'antigravity-sdk', 'antigravity')),
+                      'antigravity-sdk', 'antigravity', 'gemini-cli')),
     effort=frozenset('none minimal low medium high xhigh max ultra auto'.split()),
-    harness=frozenset('claude codex pi opencode antigravity'.split()),
+    harness=frozenset('claude codex pi opencode antigravity gemini'.split()),
     thread_kind=frozenset('main subagent automation'.split()),
     turn_confidence=frozenset('observed derived absent'.split()),
     speed=frozenset('standard fast'.split()),
@@ -57,7 +57,8 @@ def public_model_checker(*tables):
 # 6: provider-reported Berget environmental estimates are included per request;
 #    shared reports omit region and methodology strings.
 # 7: Antigravity harness and public client origins (app, cli, ide, web, sdk) are allowed.
-REDACTION_REVISION = 7
+# 8: Gemini CLI harness and cloud/OTEL public origins (claude-otel, remote_projects, codex-cloud, gemini-cli) are allowed.
+REDACTION_REVISION = 8
 INSIGHT_DAYS = 30
 MAX_QUOTA_WINDOWS = 12
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
