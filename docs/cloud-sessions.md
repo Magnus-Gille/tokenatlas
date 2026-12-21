@@ -231,3 +231,14 @@ output and never added twice:
 - `thoughtsTokenCount` (`thoughts`) is separate from `candidatesTokenCount` (`output`) in Gemini 2.5+, so
   `output = candidatesTokenCount + thoughtsTokenCount` and `reasoning = thoughtsTokenCount`.
 - Total matches exactly: `fresh_input + cache_read + output == promptTokenCount + candidatesTokenCount + thoughtsTokenCount`.
+
+## ChatGPT unified meter & Analytics boundary (TOKEN-299)
+
+ChatGPT / Codex accounts now show a single unified usage meter (*"One usage meter across all of ChatGPT"*) shared across
+both ChatGPT web/app chats and Codex CLI/Desktop/Cloud. The ChatGPT *Usage & billing -> Analytics* page breaks usage
+down by feature (`Chats`, `Subagents`, etc.) and per-chat `% of 5h limit` / `% of weekly limit`.
+
+Decision: TokenAtlas treats ChatGPT web/app chats as an **explicit external boundary** and does **not** scrape
+authenticated web UIs or private endpoints. When Codex `team` meters from local `rate_limits` trail the ChatGPT UI by
+1–4 percentage points, the difference typically reflects ChatGPT chat usage on the same shared meter. Revisit only if
+OpenAI exposes a documented public API or structured Analytics export format.
