@@ -123,6 +123,8 @@ class ScheduleTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         owner = patch.object(schedule, '_launch_state', side_effect=lambda path: 'owned' if path.exists() and schedule._owned(path) else 'absent')
         owner.start(); self.addCleanup(owner.stop)
+        sleeper = patch.object(schedule, '_sleep', lambda *_args, **_kw: None)
+        sleeper.start(); self.addCleanup(sleeper.stop)
 
     def args(self, **values):
         defaults = dict(every="30m", remote=[], dry_run=False, status=False, remove=False)
@@ -303,16 +305,99 @@ class ScheduleTest(unittest.TestCase):
         self.assertIn(r"\%", cron)
 
     def test_reinstall_updates_owned_launchd_interval_and_restores_on_failure(self):
-        outcomes = [0, 0, 1, 0]  # first bootstrap; bootout; failed update; successful restoration
+        path, _ = schedule._mac_paths()
+        booted_out = False
+        old = b""
+        failed_update_bootstraps = 0
+        restoration_bootstraps = 0
+
         def fake_run(command, **kwargs):
-            return subprocess.CompletedProcess(command, outcomes.pop(0) if outcomes else 0, "", "failed")
+            nonlocal booted_out, failed_update_bootstraps, restoration_bootstraps
+            if command[:2] == ["launchctl", "print"]:
+                return subprocess.CompletedProcess(command, 113 if booted_out else 0, "", "")
+            if command[:2] == ["launchctl", "bootout"]:
+                booted_out = True
+                return subprocess.CompletedProcess(command, 0, "", "")
+            if command[:2] == ["launchctl", "bootstrap"]:
+                if not old:
+                    return subprocess.CompletedProcess(command, 0, "", "")
+                if path.read_bytes() != old:
+                    failed_update_bootstraps += 1
+                    return subprocess.CompletedProcess(command, 5, "", "Input/output error")
+                restoration_bootstraps += 1
+                return subprocess.CompletedProcess(command, 0, "", "")
+            return subprocess.CompletedProcess(command, 0, "", "")
+
         with patch.object(schedule, "_run", side_effect=fake_run):
             schedule._install(1800, [], "launchd", "darwin", False)
-            path, _ = schedule._mac_paths()
             old = path.read_bytes()
-            with self.assertRaises(schedule.ScheduleError):
+            with self.assertRaisesRegex(schedule.ScheduleError, "when no collect is running"):
                 schedule._install(3600, [], "launchd", "darwin", False)
             self.assertEqual(path.read_bytes(), old)
+        self.assertEqual(failed_update_bootstraps, 5)
+        self.assertEqual(restoration_bootstraps, 1)
+
+    def test_launchd_reinstall_waits_for_bootout_and_retries_bootstrap(self):
+        path, _ = schedule._mac_paths()
+        print_calls_after_bootout = 0
+        booted_out = False
+        bootstrap_calls = 0
+
+        def fake_run(command, **kwargs):
+            nonlocal print_calls_after_bootout, booted_out, bootstrap_calls
+            if command[:2] == ["launchctl", "print"]:
+                if not booted_out:
+                    return subprocess.CompletedProcess(command, 0, "\tstate = running\n", "")
+                print_calls_after_bootout += 1
+                return subprocess.CompletedProcess(command, 113 if print_calls_after_bootout >= 3 else 0, "", "")
+            if command[:2] == ["launchctl", "bootout"]:
+                booted_out = True
+                return subprocess.CompletedProcess(command, 0, "", "")
+            if command[:2] == ["launchctl", "bootstrap"]:
+                if not path.read_text().find("3600") >= 0:
+                    return subprocess.CompletedProcess(command, 0, "", "")
+                bootstrap_calls += 1
+                if bootstrap_calls < 3:
+                    return subprocess.CompletedProcess(command, 5, "", "Bootstrap failed: 5: Input/output error")
+                return subprocess.CompletedProcess(command, 0, "", "")
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        with patch.object(schedule, "_run", side_effect=fake_run):
+            schedule._install(1800, [], "launchd", "darwin", False)
+            result = schedule._install(3600, [], "launchd", "darwin", False)
+        self.assertEqual(print_calls_after_bootout, 3)
+        self.assertEqual(bootstrap_calls, 3)
+        self.assertEqual(result["writes"], [str(path)])
+        self.assertTrue(any("running collect was stopped" in w for w in result["warnings"]))
+
+    def test_launchd_wait_unloaded_timeout_still_attempts_bootstrap(self):
+        path, _ = schedule._mac_paths()
+        print_calls = 0
+        bootstrap_calls = 0
+
+        def fake_run(command, **kwargs):
+            nonlocal print_calls, bootstrap_calls
+            if command[:2] == ["launchctl", "print"]:
+                print_calls += 1
+                return subprocess.CompletedProcess(command, 0, "", "")
+            if command[:2] == ["launchctl", "bootout"]:
+                return subprocess.CompletedProcess(command, 0, "", "")
+            if command[:2] == ["launchctl", "bootstrap"]:
+                bootstrap_calls += 1
+                return subprocess.CompletedProcess(command, 0, "", "")
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        with patch.object(schedule, "_run", side_effect=fake_run):
+            self.assertFalse(schedule._wait_unloaded(501, attempts=4, delay=0.01))
+            self.assertEqual(print_calls, 4)
+            print_calls = 0
+            bootstrap_calls = 0
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(schedule._plist(1800, [], self.root / "log"))
+            result = schedule._install(3600, [], "launchd", "darwin", False)
+        self.assertEqual(result["writes"], [str(path)])
+        self.assertEqual(bootstrap_calls, 1)
+        self.assertGreaterEqual(print_calls, 60)
 
     def test_windows_task_must_point_at_our_wrapper_before_force_replace_or_remove(self):
         script, _ = schedule._windows_paths()
