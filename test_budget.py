@@ -1142,5 +1142,25 @@ class AutomaticCli(unittest.TestCase):
         self.assertEqual(labels, {'calibrated'})
 
 
+class AutoBudgetCacheTests(unittest.TestCase):
+    def test_auto_cache_roundtrip_key_invalidation_mode_and_symlink(self):
+        import os
+        import stat
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / 'quota-auto-cache.json'
+            key = ('/db', 42, 'tok', [10, 20], None, 'tbl', 8, '2026-12-21T18')
+            auto = {('claude', 10080, None): {'budget_usd': 595.98, 'used': True, 'spread': [358.5, 815.0]}}
+            budget.save_auto_cache(p, key, auto, {'ambiguous': 3}, 1)
+            if os.name != 'nt':
+                self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o600)
+            self.assertEqual(budget.load_auto_cache(p, key), (auto, {'ambiguous': 3}, 1))
+            # Key mismatch (e.g. new history revision) returns None
+            self.assertIsNone(budget.load_auto_cache(p, ('/db', 43, 'tok', [10, 20], None, 'tbl', 8, '2026-12-21T18')))
+            if os.name != 'nt':
+                link = Path(tmp) / 'link.json'
+                link.symlink_to(p)
+                self.assertIsNone(budget.load_auto_cache(link, key))
+
+
 if __name__ == '__main__':
     unittest.main()
