@@ -21,6 +21,7 @@ _UNPRICED_KEYS = ('provider', 'model', 'reason', 'source_url', 'retrieved_on')
 _COVERED = ('priced', 'assumed', 'free')
 _STANDARD_CLAUDE = 'speed not recorded; priced as standard'
 _STANDARD_OTHER = 'service tier not recorded; priced as standard'
+_CACHE_WRITE_5M_ASSUMED = 'cache write TTL not recorded; priced as 5m'
 
 
 def _price(value):
@@ -93,6 +94,13 @@ def _find_uncached(table, provider, model):
         if entry['provider'] == provider and (entry['model'] == model or model in (entry.get('aliases') or ())):
             return provider, entry
     return provider, None
+
+
+def canonical_provider(provider, table):
+    """Canonical provider name via a price table's ``provider_aliases`` (``'unknown'`` when empty/missing)."""
+    if not isinstance(provider, str) or not provider:
+        return 'unknown'
+    return (table.get('provider_aliases') or {}).get(provider, provider)
 
 
 def is_local_provider(provider, table):
@@ -259,11 +267,14 @@ def _rates(obs, table, long_context=True, modifiers=True):
 
 def _parts(r):
     """(parts, hour): per-class costs from _rates, and the 1-hour cache-write tokens when the 5m/1h split is known (else 0)."""
-    prices, tokens, raw, reasons = r['prices'], r['tokens'], r['raw'], r['reasons']
-    write, hour = tokens.get('cache_write'), 0
-    if r['claude']:
-        split = raw.get('cache_creation') or {}
-        five, hr = split.get('ephemeral_5m_input_tokens'), split.get('ephemeral_1h_input_tokens')
+    prices, tokens, raw, reasons, assumptions = r['prices'], r['tokens'], r['raw'], r['reasons'], r['assumptions']
+    write, hour, write_ttl_mode = tokens.get('cache_write'), 0, 'flat'
+    split = raw.get('cache_creation')
+    split = split if isinstance(split, dict) else {}
+    five, hr = split.get('ephemeral_5m_input_tokens'), split.get('ephemeral_1h_input_tokens')
+    has_ttl_prices = prices['cache_write_5m'] is not None or prices['cache_write_1h'] is not None
+    if r['claude'] or (five is not None and hr is not None and has_ttl_prices):
+        write_ttl_mode = 'split'
         if five is not None and hr is not None and write is not None and five + hr == write:
             pair = (_times(five, prices['cache_write_5m']), _times(hr, prices['cache_write_1h']))
             write_part, hour = (None if None in pair else sum(pair)), hr
@@ -271,8 +282,14 @@ def _parts(r):
             write_part = 0.0 if write == 0 else None
             if write:
                 reasons.append('cache write TTL unknown')
+    elif prices['cache_write'] is None and prices['cache_write_5m'] is not None:
+        write_ttl_mode = '5m'
+        write_part = _times(write, prices['cache_write_5m'])
+        if write:
+            assumptions.append(_CACHE_WRITE_5M_ASSUMED)
     else:
         write_part = _times(write, prices['cache_write'])
+    r['write_ttl_mode'] = write_ttl_mode
     parts = {'input': _times(tokens.get('fresh_input'), prices['input']), 'cache_write': write_part,
              'cache_read': _times(tokens.get('cache_read'), prices['cache_read']),
              'output': _times(tokens.get('output'), prices['output'])}
@@ -337,7 +354,13 @@ def _price_vector(obs, table):
     if None in parts.values():
         return None, 0
     p, m = r['prices'], r['multiplier']
-    w5, w1 = (p['cache_write_5m'], p['cache_write_1h']) if r['claude'] else (p['cache_write'],) * 2
+    mode = r.get('write_ttl_mode')
+    if mode == 'split':
+        w5, w1 = p['cache_write_5m'], p['cache_write_1h']
+    elif mode == '5m':
+        w5 = w1 = p['cache_write_5m']
+    else:
+        w5 = w1 = p['cache_write']
     # A price may be None only where its token count is zero (then it contributes nothing).
     return [(v or 0.0) * m / 1e6 for v in (p['input'], w5, w1, p['cache_read'], p['output'])], hour
 

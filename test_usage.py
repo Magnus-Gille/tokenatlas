@@ -503,6 +503,107 @@ class ReviewFixTests(unittest.TestCase):
         self.assertEqual(usage.render_credits(c, NOW, timezone.utc, 'claude'), [])
 
 
+class ProvidersAndPartialCostTests(unittest.TestCase):
+    def test_providers_breakdown_normalizes_aliases_and_keeps_provenance(self):
+        recs = [
+            rec('antigravity', 'gemini-4-hydrogen', 'google-ai-plan', i=1, fresh_input=1000, output=100),
+            rec('antigravity', 'gemini-4-helium', 'google', i=2, fresh_input=1000, output=100),
+            rec('codex', 'gpt-6-sol', 'openai-codex', i=3, fresh_input=500),
+            rec('opencode', 'gpt-6-luna', 'oaikey', i=4, fresh_input=500),
+            rec('opencode', 'local-qwen', 'homebox', i=5, fresh_input=200),
+        ]
+        out = usage.build(recs, pricing.load_prices(), now=NOW)
+        by_prov = {p['provider']: p for p in out['providers']}
+        self.assertEqual(set(by_prov), {'google', 'openai', 'homebox'})
+        self.assertEqual(by_prov['google']['raw_providers'], ['google', 'google-ai-plan'])
+        self.assertEqual(by_prov['google']['requests'], 2)
+        self.assertEqual(by_prov['google']['total_tokens'], 2200)
+        self.assertFalse(by_prov['google']['is_local'])
+        self.assertEqual(by_prov['openai']['raw_providers'], ['oaikey', 'openai-codex'])
+        self.assertEqual(by_prov['openai']['requests'], 2)
+        self.assertTrue(by_prov['homebox']['is_local'])
+        self.assertEqual(by_prov['homebox']['price_status'], 'local')
+        self.assertIsNone(by_prov['homebox']['cost_usd'])
+        for p in out['providers']:
+            self.assertEqual(p['cost_usd'], p['cost'])
+            for key in ('provider', 'is_local', 'raw_providers', 'requests', 'total_tokens', 'token_share',
+                        'tokens', 'cost', 'cost_usd', 'cost_share', 'cost_complete', 'price_status',
+                        'unpriced_requests', 'incomplete_requests'):
+                self.assertIn(key, p)
+        text = usage.render_text(out, timezone.utc)
+        self.assertIn('Provider', text)
+        self.assertIn('google (via google-ai-plan)', text)
+        self.assertIn('openai (via oaikey, openai-codex)', text)
+
+    def test_partial_request_known_parts_invariant(self):
+        # Claude request without cache_write TTL split is partial: known parts tracked in partial_known_usd.
+        partial_rec = rec('claude', 'claude-sonnet-5-5', 'anthropic', i=1, fresh_input=1_000_000, cache_write=1_000_000, output=100_000)
+        priced_rec = rec('codex', 'gpt-6-sol', 'openai', i=2, fresh_input=1_000_000)
+        out = usage.build([partial_rec, priced_rec], pricing.load_prices(), now=NOW)
+        t = out['totals']
+        cbc = t['cost_by_class']
+        self.assertFalse(cbc['complete'])
+        self.assertAlmostEqual(cbc['partial_known_usd'], 3.0)  # 1M*$2 input + 0.1M*$10 output
+        self.assertAlmostEqual(sum(cbc['usd'].values()), t['cost'] + cbc['partial_known_usd'])
+        self.assertIn('incl. known partial parts', usage.render_text(out, timezone.utc))
+
+    def test_cli_provider_filter_normalizes_aliases(self):
+        import contextlib, io, json, tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from tokenatlas.__main__ import main
+        from tokenatlas.history import History, _encode, normalize
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / 'h.sqlite3'
+            with History(db) as h:
+                for i, (harness, prov, model) in enumerate((
+                    ('antigravity', 'google-ai-plan', 'gemini-4-hydrogen'),
+                    ('antigravity', 'google', 'gemini-4-helium'),
+                    ('codex', 'openai-codex', 'gpt-6-sol'),
+                )):
+                    item = normalize(SimpleNamespace(
+                        harness=harness, provider=prov, model=model, call_id=f'c{i}',
+                        session_id=f's{i}', parent_session_id=None, turn_id=f't{i}', turn_confidence='observed',
+                        timestamp=NOW.replace(hour=10), effort=None, thread_kind='main', entrypoint=None,
+                        origin=None, agent='main', cwd='/work/app', project_id='/work/app', project='/work/app',
+                        sources=['/tmp/s.jsonl'], fresh_input=1000, cache_read=0, cache_write=0, output=100,
+                        reasoning=0, raw_usage={}, output_final=True, id_synthetic=False,
+                        warnings=(), flags=(), tariff=None, quota=None, environment=None,
+                        harness_version=None, collector=None, source_type=None,
+                    ), 'm-test')
+                    h._insert(h.connection, _encode(item))
+                h.connection.commit()
+
+            def run_json(*args):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+                    code = main(['--db', str(db), *args])
+                return code, json.loads(buf.getvalue())
+
+            code, rep = run_json('report', '--provider', 'google')
+            self.assertEqual(code, 0)
+            self.assertEqual([g['name'] for g in rep['groups']['provider']], ['google'])
+            self.assertEqual(rep['groups']['provider'][0]['raw_providers'], ['google', 'google-ai-plan'])
+            self.assertEqual(rep['groups']['provider'][0]['observations'], 2)
+
+            code, rep_alias = run_json('report', '--provider', 'google-ai-plan')
+            self.assertEqual(code, 0)
+            self.assertEqual(rep_alias['groups']['provider'][0]['observations'], 2)
+
+            code, usg = run_json('usage', '--json', '--start', '2026-12-08T00:00:00Z', '--end', '2026-12-09T00:00:00Z', '--provider', 'google')
+            self.assertEqual(code, 0)
+            self.assertEqual([p['provider'] for p in usg['providers']], ['google'])
+            self.assertEqual(usg['providers'][0]['requests'], 2)
+
+            code, top = run_json('top', '--json', '--provider', 'openai')
+            self.assertEqual(code, 0)
+            self.assertEqual(len(top['prompts']), 1)
+            self.assertEqual(top['prompts'][0]['harness'], 'codex')
+
+            code, act = run_json('activity', '--json', '--start', '2026-12-08T00:00:00Z', '--end', '2026-12-09T00:00:00Z', '--provider', 'google-ai-plan')
+            self.assertEqual(code, 0)
+
+
 class StaleMeterPruningTests(unittest.TestCase):
     def test_expired_scopes_older_than_7_days_move_to_stale_meters_when_newer_exists(self):
         rows = [
