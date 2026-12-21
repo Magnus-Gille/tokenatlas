@@ -345,6 +345,105 @@ def record_snapshot(harness, payload, db, now, *, account=None, plan_type=None):
     return True
 
 
+DESKTOP_QUOTA_LAST = 'claude-desktop-quota.last'
+_DESKTOP_QUOTA_MAX_BYTES = 1024 * 1024
+_DESKTOP_QUOTA_MAX_SEEN = 1000
+
+
+def claude_desktop_quota_path():
+    """Default local path of Claude Desktop's plan-usage-history.json."""
+    if sys.platform == 'darwin':
+        return Path.home() / 'Library' / 'Application Support' / 'Claude' / 'plan-usage-history.json'
+    if os.name == 'nt':
+        base = os.environ.get('APPDATA') or str(Path.home() / 'AppData' / 'Roaming')
+        return Path(base) / 'Claude' / 'plan-usage-history.json'
+    base = os.environ.get('XDG_CONFIG_HOME') or str(Path.home() / '.config')
+    return Path(base) / 'Claude' / 'plan-usage-history.json'
+
+
+def _valid_desktop_pct(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value) or value < 0 or value > 1000:
+        return None
+    return float(value)
+
+
+def import_claude_desktop_quota(db, source_path=None, now=None):
+    """Import unseen samples from Claude Desktop's plan-usage-history.json into claude-quota.jsonl.
+
+    Only reads numeric 5h/7d percentages and millisecond timestamps; drops org UUIDs.
+    Refuses symlinks and ignores missing/unreadable/malformed files cleanly.
+    Returns the number of new samples appended.
+    """
+    src = Path(source_path) if source_path is not None else claude_desktop_quota_path()
+    try:
+        if os.path.islink(src):
+            return 0
+        st = os.lstat(src)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _DESKTOP_QUOTA_MAX_BYTES:
+            return 0
+        data = json.loads(src.read_text(encoding='utf-8', errors='replace'))
+    except (OSError, ValueError, TypeError):
+        return 0
+    if not isinstance(data, dict) or not isinstance(data.get('samples'), list):
+        return 0
+    now = (now if now is not None else datetime.now(timezone.utc)).astimezone(timezone.utc)
+    path = quota_path(db)
+    last = path.with_name(DESKTOP_QUOTA_LAST)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with _lock(path.with_name(QUOTA_LOCK)) as held:
+        if not held:
+            return 0
+        seen = set()
+        try:
+            loaded = json.loads(_read_small(last))
+            if isinstance(loaded, dict) and isinstance(loaded.get('t_ms'), list):
+                seen = {int(v) for v in loaded['t_ms'] if isinstance(v, int) and not isinstance(v, bool)}
+        except (OSError, ValueError, TypeError):
+            pass
+        new_lines = []
+        new_ts = []
+        for sample in sorted((s for s in data['samples'] if isinstance(s, dict) and isinstance(s.get('t'), (int, float)) and not isinstance(s.get('t'), bool)), key=lambda s: s['t']):
+            t_raw = sample['t']
+            if not math.isfinite(t_raw) or t_raw <= 0:
+                continue
+            t_ms = int(t_raw)
+            if t_ms in seen:
+                continue
+            try:
+                observed = datetime.fromtimestamp(t_ms / 1000.0, tz=timezone.utc)
+            except (OverflowError, OSError, ValueError):
+                continue
+            if observed > now:
+                continue
+            u = sample.get('u')
+            if not isinstance(u, dict):
+                continue
+            fh = _valid_desktop_pct(u.get('fh'))
+            sd = _valid_desktop_pct(u.get('sd'))
+            if fh is None and sd is None:
+                continue
+            row = {'ts': observed.isoformat(), 'session': None, 'source': 'claude-desktop'}
+            if fh is not None:
+                row['five_hour'] = {'used_percent': fh, 'resets_at': None}
+            if sd is not None:
+                row['seven_day'] = {'used_percent': sd, 'resets_at': None}
+            new_lines.append(json.dumps(row, sort_keys=True) + '\n')
+            new_ts.append(t_ms)
+            seen.add(t_ms)
+        if not new_lines:
+            return 0
+        fd = _open_private_append(path)
+        try:
+            os.write(fd, ''.join(new_lines).encode('utf-8'))
+        finally:
+            os.close(fd)
+        write_atomic(last, {'t_ms': sorted(seen)[-_DESKTOP_QUOTA_MAX_SEEN:]})
+        _prune_quota(path, now)
+        return len(new_lines)
+
+
 def settings_path():
     """Claude Code's settings file the setup snippet targets: $CLAUDE_CONFIG_DIR/settings.json, else ~/.claude/settings.json."""
     config = os.environ.get('CLAUDE_CONFIG_DIR')

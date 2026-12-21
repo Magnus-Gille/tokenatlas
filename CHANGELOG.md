@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file. The project fol
 
 ## [Unreleased]
 
+### Added
+
+- Automatically import unseen Claude Desktop quota samples (`fh` 5h %, `sd` 7d %) from local `plan-usage-history.json` into `claude-quota.jsonl` during `collect` (symlink-safe, mode `0600`, drops org UUID, deduplicated via `claude-desktop-quota.last`) so Claude readings stay fresh even without statusline hooks (TOKEN-294).
+
 ### Fixed
 
 - `tokenatlas schedule` on macOS now waits for asynchronous `launchctl bootout` to finish (polling `launchctl print` for up to ~30 s) and retries `launchctl bootstrap` with exponential backoff (both on install and on rollback), warns when stopping a running `collect` (restarted by `RunAtLoad`), and includes a recovery hint on final failure (TOKEN-291).

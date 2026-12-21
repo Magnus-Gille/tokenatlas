@@ -166,5 +166,67 @@ class QuotaStatusCliTests(CliBase):
                 self.assertEqual(readings[0]["observed_at"], "2026-09-03T10:05:00+00:00")
 
 
+class ClaudeDesktopQuotaImportTests(unittest.TestCase):
+    def test_imports_samples_drops_org_dedupes_and_skips_malformed_count(self):
+        import os
+        import stat
+        from datetime import datetime, timezone
+        from tokenatlas import quota_share, quota_status, statusline
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db = tmp_path / "state" / "history.sqlite3"
+            src = tmp_path / "plan-usage-history.json"
+            now = datetime(2026, 12, 21, 18, 0, tzinfo=timezone.utc)
+            src.write_text(json.dumps({
+                "version": 2,
+                "samples": [
+                    {"t": int(datetime(2026, 12, 18, 22, 34, tzinfo=timezone.utc).timestamp() * 1000),
+                     "org": "secret-org-uuid", "u": {"fh": 100, "sd": 58}},
+                    {"t": int(datetime(2026, 12, 19, 10, 48, tzinfo=timezone.utc).timestamp() * 1000),
+                     "org": "secret-org-uuid", "u": {"fh": 1, "sd": 59, "xu": 100}},
+                    # Future sample must be skipped
+                    {"t": int(datetime(2026, 12, 22, 10, 0, tzinfo=timezone.utc).timestamp() * 1000),
+                     "org": "secret-org-uuid", "u": {"fh": 5, "sd": 60}},
+                ],
+            }))
+
+            n1 = statusline.import_claude_desktop_quota(db, source_path=src, now=now)
+            self.assertEqual(n1, 2)
+            n2 = statusline.import_claude_desktop_quota(db, source_path=src, now=now)
+            self.assertEqual(n2, 0)
+
+            qpath = statusline.quota_path(db)
+            raw = qpath.read_text()
+            self.assertNotIn("secret-org-uuid", raw)
+            self.assertEqual(len(raw.splitlines()), 2)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(qpath.stat().st_mode), 0o600)
+
+            # quota_share.read_claude must NOT count claude-desktop rows without resets_at as malformed.
+            rows, bad = quota_share.read_claude(qpath)
+            self.assertEqual((rows, bad), ([], 0))
+
+            # quota_status.collect MUST surface the latest percentages.
+            statuses = quota_status.collect(claude=qpath, now=now)
+            by_min = {r["minutes"]: r["used_percent"] for r in statuses if r["harness"] == "claude"}
+            self.assertEqual(by_min, {300: 1.0, 10080: 59.0})
+
+    def test_refuses_symlink_source(self):
+        import os
+        if os.name == "nt":
+            self.skipTest("symlink creation requires Windows privileges")
+        from tokenatlas import statusline
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db = tmp_path / "state" / "history.sqlite3"
+            target = tmp_path / "real.json"
+            target.write_text(json.dumps({"version": 2, "samples": [{"t": 1797677308835, "u": {"fh": 1, "sd": 59}}]}))
+            link = tmp_path / "link.json"
+            link.symlink_to(target)
+            self.assertEqual(statusline.import_claude_desktop_quota(db, source_path=link), 0)
+            self.assertFalse(statusline.quota_path(db).exists())
+
+
 if __name__ == "__main__":
     unittest.main()
