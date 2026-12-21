@@ -202,6 +202,37 @@ class UpgradeTests(unittest.TestCase):
                 'import subprocess,sys,time; subprocess.Popen([sys.executable,"-c","import time; time.sleep(8)"]); time.sleep(10)'],timeout=.5)
         self.assertLess(time.monotonic()-started,6)
 
+    def test_detect_allows_optional_zstandard_dependency(self):
+        """Optional runtime extra `tokenatlas[zstd]` (zstandard) must not trigger 'other applications' refusal."""
+        import importlib.metadata as metadata
+        dist_dir = self.prefix / 'lib' / 'tokenatlas'
+        dist_dir.mkdir(parents=True)
+        (self.prefix / 'pyvenv.cfg').write_text('home = /usr/bin\ninclude-system-site-packages = false\n')
+        scripts = self.prefix / ('Scripts' if os.name == 'nt' else 'bin')
+        scripts.mkdir(exist_ok=True)
+        (scripts / ('tokenatlas.exe' if os.name == 'nt' else 'tokenatlas')).write_text('#!/bin/sh\n')
+        fake_ta = SimpleNamespace(
+            version=upgrade.__version__,
+            metadata={'Name': 'tokenatlas'},
+            read_text=lambda name: None,
+            locate_file=lambda name: dist_dir,
+        )
+        fake_zstd = SimpleNamespace(metadata={'Name': 'zstandard'})
+        fake_other = SimpleNamespace(metadata={'Name': 'some-unrelated-app'})
+        fake_file = dist_dir / 'upgrade.py'
+        fake_file.write_text('')
+        with patch.object(upgrade, '__file__', str(fake_file)), \
+             patch('sys.prefix', str(self.prefix)), \
+             patch('sys.base_prefix', str(self.root / 'system')), \
+             patch.object(metadata, 'distribution', return_value=fake_ta), \
+             patch.object(metadata, 'distributions', return_value=[fake_ta, fake_zstd]), \
+             patch.object(upgrade.importlib.util, 'find_spec', return_value=object()):
+            found = upgrade.detect()
+            self.assertEqual(found.manager, 'venv')
+            with patch.object(metadata, 'distributions', return_value=[fake_ta, fake_zstd, fake_other]):
+                with self.assertRaisesRegex(upgrade.Unsupported, 'other applications'):
+                    upgrade.detect()
+
 
 if __name__ == '__main__':
     unittest.main()

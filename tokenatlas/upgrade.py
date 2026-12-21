@@ -134,7 +134,7 @@ def detect():
     uv = (prefix/'uv-receipt.toml').is_file()
     if pipx and uv:
         raise Unsupported('ambiguous pipx and uv ownership; inspect the original installation')
-    allowed = {'tokenatlas','tzdata','pip','setuptools','wheel','packaging'}
+    allowed = {'tokenatlas','tzdata','zstandard','pip','setuptools','wheel','packaging'}
     installed = {str(d.metadata['Name']).lower().replace('_','-') for d in metadata.distributions()}
     if installed - allowed:
         raise Unsupported('environment contains other applications; update TokenAtlas explicitly using its owning manager')

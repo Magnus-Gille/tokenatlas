@@ -948,6 +948,7 @@ class Automatic(unittest.TestCase):
         self.assertLess(more['unexplained_usd'], 0)
         text = budget.render_gap(more)
         self.assertIn('more was logged than the budget predicts', text)
+        self.assertIn('mid-week meter reset', text)
         self.assertNotIn('Likely places', text)
         manual = {key: dict(budget_usd=332.0, spread=None, source='manual')}
         self.assertEqual(budget.gap(reading, manual, auto)['budget_source'], 'manual')
