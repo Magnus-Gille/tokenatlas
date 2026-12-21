@@ -661,7 +661,57 @@ def add_claude_quota(projects, path, week_peak=62, five_peak=85):
     Path(path).write_text('\n'.join(lines) + '\n')
 
 
-def build_home(home, seed):
+def add_cloud_sessions(w, rng, script):
+    """Write two modest synthetic cloud sessions (origin='remote_projects', cwd='cloud:...') so the demo report shows the Local/Cloud split."""
+    specs = [
+        ('cloud-demo-01', 'acme', 'cloud:acme-api', utc(19, 10, 15), 14, 'claude-sonnet-5-5'),
+        ('cloud-demo-02', 'shop', 'cloud:webshop', utc(27, 14, 30), 18, 'claude-sonnet-5-5'),
+    ]
+    rows_out = []
+    for sid, key, cwd, t0, n, model in specs:
+        base = w['claude'] / cwd.replace(':', '-').replace('/', '-')
+        rows, _ = claude_thread(rng, t0, n, model, 'medium', sid, cwd, floor=rng.randint(12000, 16000),
+                                gap=(40, 140), out_range=(150, 900), entrypoint='remote_projects',
+                                script=script, key=key, branch='main')
+        write_jsonl(base / f'{sid}.jsonl', rows)
+        rows_out.append((sid, cwd, rows))
+    return rows_out
+
+
+def seed_cloud_store(cloud_dir, cloud_sessions):
+    """Populate the local cloud freshness store (cloud/events.sqlite3) without touching the network."""
+    cloud_dir.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(cloud_dir / 'events.sqlite3')
+    try:
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS events (
+                dedupe_key TEXT PRIMARY KEY, generation INTEGER, seq INTEGER NOT NULL, source TEXT, token_id TEXT,
+                session_id TEXT NOT NULL, rel_path TEXT NOT NULL, received_at TEXT, row TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS dirty (session_id TEXT PRIMARY KEY, rev INTEGER NOT NULL DEFAULT 0);
+            CREATE INDEX IF NOT EXISTS events_session ON events (session_id, rel_path, generation, seq);
+        """)
+        last_event_at = ''
+        with db:
+            for sid, cwd, rows in cloud_sessions:
+                rel = f"{cwd.replace(':', '-')}/{sid}.jsonl"
+                for seq, row in enumerate(rows):
+                    ts = row.get('timestamp') or ''
+                    if ts > last_event_at:
+                        last_event_at = ts
+                    db.execute(
+                        'INSERT OR REPLACE INTO events VALUES (?,?,?,?,?,?,?,?,?)',
+                        (f'{sid}:{seq}', 1, seq, 'demo-cloud', 'demo', sid, rel, ts or None, json.dumps(row)),
+                    )
+            pull_at = int(datetime.now(timezone.utc).timestamp()) - 180
+            if last_event_at:
+                db.execute('INSERT OR REPLACE INTO state VALUES (?,?)', ('last_event_at', last_event_at))
+            db.execute('INSERT OR REPLACE INTO state VALUES (?,?)', ('last_pull_at', str(pull_at)))
+    finally:
+        db.close()
+
+
+def build_home(home, seed, *, return_cloud=False):
     rng = random.Random(seed)
     w = {'claude': home / '.claude/projects', 'codex': home / '.codex/sessions', 'pi': home / '.pi/agent/sessions',
          'script': Script(seed)}
@@ -717,7 +767,8 @@ def build_home(home, seed):
     opencode_db(home / '.local/share/opencode/opencode.db', rng, w['script'])
     antigravity_sessions(home / '.gemini/antigravity', rng, w['script'])
     add_codex_quota(w)
-    return ids
+    cloud_sessions = add_cloud_sessions(w, rng, w['script'])
+    return (ids, cloud_sessions) if return_cloud else ids
 
 
 def outcomes(path, agent_ids):
@@ -808,7 +859,8 @@ def main(argv=None):
         home, state = tmp / 'home', tmp / 'state'
         home.mkdir()
         (state / 'tokenatlas').mkdir(parents=True)
-        ids = build_home(home, args.seed)
+        ids, cloud_sessions = build_home(home, args.seed, return_cloud=True)
+        seed_cloud_store(state / 'tokenatlas' / 'cloud', cloud_sessions)
         db, outc = state / 'tokenatlas' / 'history.sqlite3', state / 'tokenatlas' / 'outcomes.jsonl'
         outcomes(outc, ids)
         quota_file = state / 'tokenatlas' / 'claude-quota.jsonl'

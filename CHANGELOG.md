@@ -9,6 +9,13 @@ All notable changes to this project are documented in this file. The project fol
 - `tokenatlas quota show --used --harness antigravity [--bucket gemini|third_party]` compares an Antigravity UI reading read-only against observed list price in that bucket's window (and latest `quota_status` meter when present), without storing anything (TOKEN-297).
 - `tokenatlas quota show --used --harness codex` now compares against the latest matching vendor meter in logs (`vendor_meter` with `gap_pp`) when no calibrated/automatic budget exists yet, and breaks down unpriced and unknown-plan requests by model (TOKEN-296).
 - Automatically import unseen Claude Desktop quota samples (`fh` 5h %, `sd` 7d %) from local `plan-usage-history.json` into `claude-quota.jsonl` during `collect` (symlink-safe, mode `0600`, drops org UUID, deduplicated via `claude-desktop-quota.last`) so Claude readings stay fresh even without statusline hooks (TOKEN-294).
+- Show cloud sessions in the report with synthetic demo cloud data (`remote_projects`, `cwd: "cloud:..."`, and seeded `cloud/events.sqlite3`), an `All / Local / Cloud` surface filter and share split in the answer card, and a localized cloud sync status line (`last synced N min ago, K sessions`, zero session IDs in shared reports) (TOKEN-262).
+- Add a localized `Report generated {age}` header chip derived from `generated_at` with the full UTC timestamp in `title` (TOKEN-263).
+
+### Changed
+
+- On phone widths (`<= 640px`), collapse the answer card coverage note into a `<details>` disclosure and group the JSON/CSV/Print actions into a single compact `Export` menu while keeping desktop and print layouts intact; use live `matchMedia('(max-width:640px)').matches` checks inside click handlers (TOKEN-264).
+- Trim redundant wording in the usage-over-time intro copy without removing semantic caveats (TOKEN-264).
 
 ### Fixed
 
