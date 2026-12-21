@@ -1108,7 +1108,7 @@ def render_text(result, tz=None):
     for n in result.get('meter_notes') or ():
         out.append(f"  {n['harness']}: {n['note']}")
     if result.get('claude_statusline_silent'):
-        out.append('  note: recent Claude requests have no active statusline reading (Claude Desktop, Cowork, and claude -p do not run the statusline hook).')
+        out.append('  note: recent Claude requests have no active statusline reading (open Claude Desktop\'s usage tray or run `tokenatlas quota snapshot`).')
     ag = result.get('antigravity_buckets')
     if ag:
         ag_lines = []

@@ -41,6 +41,59 @@ def path_for(db):
     return Path(db).expanduser().with_name(FILE)
 
 
+CACHE_FILE = 'quota-auto-cache.json'
+
+
+def cache_path_for(db):
+    return Path(db).expanduser().with_name(CACHE_FILE)
+
+
+def load_auto_cache(path, key):
+    """Return cached ``(auto, skipped, unfit)`` matching ``key``, or ``None``."""
+    try:
+        p = Path(path)
+        if p.is_symlink() or not p.is_file():
+            return None
+        payload = json.loads(p.read_text(encoding='utf-8'))
+        if not isinstance(payload, dict) or payload.get('key') != list(key):
+            return None
+        auto = {(h, int(m), pl): v for h, m, pl, v in payload['auto']}
+        skipped = dict(payload['skipped'])
+        unfit = int(payload['unfit'])
+        return auto, skipped, unfit
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def save_auto_cache(path, key, auto, skipped, unfit):
+    """Atomically write ``(auto, skipped, unfit)`` cache (mode 0600, symlink-safe)."""
+    p = Path(path)
+    if p.is_symlink():
+        return
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        body = json.dumps({
+            'key': list(key),
+            'auto': [[h, m, pl, v] for (h, m, pl), v in sorted(auto.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2] or ''))],
+            'skipped': dict(skipped or {}),
+            'unfit': int(unfit or 0),
+        }, separators=(',', ':'))
+        fd, tmp = tempfile.mkstemp(dir=p.parent, prefix='.' + p.name + '.', suffix='.tmp')
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                f.write(body)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, p)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    except OSError:
+        pass
+
+
 def parse_time(text, what):
     """ISO time ('2026-10-09 21:00', 'T' or space, optional offset or Z); without an offset it is the machine's local time, as /usage shows it."""
     try:
