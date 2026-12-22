@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented in this file. The project follows Semantic Versioning.
 
-## [Unreleased]
+## [1.39.0] - 2026-12-22
 
 ### Added
 
