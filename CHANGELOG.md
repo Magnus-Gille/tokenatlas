@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented in this file. The project follows Semantic Versioning.
 
+## [Unreleased]
+
+### Added
+
+- Extend lightweight provenance badges (`logged`, `derived`, `estimate`, `lower_bound`, `unknown`) to the remaining major report cards, tables, and charts (daily/over-time chart legend, model/project/harness/effort breakdown, costliest turns, plan facts, usage by client, work/project breakdown, sessions, energy card, and calendar months) using existing completeness flags without changing the report data format (TOKEN-28).
+- Add per-event price-status reasons (`local_provider`, `missing_tokens`, `no_list_price`, `incomplete`) and safe deep links to rendered turn cards or numeric session anchors (falling back to `unlinked`) on the report event timeline, with full `sv` + `en` parity and zero raw paths or session IDs in shared reports (TOKEN-179).
+
 ## [1.39.0] - 2026-12-22
 
 ### Added
