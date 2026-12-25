@@ -465,11 +465,17 @@ def _energy(inside):
     if not inside:
         return []  # no request in scope; with requests the fact is shown even at 0 mWh, so the unweighted count is always stated (as on the page)
     low, high = energy.bounds(mid)
+    no_cache_mid = energy.no_cache_mwh(by)
+    no_cache_wh = no_cache_mid / 1000.0
+    env_ref = energy.environmental_reference(mid)
     e, m = energy.PER_1K, energy.TIERS
-    return [_fact('energy', dict(mid_mwh=mid, low_mwh=low, high_mwh=high, parts=[dict(part=p, mwh=by[p], share=by[p] / mid if mid else 0.0) for p in ('fresh_input', 'cache_write', 'cache_read', 'output')],
+    return [_fact('energy', dict(mid_mwh=mid, low_mwh=low, high_mwh=high,
+                                 no_cache_mid_mwh=no_cache_mid, no_cache_energy_wh=no_cache_wh,
+                                 environmental_reference=env_ref,
+                                 parts=[dict(part=p, mwh=by[p], share=by[p] / mid if mid else 0.0) for p in ('fresh_input', 'cache_write', 'cache_read', 'output')],
                                  requests=len(inside), unweighted_requests=unweighted, fallback_requests=unweighted, fallback_share=unweighted / len(inside), tiers=dict(sorted(tiers.items())),
                                  factor_sources=dict(sorted(sources.items()))),
-                  'ins_energy_c', ('ins_a_energy_proxy', 'ins_a_energy_constants', 'ins_a_energy_range', 'ins_a_energy_unweighted', 'ins_a_energy_vendor', 'ins_a_energy_reasoning'),
+                  'ins_energy_c', ('ins_a_energy_proxy', 'ins_a_energy_constants', 'ins_a_energy_range', 'ins_a_energy_unweighted', 'ins_a_energy_vendor', 'ins_a_energy_reasoning', 'ins_a_energy_no_cache', 'ins_a_energy_env_ref'),
                   used=[(r, {'assumptions': []}, None, {}) for r in inside], e_in=e['fresh_input'], e_out=e['output'], e_cr=e['cache_read'], e_cw=e['cache_write'],
                   m_haiku=m['haiku'], m_sonnet=m['sonnet'], m_opus=m['opus'], factor=energy.UNCERTAINTY, unweighted=unweighted,
                   f_google=energy.VENDOR_FACTORS['google'], f_openai=energy.VENDOR_FACTORS['openai'], ref_mwh=energy.REFERENCE_MWH)]
@@ -693,9 +699,26 @@ def _lines(f):
     if i == 'energy':
         parts = {'fresh_input': 'input (uncached)', 'cache_write': 'cache write', 'cache_read': 'cache read', 'output': 'output'}
         share = f"{100 * v['unweighted_requests'] / v['requests']:.0f}%" if v['requests'] else '0%'
+        extra = []
+        if v.get('no_cache_mid_mwh') is not None:
+            extra.append(f"sensitivity (OpenAI-style zero cache read): {lb}{energy.fmt(v['no_cache_mid_mwh'])}")
+        env = v.get('environmental_reference')
+        if env and v['mid_mwh'] > 0:
+            wd, wi, co = env['water_direct_l'], env['water_indirect_l'], env['co2e_kg']
+            fac = env.get('factors') or {}
+            wdf = fac.get('water_direct_l_per_kwh') or energy.WATER_DIRECT_L_PER_KWH
+            wif = fac.get('water_indirect_l_per_kwh') or energy.WATER_INDIRECT_L_PER_KWH
+            cof = fac.get('co2e_kg_per_kwh') or energy.CO2E_KG_PER_KWH
+            extra.append(
+                f"optional US-grid reference (order of magnitude, direct and indirect water NOT summed): "
+                f"direct water {wd['low']:.3g}–{wd['high']:.3g} L ({wdf[0]:.2g}–{wdf[1]:.2g} L/kWh); "
+                f"indirect water {wi['low']:.3g}–{wi['high']:.3g} L ({wif[0]:.1f}–{wif[1]:.1f} L/kWh); "
+                f"CO2e {co['low']:.3g}–{co['high']:.3g} kg ({cof[0]:.2f}–{cof[1]:.2f} kg/kWh)"
+            )
         return [f"mid estimate (order of magnitude, not a measurement): {lb}{energy.fmt(v['mid_mwh'])}; {share} of requests ({v['unweighted_requests']:,} of {v['requests']:,}) use the fallback factor 1.0 (Opus level, no tier and no published vendor figure)",
                 f"range (mid / {energy.UNCERTAINTY} to mid x {energy.UNCERTAINTY}): {lb}{energy.fmt(v['low_mwh'])} to {lb}{energy.fmt(v['high_mwh'])}"] + \
                [f"{parts[p['part']]}: {_pct(p['share'])} of the mid estimate" for p in v['parts']] + \
+               extra + \
                [f"requests: {v['requests']:,}; fallback factor 1.0 (no Claude tier and no published vendor figure): {v['fallback_requests']:,}",
                 "factor sources (requests): " + ', '.join(f"{k} {n:,}" for k, n in v['factor_sources'].items()) + "; all are estimates, not measurements"]
     if i == 'credits':
