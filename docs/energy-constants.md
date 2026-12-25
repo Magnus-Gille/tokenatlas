@@ -37,9 +37,34 @@ The original constants were derived by Couch (2026) from Epoch AI's GPT-4o energ
 | OpenAI (June 2025) | 0.34 Wh / average ChatGPT query | Altman blog post; no stated boundary or methodology |
 | OpenAI (Dec 2026) | 0.33 Wh median / 2.9 Wh mean per ChatGPT/Codex query | Full boundary; cached tokens not counted |
 | Oviedo et al. (arXiv:2509.20241, *Joule* 2026) | 0.31 Wh median (IQR 0.16–0.60); 3.91 Wh median (IQR 2.15–7.05) for long reasoning | From arXiv abstract / OpenAI comparison (earlier audit note below cited *Joule* 2026 as 0.34 Wh, IQR 0.18–0.67) |
+| Samsi et al. (2023) | ~0.5–1.5 Wh / query class (7B–70B GPU-level baselines) | Early open-weights empirical baseline (no KV-cache write/read split) |
 | Epoch AI (2025) | ~0.3 Wh / GPT-4o query | Empirical |
 | AI Energy Score v2 | ~600 mWh/1k output for 70B | Scaled to ~1,200 for 200B+ |
 | Llama 405B measured | ~2,800 mWh/1k output | Batched, with overhead |
+
+## Constant comparison & sensitivity boundary (TOKEN-233, TOKEN-245)
+
+| Dimension | TokenAtlas default | OpenAI (Dec 2026) | Google (Elsworth 2025) | Oviedo et al. (2025–2026) | Samsi et al. (2023) |
+|---|---|---|---|---|---|
+| Fresh input (prefill) | `390` mWh/1k | Per-query only (`0.33` Wh med / `2.9` Wh mean) | Per-query only (`0.24` Wh med) | Per-query only (`0.31` Wh med; `3.91` Wh long reasoning) | Per-query / GPU-level |
+| Cache write | `490` mWh/1k (prefill + 25% surcharge proxy) | Not separated | Not separated | Not separated | Not modeled |
+| Cache read | `15` mWh/1k (~26× discount vs prefill) | **`0` (excluded from boundary)** | Not separated | Not separated | Not modeled |
+| Output (decode) | `1,400` mWh/1k | Per-query only | Per-query only | ~`1,100–1,360` mWh/1k full-stack eq. | Higher on unbatched 70B |
+| Direct water | `0.3–1.1` L/kWh (optional ref) | `0.33` L/kWh (`0.97 mL / 2.9 Wh` mean) | `1.08` L/kWh (`0.26 mL / 0.24 Wh` med) | N/A | N/A |
+| Indirect water (US grid) | `2.0–3.8` L/kWh (optional ref, separate) | `2.0–3.8` L/kWh (no/with hydro) | N/A | N/A | N/A |
+| CO2e (US grid, loc.-based) | `0.45–0.52` kg/kWh (optional ref) | `0.45–0.52` kg/kWh (`0.15 g / 0.33 Wh` to `1.5 g / 2.9 Wh`) | N/A | N/A | N/A |
+
+**Why the default constants are unchanged:** TokenAtlas keeps `E_IN = 390`, `E_CW = 490`, `E_CACHE = 15`, and `E_OUT = 1,400` mWh/1k tokens so comparisons across historical reports and tests stay stable. Because OpenAI (Dec 2026) excludes cached tokens from its published boundary while cache reads dominate coding-agent workloads, TokenAtlas also exposes a **zero-cache-read sensitivity scenario** (`no_cache_mid_mwh` / `no_cache_energy_wh`, where `cache_read = 0`) alongside the default estimate in `energy.py`, `insights.py`, and the energy card disclosure.
+
+## Optional water and CO2e reference factors (TOKEN-247)
+
+These optional order-of-magnitude reference ranges are derived from the energy estimate (kWh) and exposed only inside the collapsed "How it is computed" disclosure and as additive fields in the `energy` insight fact (`environmental_reference`):
+
+- **Direct water:** `0.3–1.1 L/kWh` (OpenAI 2026 mean `0.97 mL / 2.9 Wh` to Google Elsworth 2025 `0.26 mL / 0.24 Wh`).
+- **Indirect water (US grid only):** `2.0–3.8 L/kWh` (OpenAI 2026, without / with hydropower).
+- **CO2e (US grid, location-based):** `0.45–0.52 kg/kWh` (OpenAI 2026 `0.15 g / 0.33 Wh` to `1.5 g / 2.9 Wh`).
+
+**Caveats:** US-grid-only; real impact depends heavily on provider datacenter locations, cooling design, and hydropower accounting. **Direct and indirect water are reported separately and MUST NOT be summed.**
 
 ## Key uncertainties
 

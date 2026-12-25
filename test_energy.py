@@ -269,5 +269,59 @@ class ReportPage(unittest.TestCase):
             self.assertEqual(set(re.findall(r'\{(\w+)\}', TEXTS['sv'][key])), set(re.findall(r'\{(\w+)\}', TEXTS['en'][key])), key)
 
 
+class EnvironmentalReferenceAndSensitivity(unittest.TestCase):
+    def test_no_cache_scenario_excludes_cache_read(self):
+        t = tokens(fresh=2000, cr=10000, cw=1000, out=500)
+        p = energy.parts(t)
+        self.assertEqual(energy.mid_mwh(t), 2120)
+        self.assertEqual(energy.no_cache_mwh(p), 1970)  # 2120 - 150 cache_read
+
+    def test_environmental_reference_ranges_and_caveats(self):
+        ref = energy.environmental_reference(1_000_000)  # 1 kWh
+        self.assertEqual(ref['scope'], 'us_grid_only')
+        self.assertFalse(ref['sum_water'])
+        self.assertEqual(ref['factors']['water_direct_l_per_kwh'], [0.3, 1.1])
+        self.assertEqual(ref['factors']['water_indirect_l_per_kwh'], [2.0, 3.8])
+        self.assertEqual(ref['factors']['co2e_kg_per_kwh'], [0.45, 0.52])
+        self.assertAlmostEqual(ref['water_direct_l']['low'], 0.3, 9)
+        self.assertAlmostEqual(ref['water_direct_l']['high'], 1.1, 9)
+        self.assertAlmostEqual(ref['water_indirect_l']['low'], 2.0, 9)
+        self.assertAlmostEqual(ref['water_indirect_l']['high'], 3.8, 9)
+        self.assertAlmostEqual(ref['co2e_kg']['low'], 0.45, 9)
+        self.assertAlmostEqual(ref['co2e_kg']['high'], 0.52, 9)
+
+    def test_fact_and_render_text_include_sensitivity_and_env_ref(self):
+        res = cost_facts(dataset(), TABLE)
+        v = by_id(res)['energy']['values']
+        # sonnet cache_read = 1,000,000 / 1000 * 15 * 0.6 = 9,000 mWh
+        self.assertAlmostEqual(v['no_cache_mid_mwh'], 71580 - 9000, 6)
+        self.assertAlmostEqual(v['no_cache_energy_wh'], 62.58, 6)
+        self.assertEqual(v['environmental_reference']['scope'], 'us_grid_only')
+        self.assertFalse(v['environmental_reference']['sum_water'])
+        text = insights.render_text(res)
+        self.assertIn('sensitivity (OpenAI-style zero cache read)', text)
+        self.assertIn('direct and indirect water NOT summed', text)
+        self.assertIn('0.3–1.1 L/kWh', text)
+        self.assertIn('2.0–3.8 L/kWh', text)
+        self.assertIn('0.45–0.52 kg/kWh', text)
+
+    def test_report_payload_and_disclosure_hooks(self):
+        rep = build_report(dataset(), {}, redact=False, table=TABLE, now=datetime(2026, 9, 10, tzinfo=timezone.utc))
+        er = rep['energy']['environmental_reference']
+        self.assertEqual(er['water_direct_l_per_kwh'], [0.3, 1.1])
+        self.assertEqual(er['water_indirect_l_per_kwh'], [2.0, 3.8])
+        self.assertEqual(er['co2e_kg_per_kwh'], [0.45, 0.52])
+        self.assertEqual(er['scope'], 'us_grid_only')
+        self.assertFalse(er['sum_water'])
+        # Inside collapsed energy-more disclosure, after energy-sources
+        self.assertLess(TEMPLATE.index('id="energy-more"'), TEMPLATE.index('id="energy-nocache"'))
+        self.assertLess(TEMPLATE.index('id="energy-nocache"'), TEMPLATE.index('id="energy-env-ref"'))
+        self.assertLess(TEMPLATE.index('id="energy-env-ref"'), TEMPLATE.index('</details>', TEMPLATE.index('id="energy-more"')))
+        self.assertIn('NOT summed', TEXTS['en']['nrg_env_ref'])
+        self.assertIn('INTE summeras', TEXTS['sv']['nrg_env_ref'])
+        self.assertIn('NOT summed', TEXTS['en']['ins_a_energy_env_ref'])
+        self.assertIn('INTE summeras', TEXTS['sv']['ins_a_energy_env_ref'])
+
+
 if __name__ == '__main__':
     unittest.main()
