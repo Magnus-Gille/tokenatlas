@@ -143,6 +143,23 @@ class RefreshErrors(Base):
         self.assertNotEqual(by['codex']['status'], 'absent')
         self.assertEqual(code, 1, out)
 
+    def test_permission_error_exit_code_even_when_path_exists_swallows_it(self):
+        """Python 3.12+/3.14 Path.exists() returns False on PermissionError; refresh must still exit 1, not 3."""
+        self.claude()
+        target = why.CODEX_SESSIONS
+        real_stat = os.stat
+        def fake_stat(path, *args, **kwargs):
+            if str(path) in (str(target), str(target.parent / 'archived_sessions')):
+                raise PermissionError(13, 'Permission denied', str(path))
+            return real_stat(path, *args, **kwargs)
+        with patch.object(Path, 'exists', return_value=False), \
+             patch.object(Path, 'is_dir', return_value=False), \
+             patch('os.stat', side_effect=fake_stat):
+            code, out, _ = self.run_cli('refresh', '--all')
+        by = {x['harness']: x for x in json.loads(out)['harnesses']}
+        self.assertNotEqual(by['codex']['status'], 'absent')
+        self.assertEqual(code, 1, out)
+
     def test_wrong_type_root_is_not_absent(self):
         self.claude()
         why.CODEX_SESSIONS.parent.mkdir(parents=True)
