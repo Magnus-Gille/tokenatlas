@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented in this file. The project follows Semantic Versioning.
 
+## [Unreleased]
+
+### Fixed
+
+- `tokenatlas refresh` now uses the existing `os.stat()`-based `_present()` helper instead of `Path.exists()` when classifying missing roots, so a `PermissionError` on Python 3.12+/3.14 exits with code `1` rather than being misreported as absent with exit code `3` (TOKEN-303).
+- `tokenatlas.cloud_sync._schema()` ignores `sqlite3.OperationalError: duplicate column name` when concurrent processes migrate a pre-revision `dirty` table to add `rev` (TOKEN-222).
+- `tokenatlas.cloud_sync._get()` performs a single bounded retry on transient HTTP `502`/`503`/`504` responses, honoring a capped numeric `Retry-After` header (TOKEN-222).
+
 ## [1.39.0] - 2026-12-22
 
 ### Added

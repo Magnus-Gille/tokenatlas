@@ -1523,7 +1523,7 @@ def _main(argv=None):
             entries=result.get('harnesses',result.get('roots',[result]))
             sources=[source for entry in entries for source in entry.get('roots',[entry])]
             missing=[source for source in sources if source.get('status')=='missing']
-            only_absent=missing and all(source.get('root') and not Path(source['root']).exists() for source in missing)
+            only_absent=missing and all(source.get('root') and not _present(source['root']) for source in missing)
             status=3 if result.get('status')=='missing' and only_absent and all(source.get('status') in ('ok','absent','missing') for source in sources) else 1
             exc=CLIError('Some sources could not be refreshed.',status,'Inspect source statuses; run tokenatlas doctor --json.')
             exc.details=result
