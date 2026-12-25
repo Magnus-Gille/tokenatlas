@@ -44,8 +44,56 @@ class Modes(unittest.TestCase):
                 p._draw()
         text = out.getvalue()
         self.assertIn('\r', text)
-        self.assertIn('Read history 1,240/3,410 files 12.3 s', text)
+        self.assertIn('Read history 1,240/3,410 files 12.3 s ETA 21.5 s', text)
         self.assertTrue(text.endswith('✓ Read history (12.3 s)\n'), repr(text))
+
+    def test_tty_live_tick_shows_detail_elapsed_and_ratio_eta(self):
+        out = Stream(); p, clock = make(out)
+        with p:
+            with p.step('Read history'):
+                p.note('decoding'); p.count(25, 100, 'rows'); clock.now = 2.0
+                p._draw()
+        text = out.getvalue()
+        self.assertNotIn('\x1b', text)
+        self.assertIn('Read history decoding 25/100 rows 2.0 s ETA 6.0 s', text)
+
+    def test_tty_live_tick_shows_eta_from_prior_duration_and_hides_on_overrun(self):
+        out = Stream(); p, clock = make(out)
+        with p:
+            with p.step('Read history', estimate=10.0):
+                p.note('loading'); clock.now = 2.5; p._draw()
+                mark = len(out.getvalue())
+                clock.now = 12.0; p._draw()
+                overrun = out.getvalue()[mark:]
+        self.assertIn('Read history loading 2.5 s ETA 7.5 s', out.getvalue())
+        self.assertIn('12.0 s', overrun)
+        self.assertNotIn('ETA', overrun)
+
+    def test_tty_live_tick_formats_minutes_eta(self):
+        out = Stream(); p, clock = make(out)
+        with p:
+            with p.step('Read history'):
+                p.count(10, 100, 'rows'); clock.now = 10.0; p._draw()
+        self.assertIn('10/100 rows 10.0 s ETA 1m30s', out.getvalue())
+
+    def test_non_tty_ignores_eta_and_details(self):
+        out = Stream(tty=False); p, clock = make(out)
+        with p:
+            with p.step('Read history', estimate=10.0):
+                p.note('decoding'); p.count(1, 4, 'rows'); clock.now = 2.0; p._draw()
+        self.assertEqual((p.mode, out.getvalue(), p.thread), ('off', '', None))
+
+    def test_plain_mode_stays_clean_lines_with_estimate_and_details(self):
+        out = Stream(tty=True); p, clock = make(out, {'TOKENATLAS_PROGRESS': '1'})
+        with p:
+            with p.step('Read history', estimate=10.0):
+                p.note('decoding'); p.count(1, 4, 'rows'); clock.now = 2.5
+        text = out.getvalue()
+        self.assertEqual(text, 'Read history ...\nRead history done (2.5 s)\n')
+        self.assertNotIn('\r', text)
+        self.assertNotIn('\x1b', text)
+        self.assertNotIn('ETA', text)
+        self.assertIsNone(p.thread)
 
     def test_the_live_line_is_cleared_with_spaces_not_ansi(self):
         out = Stream(); p, clock = make(out)
@@ -104,10 +152,23 @@ class Failure(unittest.TestCase):
                     self.assertTrue(thread.is_alive())
                     raise KeyboardInterrupt
         self.assertFalse(thread.is_alive())
+        self.assertIsNone(p.thread)
         self.assertIn('✗ Read history', out.getvalue())
         self.assertNotIn('✓', out.getvalue())
         self.assertTrue(out.getvalue().endswith('\n'))
         self.assertEqual(p.drawn, 0)
+
+    def test_runtime_error_stops_ticker_with_no_leftover_thread(self):
+        out = Stream(); p, _ = make(out)
+        with self.assertRaises(RuntimeError):
+            with p:
+                with p.step('Read history', estimate=5.0):
+                    thread = p.thread
+                    self.assertTrue(thread.is_alive())
+                    raise RuntimeError('boom')
+        self.assertFalse(thread.is_alive())
+        self.assertIsNone(p.thread)
+        self.assertIn('✗ Read history', out.getvalue())
 
     def test_close_stops_the_thread_with_a_step_still_open(self):
         out = Stream(); p, _ = make(out)
