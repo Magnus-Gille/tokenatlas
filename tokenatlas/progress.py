@@ -21,7 +21,18 @@ def _encodes(stream,text):
 
 class Step:
     """Handle of a running step; set .failed (collect's exit codes) to end it as failed without an exception."""
-    def __init__(self,label,start,depth):self.label,self.start,self.depth,self.failed=label,start,depth,False
+    def __init__(self,label,start,depth,estimate=None):
+        self.label,self.start,self.depth,self.failed=label,start,depth,False
+        self.estimate=estimate
+        self.count_done=self.count_total=None
+
+
+def _format_eta(seconds):
+    """Compact human-readable ETA (seconds or minutes+seconds); empty when unknown or negative."""
+    if seconds is None or seconds<0:return ''
+    if seconds<60:return f'ETA {seconds:.1f} s'
+    mins,secs=divmod(int(round(seconds)),60)
+    return f'ETA {mins}m{secs:02d}s'
 
 
 class Progress:
@@ -51,11 +62,22 @@ class Progress:
     def _clear(self):
         if self.drawn:self._write('\r'+' '*min(self.drawn,self._fit())+'\r');self.drawn=0  # never wider than the terminal now: a wrapped blank leaves rows behind
 
+    def _eta(self,step,elapsed):
+        """Estimated seconds remaining from count ratio, else from an explicit prior-duration estimate; None when unknown."""
+        if step.count_done is not None and step.count_total is not None and 0<step.count_done<step.count_total and elapsed>0:
+            return elapsed*(step.count_total-step.count_done)/step.count_done
+        if step.estimate is not None and step.estimate>0:
+            remaining=step.estimate-elapsed
+            return remaining if remaining>0 else None
+        return None
+
     def _draw(self):
         if self.mode!='live' or not self.steps or self.paused:return
         step=self.steps[-1]
         outer=self.steps[0].label if len(self.steps)>1 else ''
-        parts=[f'{outer}: ' if outer else '',step.label,f' {self.note_text}' if self.note_text else '',f' {self.count_text}' if self.count_text else '',f' {self.clock()-step.start:.1f} s']
+        elapsed=max(self.clock()-step.start,0.0)
+        eta=_format_eta(self._eta(step,elapsed))
+        parts=[f'{outer}: ' if outer else '',step.label,f' {self.note_text}' if self.note_text else '',f' {self.count_text}' if self.count_text else '',f' {elapsed:.1f} s',f' {eta}' if eta else '']
         line=f'{self.spin[self.frame%len(self.spin)]} {"".join(parts)}'
         self.frame+=1
         cols=self._fit();line=line[:cols]
@@ -76,10 +98,10 @@ class Progress:
 
     # API
     @contextlib.contextmanager
-    def step(self,label):
+    def step(self,label,estimate=None):
         """A phase. Top-level steps leave a '✓ label (12.3 s)' line (or '✗' when the body raised); a step inside another only renames the live line."""
         with self.lock:
-            step=Step(label,self.clock(),len(self.steps));self.steps.append(step);self.count_text=self.note_text=''
+            step=Step(label,self.clock(),len(self.steps),estimate=estimate);self.steps.append(step);self.count_text=self.note_text=''
             if self.mode=='plain' and not step.depth:self._write(f'{label} ...\n')
             elif self.mode=='live':
                 if self.thread is None:self.thread=threading.Thread(target=self._run,daemon=True,name='tokenatlas-progress');self.thread.start()
@@ -94,7 +116,11 @@ class Progress:
                                               else f'{label} {"failed" if step.failed else "done"} ({self.clock()-step.start:.1f} s)\n')
 
     def count(self,done,total,unit='files'):
-        with self.lock:self.count_text=f'{done:,}/{total:,} {unit}'
+        with self.lock:
+            self.count_text=f'{done:,}/{total:,} {unit}'
+            if self.steps:
+                self.steps[-1].count_done=done
+                self.steps[-1].count_total=total
 
     def note(self,text):
         with self.lock:self.note_text=str(text or '')
@@ -145,7 +171,7 @@ def finish():
     if _current.mode=='live':stop()
 
 
-def step(label):return _current.step(label)
+def step(label,estimate=None):return _current.step(label,estimate=estimate)
 def count(done,total,unit='files'):_current.count(done,total,unit)
 def note(text):_current.note(text)
 def suspend():return _current.suspend()

@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented in this file. The project follows Semantic Versioning.
 
+## [Unreleased]
+
+### Added
+
+- Live progress on stderr terminals now shows ETA (from row/file count ratio or an explicit prior-duration estimate, formatted as seconds or `NmSSs` and hidden on overrun) and live sub-step details/row counts during `Read history` (`strings`, `sources`, `decoding`, `filtering`, `sorting`, `resolving projects`, `limit events`, `subscriptions`) while keeping non-TTY, `TOKENATLAS_PROGRESS=1`, and `--json` stdout unchanged (TOKEN-232).
+
 ## [1.39.0] - 2026-12-22
 
 ### Added
