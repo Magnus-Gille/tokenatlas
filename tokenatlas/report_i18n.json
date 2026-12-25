@@ -1001,7 +1001,11 @@
 "analytics_cost_summary": "Total prissatt kostnad {cost} ({priced} av {requests} anrop) · Snitt {cost_per_turn}/tur",
 "analytics_turns_day_summary": "{date} · {total} turer ({requests} anrop)",
 "analytics_cost_day_summary": "{date} · {total} ({requests} anrop)",
-"analytics_turns_unit": "turer"
+"analytics_turns_unit": "turer",
+"nrg_nocache": "Känslighetsscenario (OpenAI-stil, cache read = 0): {val}",
+"nrg_env_ref": "Valfri referens för USA:s elnät (storleksordning, ej mätning — direkt och indirekt vatten redovisas separat och får INTE summeras): direkt vatten {wd} (0,3–1,1 L/kWh), indirekt vatten {wi} (2,0–3,8 L/kWh, utan/med vattenkraft), CO2e {co2} (0,45–0,52 kg/kWh, platsbaserat). Gäller endast USA:s elnät och beror på leverantörens datacenter och redovisning av vattenkraft.",
+"ins_a_energy_no_cache": "Känslighetsscenario (no_cache_energy_wh): ett OpenAI-liknande alternativ där cache read-tokens räknas som 0 mWh. Standardkonstanterna (390/1 400/15/490) ändras inte.",
+"ins_a_energy_env_ref": "Valfri vatten- och CO2e-referens (endast USA:s elnät, storleksordning): direkt vatten 0,3–1,1 L/kWh (OpenAI 2026 0,97 mL / 2,9 Wh till Google Elsworth 2025 0,26 mL / 0,24 Wh), indirekt vatten 2,0–3,8 L/kWh (OpenAI 2026, utan/med vattenkraft) och platsbaserat CO2e 0,45–0,52 kg/kWh (OpenAI 2026 0,15 g / 0,33 Wh till 1,5 g / 2,9 Wh). Beror på leverantörens datacenter och redovisning av vattenkraft; direkt och indirekt vatten redovisas separat och får INTE summeras."
 },
 "en": {
 "surf_label": "Surface (local / cloud)",
@@ -2023,6 +2027,10 @@
 "analytics_cost_summary": "Total priced cost {cost} ({priced} of {requests} calls) · Avg {cost_per_turn}/turn",
 "analytics_turns_day_summary": "{date} · {total} turns ({requests} calls)",
 "analytics_cost_day_summary": "{date} · {total} ({requests} calls)",
-"analytics_turns_unit": "turns"
+"analytics_turns_unit": "turns",
+"nrg_nocache": "Sensitivity scenario (OpenAI-style, cache read = 0): {val}",
+"nrg_env_ref": "Optional US-grid reference (order of magnitude, not a measurement — direct and indirect water are reported separately and NOT summed): direct water {wd} (0.3–1.1 L/kWh), indirect water {wi} (2.0–3.8 L/kWh, without/with hydropower), CO2e {co2} (0.45–0.52 kg/kWh, location-based). US grid only; depends on provider data centers and hydropower accounting.",
+"ins_a_energy_no_cache": "Sensitivity scenario (no_cache_energy_wh): an OpenAI-style boundary where cache-read tokens carry zero energy. Default constants (390/1,400/15/490) remain unchanged.",
+"ins_a_energy_env_ref": "Optional water and CO2e reference (US grid only, order of magnitude): direct water 0.3–1.1 L/kWh (OpenAI 2026 mean 0.97 mL / 2.9 Wh to Google Elsworth 2025 0.26 mL / 0.24 Wh), indirect water 2.0–3.8 L/kWh (OpenAI 2026, without/with hydropower), and location-based CO2e 0.45–0.52 kg/kWh (OpenAI 2026 0.15 g / 0.33 Wh to 1.5 g / 2.9 Wh). Depends on provider data centers and hydropower accounting; direct and indirect water are reported separately and NOT summed."
 }
 }
