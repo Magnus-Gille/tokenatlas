@@ -6,6 +6,7 @@ All notable changes to this project are documented in this file. The project fol
 
 ### Added
 
+- Live progress on stderr terminals now shows ETA (from row/file count ratio or an explicit prior-duration estimate, formatted as seconds or `NmSSs` and hidden on overrun) and live sub-step details/row counts during `Read history` (`strings`, `sources`, `decoding`, `filtering`, `sorting`, `resolving projects`, `limit events`, `subscriptions`) while keeping non-TTY, `TOKENATLAS_PROGRESS=1`, and `--json` stdout unchanged (TOKEN-232).
 - Optional order-of-magnitude US-grid water and CO2e reference estimates inside the energy card's collapsed "How it is computed" disclosure and as additive `environmental_reference` fields on the `energy` insight fact and report payload: direct water `0.3–1.1 L/kWh`, indirect water `2.0–3.8 L/kWh` (reported separately and NOT summed), and location-based CO2e `0.45–0.52 kg/kWh`, with explicit US-grid, datacenter, and hydropower caveats (TOKEN-247).
 - Zero-cache-read sensitivity scenario (`no_cache_mid_mwh` / `no_cache_energy_wh`, OpenAI-style boundary where cache-read tokens carry zero energy) alongside the unchanged default estimate in `energy.py`, `insights.py`, and the energy card disclosure, plus a cross-study constant comparison table (OpenAI 2026, Google 2025, Oviedo 2025–2026, Samsi 2023) in `docs/energy-constants.md` (TOKEN-233, TOKEN-245).
 

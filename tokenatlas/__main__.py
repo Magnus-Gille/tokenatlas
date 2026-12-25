@@ -371,9 +371,15 @@ def _plan_history(history):
     profile=usage_profiles.load(history.path)
     key=(str(history.path),history.revision,history.revision_token,row[0] if row else None,json.dumps(profile.get('plans'),sort_keys=True),json.dumps(profile.get('project_aliases'),sort_keys=True))
     def load():
-        records=_resolved(history,history.records())
+        records=history.records()
+        progress.note('resolving projects')
+        records=_resolved(history,records)
+        progress.note('sorting')
         records.sort(key=lambda r:(r['ts'],r['harness'],r['id']))  # the report's row order (build_report), so the report can reuse what top derived from this list
-        annotated,events=subscriptions.annotate_with_events(records,history.limit_events())
+        progress.note('limit events')
+        events=history.limit_events()
+        progress.note('subscriptions')
+        annotated,events=subscriptions.annotate_with_events(records,events)
         subscriptions.apply_profile(annotated,usage_profiles.load(history.path))  # configured plans, like the report (TOKEN-250)
         return annotated,events,history.project_resolver
     records,events,resolver=shared.history(key,load)
