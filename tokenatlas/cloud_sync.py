@@ -16,6 +16,7 @@ import calendar
 import errno
 import http.client
 import json
+import math
 import os
 import re
 import sqlite3
@@ -33,6 +34,9 @@ PAGE_LIMIT = 1000
 MAX_PAGES = 200  # a runaway server cannot keep one invocation busy forever
 MAX_PAGE_BYTES = 8 * 1024 * 1024
 TIMEOUT = 30.0
+RETRY_STATUSES = (502, 503, 504)
+RETRY_DELAY = 0.5
+MAX_RETRY_DELAY = 5.0
 def _retention_days():
     try:
         return max(1, int(os.environ.get("TOKENATLAS_CLOUD_RETENTION_DAYS", "90")))
@@ -280,34 +284,57 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _retry_delay(headers):
+    """Bounded delay before retrying a transient HTTP error."""
+    raw = headers.get("Retry-After") if headers else None
+    if raw:
+        try:
+            delay = float(raw.strip())
+            if math.isfinite(delay) and delay >= 0:
+                return min(delay, MAX_RETRY_DELAY)
+        except ValueError:
+            pass
+    return RETRY_DELAY
+
+
 def _get(url, token):
-    """(status, headers, body); the service's answer, or CloudSyncError when none arrived."""
+    """(status, headers, body); the service's answer, or CloudSyncError when none arrived.
+
+    Retries once on transient gateway/availability responses (502, 503, 504) with a bounded delay.
+    """
     req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}", "User-Agent": "tokenatlas-sync-cloud/1",
                                                "Accept": "application/x-ndjson"})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}) if re.match(r"http://", url) else urllib.request.ProxyHandler(), _NoRedirect)
-    try:
-        with opener.open(req, timeout=TIMEOUT) as resp:
-            body = bytearray()
-            while len(body) <= MAX_PAGE_BYTES:  # one bounded read() may return less than the body without raising
-                chunk = resp.read(min(64 * 1024, MAX_PAGE_BYTES + 1 - len(body)))
-                if not chunk:
-                    break
-                body += chunk
-            length = resp.headers.get("Content-Length")
-            if len(body) <= MAX_PAGE_BYTES and length is not None and length.strip().isdigit() and int(length) != len(body):
-                raise CloudSyncError("the cloud service's page was cut short (the connection closed early); nothing was stored, try again")
-            return resp.status, resp.headers, bytes(body)
-    except urllib.error.HTTPError as exc:
+    for attempt in range(2):
         try:
-            return exc.code, exc.headers, exc.read(64 * 1024)
-        except (OSError, http.client.HTTPException):
-            return exc.code, exc.headers, b""
-    except CloudSyncError:
-        raise
-    except http.client.IncompleteRead:
-        raise CloudSyncError("the cloud service's page was cut short (the connection closed early); nothing was stored, try again") from None
-    except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
-        raise CloudSyncError(f"the cloud service did not answer ({type(exc).__name__})") from None  # the text can echo request headers
+            with opener.open(req, timeout=TIMEOUT) as resp:
+                body = bytearray()
+                while len(body) <= MAX_PAGE_BYTES:  # one bounded read() may return less than the body without raising
+                    chunk = resp.read(min(64 * 1024, MAX_PAGE_BYTES + 1 - len(body)))
+                    if not chunk:
+                        break
+                    body += chunk
+                length = resp.headers.get("Content-Length")
+                if len(body) <= MAX_PAGE_BYTES and length is not None and length.strip().isdigit() and int(length) != len(body):
+                    raise CloudSyncError("the cloud service's page was cut short (the connection closed early); nothing was stored, try again")
+                return resp.status, resp.headers, bytes(body)
+        except urllib.error.HTTPError as exc:
+            try:
+                body = exc.read(64 * 1024)
+            except (OSError, http.client.HTTPException):
+                body = b""
+            finally:
+                exc.close()
+            if attempt == 0 and exc.code in RETRY_STATUSES:
+                time.sleep(_retry_delay(exc.headers))
+                continue
+            return exc.code, exc.headers, body
+        except CloudSyncError:
+            raise
+        except http.client.IncompleteRead:
+            raise CloudSyncError("the cloud service's page was cut short (the connection closed early); nothing was stored, try again") from None
+        except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
+            raise CloudSyncError(f"the cloud service did not answer ({type(exc).__name__})") from None  # the text can echo request headers
 
 
 # --- local store -------------------------------------------------------------------------------------------------------
@@ -395,8 +422,12 @@ def _schema(c):
         CREATE INDEX IF NOT EXISTS events_session ON events (session_id, rel_path, generation, seq);
     """)
     if "rev" not in [r[1] for r in c.execute("PRAGMA table_info(dirty)")]:  # a store from before revisions
-        with c:
-            c.execute("ALTER TABLE dirty ADD COLUMN rev INTEGER NOT NULL DEFAULT 0")
+        try:
+            with c:
+                c.execute("ALTER TABLE dirty ADD COLUMN rev INTEGER NOT NULL DEFAULT 0")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column" not in str(exc).lower():
+                raise
 
 
 def _state(c, key, default=None):

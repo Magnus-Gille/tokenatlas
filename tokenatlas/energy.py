@@ -31,6 +31,12 @@ VENDOR_FACTORS = {p: round(v[2] / REFERENCE_MWH, 2) for p, v in VENDORS.items()}
 UNCERTAINTY = 3  # low = mid / 3, high = mid x 3
 UNITS = ((1e9, 'MWh'), (1e6, 'kWh'), (1e3, 'Wh'), (1, 'mWh'))  # in mWh
 
+# Optional US-grid order-of-magnitude reference factors (TOKEN-247).
+# Direct and indirect water are reported separately and MUST NOT be summed.
+WATER_DIRECT_L_PER_KWH = (0.3, 1.1)  # OpenAI 2026 mean (0.97 mL / 2.9 Wh) to Google Elsworth 2025 (0.26 mL / 0.24 Wh)
+WATER_INDIRECT_L_PER_KWH = (2.0, 3.8)  # OpenAI 2026, US grid, without / with hydropower
+CO2E_KG_PER_KWH = (0.45, 0.52)  # OpenAI 2026, US grid location-based (0.15 g / 0.33 Wh to 1.5 g / 2.9 Wh)
+
 
 def tier(provider, model):
     """'haiku', 'sonnet' or 'opus' for an Anthropic model whose id names a tier, else None (unweighted)."""
@@ -70,6 +76,31 @@ def parts(tokens, mult=1.0):
 
 def mid_mwh(tokens, mult=1.0):
     return sum(parts(tokens, mult).values())
+
+
+def no_cache_mwh(parts_by_class):
+    """Sensitivity scenario (OpenAI-style boundary): cache_read tokens carry zero energy."""
+    return sum(v for k, v in parts_by_class.items() if k != 'cache_read')
+
+
+def environmental_reference(energy_mwh):
+    """Optional order-of-magnitude US-grid reference ranges for an energy estimate in mWh.
+
+    Direct and indirect water are reported separately and MUST NOT be summed.
+    """
+    kwh = energy_mwh / 1e6
+    return {
+        'water_direct_l': {'low': kwh * WATER_DIRECT_L_PER_KWH[0], 'high': kwh * WATER_DIRECT_L_PER_KWH[1]},
+        'water_indirect_l': {'low': kwh * WATER_INDIRECT_L_PER_KWH[0], 'high': kwh * WATER_INDIRECT_L_PER_KWH[1]},
+        'co2e_kg': {'low': kwh * CO2E_KG_PER_KWH[0], 'high': kwh * CO2E_KG_PER_KWH[1]},
+        'factors': {
+            'water_direct_l_per_kwh': list(WATER_DIRECT_L_PER_KWH),
+            'water_indirect_l_per_kwh': list(WATER_INDIRECT_L_PER_KWH),
+            'co2e_kg_per_kwh': list(CO2E_KG_PER_KWH),
+        },
+        'scope': 'us_grid_only',
+        'sum_water': False,
+    }
 
 
 def bounds(mid):

@@ -827,5 +827,182 @@ class OtelAndDigestDedupeTest(unittest.TestCase):
             self.assertEqual(recs, [("req-dedupe-1", "remote_desktop", 100), ("req-dedupe-2", "remote_desktop", 100)])
 
 
+class RetryAndSchemaRaceTest(unittest.TestCase):
+    def test_schema_ignores_duplicate_column_race_on_dirty_rev(self):
+        class RacingConn:
+            def __init__(self, real):
+                self._real = real
+                self.saw_table_info = False
+
+            def execute(self, sql, *args, **kwargs):
+                if "PRAGMA table_info(dirty)" in sql and not self.saw_table_info:
+                    self.saw_table_info = True
+                    # Pretend another process added `rev` between PRAGMA and ALTER.
+                    self._real.execute("ALTER TABLE dirty ADD COLUMN rev INTEGER NOT NULL DEFAULT 0")
+                    return [("session_id", "session_id")]
+                return self._real.execute(sql, *args, **kwargs)
+
+            def executescript(self, sql):
+                return self._real.executescript(sql)
+
+            def __enter__(self):
+                self._real.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self._real.__exit__(*args)
+
+        real = sqlite3.connect(":memory:")
+        self.addCleanup(real.close)
+        real.execute("CREATE TABLE dirty (session_id TEXT PRIMARY KEY)")
+        cloud_sync._schema(RacingConn(real))
+        cols = [r[1] for r in real.execute("PRAGMA table_info(dirty)")]
+        self.assertIn("rev", cols)
+
+    def test_schema_reraises_non_duplicate_operational_error(self):
+        class FailingConn:
+            def execute(self, sql, *args, **kwargs):
+                if "PRAGMA table_info(dirty)" in sql:
+                    return [("session_id", "session_id")]
+                if "ALTER TABLE dirty" in sql:
+                    raise sqlite3.OperationalError("disk I/O error")
+                return None
+
+            def executescript(self, sql):
+                return None
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with self.assertRaisesRegex(sqlite3.OperationalError, "disk I/O error"):
+            cloud_sync._schema(FailingConn())
+
+    def test_retry_delay_edge_cases(self):
+        cases = [
+            (None, cloud_sync.RETRY_DELAY),
+            ({}, cloud_sync.RETRY_DELAY),
+            ({"Retry-After": ""}, cloud_sync.RETRY_DELAY),
+            ({"Retry-After": "not-a-number"}, cloud_sync.RETRY_DELAY),
+            ({"Retry-After": "-1"}, cloud_sync.RETRY_DELAY),
+            ({"Retry-After": "NaN"}, cloud_sync.RETRY_DELAY),
+            ({"Retry-After": "inf"}, cloud_sync.RETRY_DELAY),
+            ({"Retry-After": "-inf"}, cloud_sync.RETRY_DELAY),
+            ({"Retry-After": "0"}, 0.0),
+            ({"Retry-After": "2.5"}, 2.5),
+            ({"Retry-After": "99"}, cloud_sync.MAX_RETRY_DELAY),
+        ]
+        for headers, expected in cases:
+            with self.subTest(headers=headers):
+                self.assertEqual(cloud_sync._retry_delay(headers), expected)
+
+    def test_get_retries_once_on_503_and_succeeds(self):
+        import urllib.error
+
+        class TrackingHTTPError(urllib.error.HTTPError):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+                super().close()
+
+        class FakeResp:
+            status = 200
+            headers = {"Content-Length": "2"}
+            def __init__(self):
+                self._chunks = [b"ok", b""]
+            def read(self, _n):
+                return self._chunks.pop(0)
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        for code in (502, 503, 504):
+            with self.subTest(status=code):
+                calls = []
+                errors = []
+                class FakeOpener:
+                    def open(self, req, timeout=None):
+                        calls.append(req.full_url)
+                        if len(calls) == 1:
+                            err = TrackingHTTPError(req.full_url, code, "Transient", {"Retry-After": "1"}, None)
+                            errors.append(err)
+                            raise err
+                        return FakeResp()
+
+                with mock.patch("urllib.request.build_opener", return_value=FakeOpener()), \
+                     mock.patch("tokenatlas.cloud_sync.time.sleep") as sleep_mock:
+                    status, _headers, body = cloud_sync._get("https://example.invalid/v1/events", "tok")
+                self.assertEqual((status, body), (200, b"ok"))
+                self.assertEqual(len(calls), 2)
+                self.assertTrue(errors[0].closed)
+                sleep_mock.assert_called_once_with(1.0)
+
+    def test_get_retries_only_once_on_persistent_503(self):
+        import urllib.error
+
+        class TrackingHTTPError(urllib.error.HTTPError):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+                super().close()
+
+        calls = []
+        errors = []
+        class FakeOpener:
+            def open(self, req, timeout=None):
+                calls.append(req.full_url)
+                err = TrackingHTTPError(req.full_url, 503, "Service Unavailable", {"Retry-After": "99"}, None)
+                errors.append(err)
+                raise err
+
+        with mock.patch("urllib.request.build_opener", return_value=FakeOpener()), \
+             mock.patch("tokenatlas.cloud_sync.time.sleep") as sleep_mock:
+            status, _headers, _body = cloud_sync._get("https://example.invalid/v1/events", "tok")
+        self.assertEqual(status, 503)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(all(e.closed for e in errors))
+        sleep_mock.assert_called_once_with(cloud_sync.MAX_RETRY_DELAY)
+
+    def test_get_does_not_retry_non_transient_status(self):
+        import urllib.error
+
+        class TrackingHTTPError(urllib.error.HTTPError):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+                super().close()
+
+        for code in (404, 500):
+            with self.subTest(status=code):
+                calls = []
+                errors = []
+                class FakeOpener:
+                    def open(self, req, timeout=None):
+                        calls.append(req.full_url)
+                        err = TrackingHTTPError(req.full_url, code, "Error", {}, None)
+                        errors.append(err)
+                        raise err
+
+                with mock.patch("urllib.request.build_opener", return_value=FakeOpener()), \
+                     mock.patch("tokenatlas.cloud_sync.time.sleep") as sleep_mock:
+                    status, _headers, _body = cloud_sync._get("https://example.invalid/v1/events", "tok")
+                self.assertEqual(status, code)
+                self.assertEqual(len(calls), 1)
+                self.assertTrue(errors[0].closed)
+                sleep_mock.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

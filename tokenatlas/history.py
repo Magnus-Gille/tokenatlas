@@ -1218,6 +1218,9 @@ class History:
                     return []
                 where.append(f'o.{column}=?'); params.append(found[0])
         where = ('WHERE ' + ' AND '.join(where)) if where else ''
+        live = progress.current().mode == 'live'
+        if live:
+            progress.note('strings')
         strings = {r[0]: r[1] for r in c.execute('SELECT id,value FROM strings')}
         wanted = None
         if sessions is not None:
@@ -1225,6 +1228,11 @@ class History:
             wanted = {(ids[h], ids[s]) for h, s in sessions if h in ids and s in ids}
             if not wanted:
                 return []
+        total = None
+        if live and wanted is None:
+            total = c.execute(f'SELECT count(*) FROM observations o {where}', params).fetchone()[0]
+        if live:
+            progress.note('sources')
         paths = {}
         if wanted is None:
             for observation, path in c.execute('SELECT s.observation,f.path FROM sources s JOIN files f ON f.id=s.file'
@@ -1241,15 +1249,28 @@ class History:
         gc.disable()  # hundreds of thousands of small, long-lived dicts: each full collection would scan them all again for nothing
         try:
             result = []
+            if live:
+                progress.note('decoding')
             harness_at, session_at = 1 + COLUMNS.index('harness'), 1 + COLUMNS.index('session')
-            for row in c.execute(f'SELECT o.id,{",".join("o." + n for n in COLUMNS)} FROM observations o {where}', params):
+            for index, row in enumerate(c.execute(f'SELECT o.id,{",".join("o." + n for n in COLUMNS)} FROM observations o {where}', params), 1):
+                if live and (index == 1 or index % 2000 == 0):
+                    if total is not None:
+                        progress.count(index, total, 'rows')
+                    else:
+                        progress.note(f'decoding {index:,} rows')
                 if wanted is not None and (row[harness_at], row[session_at]) not in wanted:
                     continue
                 item = _decode((*row[1:first], *map(lookup, row[first:last]), *row[last:]))
                 item['sources'] = sorted(paths.get(row[0], ()))
                 result.append(item)
+            if live and total is not None:
+                progress.count(total, total, 'rows')
             if not include_limit_events:
+                if live:
+                    progress.note('filtering')
                 result = [r for r in result if not is_limit_event(r)]
+            if live:
+                progress.note('sorting')
             return sorted(result,key=lambda x:(x['ts'],x['provider'],x['id']))
         finally:
             if collecting:
