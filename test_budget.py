@@ -1425,6 +1425,58 @@ class DesktopAutoBudgetTests(unittest.TestCase):
         self.assertEqual(pts, [])
         self.assertGreaterEqual(skipped.get('ambiguous', 0), 1)
 
+    def test_derive_auto_trims_isolated_statusline_and_hit_outliers_but_keeps_plan_change(self):
+        from datetime import datetime, timedelta, timezone
+        base = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+        def pt(day, usd, src='statusline', win_day=None):
+            t = base + timedelta(days=day)
+            return dict(harness='claude', minutes=10080, plan=None, source=src,
+                        usd=usd, cost=usd * 0.1, percent=10.0, at=t,
+                        window_end=base + timedelta(days=day + 1 if win_day is None else win_day))
+        # Realistic Magnus-like weekly spread: 12/15-like tight cluster plus cloud-blind low and reset-skewed high in same window.
+        points = [pt(0, 550, win_day=3), pt(1, 590, win_day=3), pt(2, 610, win_day=3),
+                  pt(7, 460, win_day=10), pt(8, 46.32, win_day=10), pt(9, 2135.02, win_day=10)]
+        res = budget.derive_auto(points)
+        entry = res[('claude', 10080, None)]
+        self.assertTrue(entry['used'])
+        self.assertEqual(entry['points'], 4)
+        self.assertEqual(entry['excluded_outliers']['count'], 2)
+        self.assertLessEqual(entry['spread'][1] / entry['spread'][0], budget.AUTO_MAX_SPREAD)
+        # Single newer low limit_hit (e.g. cloud-blind Dec 18 $6.73) is trimmed when >= 6 points exist.
+        hit_pts = [pt(0, 80, 'limit_hit'), pt(1, 75), pt(2, 90), pt(3, 85), pt(4, 70), pt(7, 6.73, 'limit_hit')]
+        hit_entry = budget.derive_auto(hit_pts)[('claude', 10080, None)]
+        self.assertTrue(hit_entry['used'])
+        self.assertEqual(hit_entry['excluded_outliers']['count'], 1)
+        # Real plan change persisting for >= AUTO_MIN_WINDOWS newer windows must NOT be trimmed.
+        plan_change = [pt(0, 500), pt(1, 520), pt(2, 510), pt(3, 505), pt(10, 90), pt(17, 95)]
+        pc_entry = budget.derive_auto(plan_change)[('claude', 10080, None)]
+        self.assertFalse(pc_entry['used'])
+        self.assertIn('points disagree', pc_entry['not_used'])
+
+    def test_derive_auto_respects_min_points_share_upgrade_and_renders_outliers(self):
+        from datetime import datetime, timedelta, timezone
+        base = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+        def pt(day, usd, win_day=None):
+            t = base + timedelta(days=day)
+            return dict(harness='claude', minutes=10080, plan=None, source='statusline',
+                        usd=usd, cost=usd * 0.1, percent=10.0, at=t,
+                        window_end=base + timedelta(days=day + 1 if win_day is None else win_day))
+        # 5 points (< AUTO_TRIM_MIN_POINTS = 6) must NOT be trimmed.
+        five = [pt(0, 500), pt(1, 510), pt(2, 520), pt(3, 505), pt(4, 45)]
+        self.assertFalse(budget.derive_auto(five)[('claude', 10080, None)]['used'])
+        # Real upgrade (2 newer high windows) must NOT be trimmed.
+        upgrade = [pt(0, 100), pt(1, 105), pt(2, 110), pt(3, 98), pt(10, 500), pt(17, 520)]
+        self.assertFalse(budget.derive_auto(upgrade)[('claude', 10080, None)]['used'])
+        # Band edges med/2 and 2*med are kept inclusive.
+        edges = [pt(0, 100), pt(1, 100), pt(2, 100), pt(3, 50), pt(4, 200), pt(5, 500, win_day=5)]
+        edge_auto = budget.derive_auto(edges)
+        edge_entry = edge_auto[('claude', 10080, None)]
+        self.assertTrue(edge_entry['used'])
+        self.assertEqual(edge_entry['points'], 5)
+        self.assertEqual(edge_entry['excluded_outliers'], {'count': 1, 'min_usd': 500.0, 'max_usd': 500.0})
+        rendered = budget.render({'readings': [], 'budgets': []}, {}, base + timedelta(days=6), 8, edge_auto)
+        self.assertIn('1 outlier $500.00 excluded', rendered)
+
 
 if __name__ == '__main__':
     unittest.main()
