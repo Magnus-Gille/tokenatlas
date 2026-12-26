@@ -1296,5 +1296,135 @@ class AntigravityQuotaCompareTests(unittest.TestCase):
                 budget.forget(path, 'antigravity', '5h')
 
 
+class DesktopAutoBudgetTests(unittest.TestCase):
+    def test_read_claude_desktop_reads_only_unanchored_desktop_rows(self):
+        from tokenatlas import quota_share
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / 'claude-quota.jsonl'
+            rows = [
+                {'ts': '2026-12-20T10:00:00+00:00', 'source': 'claude-desktop',
+                 'five_hour': {'used_percent': 10.0, 'resets_at': None},
+                 'seven_day': {'used_percent': 20.0, 'resets_at': None}},
+                {'ts': '2026-12-20T11:00:00+00:00', 'source': 'statusline',
+                 'five_hour': {'used_percent': 15.0, 'resets_at': '2026-12-20T15:00:00+00:00'}},
+                {'ts': '2026-12-20T12:00:00+00:00', 'source': 'claude-desktop',
+                 'five_hour': {'used_percent': 25.0, 'resets_at': '2026-12-20T15:00:00+00:00'},
+                 'seven_day': {'used_percent': 30.0, 'resets_at': None}},
+            ]
+            p.write_text('\n'.join(json.dumps(r) for r in rows) + '\n')
+            got = quota_share.read_claude_desktop(p)
+            self.assertEqual(len(got), 2)
+            self.assertEqual(got[0][2], ((300, 10.0), (10080, 20.0)))
+            self.assertEqual(got[1][2], ((10080, 30.0),))
+            strict, bad = quota_share.read_claude(p)
+            self.assertEqual(bad, 0)
+            self.assertEqual(len(strict), 2)  # desktop row with resets_at=None skipped by strict reader
+
+    def test_auto_points_derives_from_desktop_readings_and_respects_resets(self):
+        from datetime import datetime, timedelta, timezone
+        from tokenatlas import pricing
+        t0 = datetime(2026, 12, 22, 10, 0, tzinfo=timezone.utc)
+        t1 = t0 + timedelta(hours=1)
+        t2 = t0 + timedelta(hours=2)
+        t3 = t0 + timedelta(hours=3)
+        # Load real prices.json to also verify claude-opus-5-6 and claude-sonnet-5-6 are priced.
+        real_table = pricing.load_prices()
+        r_opus = rec('claude', t0 + timedelta(minutes=30))
+        r_opus.update(provider='anthropic', model='claude-opus-5-6',
+                      tokens={'fresh_input': 1_000_000, 'cache_write': 0, 'cache_read': 0, 'output': 200_000})
+        r_sonnet = rec('claude', t0 + timedelta(hours=1, minutes=30))
+        r_sonnet.update(provider='anthropic', model='claude-sonnet-5-6',
+                        tokens={'fresh_input': 1_000_000, 'cache_write': 0, 'cache_read': 0, 'output': 200_000})
+        desktop = [
+            (t0, t0.isoformat(), [(10080, 10.0)]),
+            (t1, t1.isoformat(), [(10080, 20.0)]),  # +10%, $8.00 opus-5-6 -> $80
+            (t2, t2.isoformat(), [(10080, 30.0)]),  # +10%, $4.00 sonnet-5-6 -> $40
+            (t3, t3.isoformat(), [(10080, 5.0)]),   # reset: must not emit a point
+        ]
+        pts, skipped = budget.auto_points([r_opus, r_sonnet], [], [], real_table, desktop_readings=desktop)
+        self.assertEqual(skipped, {})
+        self.assertEqual(len(pts), 2)
+        self.assertAlmostEqual(pts[0]['cost'], 8.0)
+        self.assertAlmostEqual(pts[0]['usd'], 80.0)
+        self.assertAlmostEqual(pts[1]['cost'], 4.0)
+        self.assertAlmostEqual(pts[1]['usd'], 40.0)
+        self.assertEqual(pts[0]['window_end'], pts[1]['window_end'])
+
+    def test_auto_points_skips_desktop_pair_crossing_known_statusline_reset(self):
+        from datetime import datetime, timedelta, timezone
+        t0 = datetime(2026, 12, 22, 10, 0, tzinfo=timezone.utc)
+        t1 = t0 + timedelta(hours=2)
+        due = t0 + timedelta(hours=1)
+        r = rec('claude', t0 + timedelta(minutes=30))
+        snap = dict(harness='claude', account='claude', window=(10080, due.isoformat()),
+                    key=('claude', 'claude', 10080, due.isoformat(), None, 0, 's1'),
+                    t=t0 - timedelta(minutes=10), used_percent=50.0, straggler=False)
+        desktop = [
+            (t0, t0.isoformat(), [(10080, 10.0)]),
+            (t1, t1.isoformat(), [(10080, 25.0)]),
+        ]
+        pts, _ = budget.auto_points([r], [], [snap], TABLE, desktop_readings=desktop)
+        self.assertEqual(pts, [])
+
+    def test_auto_points_skips_desktop_pair_exceeding_max_gap(self):
+        from datetime import datetime, timedelta, timezone
+        t0 = datetime(2026, 12, 22, 10, 0, tzinfo=timezone.utc)
+        t1 = t0 + timedelta(hours=2)  # exceeds 1h DESKTOP_MAX_GAP for 5h window
+        r = rec('claude', t0 + timedelta(minutes=30))
+        desktop = [
+            (t0, t0.isoformat(), [(300, 60.0)]),
+            (t1, t1.isoformat(), [(300, 70.0)]),
+        ]
+        pts, _ = budget.auto_points([r], [], [], TABLE, desktop_readings=desktop)
+        self.assertEqual(pts, [])
+
+    def test_auto_points_snaps_desktop_window_end_and_skips_statusline_overlap(self):
+        from datetime import datetime, timedelta, timezone
+        t0 = datetime(2026, 12, 22, 10, 0, tzinfo=timezone.utc)
+        t1 = t0 + timedelta(hours=1)
+        due = t0 + timedelta(days=3)
+        r_ov = rec('claude', t0 + timedelta(minutes=30))
+        r_ok = rec('claude', t1 + timedelta(minutes=30))
+        snaps = [
+            dict(harness='claude', account='claude', window=(10080, due.isoformat()),
+                 key=('claude', 'claude', 10080, due.isoformat(), None, 0, 's1'),
+                 t=t0, used_percent=10.0, straggler=False),
+            dict(harness='claude', account='claude', window=(10080, due.isoformat()),
+                 key=('claude', 'claude', 10080, due.isoformat(), None, 0, 's1'),
+                 t=t1, used_percent=20.0, straggler=False),
+        ]
+        desktop = [
+            (t0, t0.isoformat(), [(10080, 10.0)]),
+            (t1, t1.isoformat(), [(10080, 20.0)]),  # overlaps statusline [t0, t1]: must NOT double count
+            (t1 + timedelta(hours=1), (t1 + timedelta(hours=1)).isoformat(), [(10080, 30.0)]),  # non-overlapping: snaps to due
+        ]
+        pts, _ = budget.auto_points([r_ov, r_ok], [], snaps, TABLE, desktop_readings=desktop)
+        self.assertEqual(len(pts), 2)
+        self.assertEqual(pts[0]['at'], t1)  # statusline point
+        self.assertEqual(pts[1]['at'], t1 + timedelta(hours=1))  # desktop point
+        self.assertEqual(pts[1]['window_end'], due)
+
+    def test_auto_points_desktop_split_account_skipped_as_ambiguous(self):
+        from datetime import datetime, timedelta, timezone
+        t0 = datetime(2026, 12, 22, 10, 0, tzinfo=timezone.utc)
+        t1 = t0 + timedelta(hours=1)
+        due = t0 + timedelta(days=3)
+        snaps = [
+            dict(harness='claude', account='claude', window=(10080, due.isoformat()),
+                 key=('claude', 'claude', 10080, due.isoformat(), None, 0, 's1'),
+                 t=t0, used_percent=10.0, straggler=False),
+            dict(harness='claude', account='claude', window=(10080, due.isoformat()),
+                 key=('claude', 'claude', 10080, due.isoformat(), None, 1, 's1'),
+                 t=t0, used_percent=30.0, straggler=False),
+        ]
+        desktop = [
+            (t0, t0.isoformat(), [(10080, 10.0)]),
+            (t1, t1.isoformat(), [(10080, 25.0)]),
+        ]
+        pts, skipped = budget.auto_points([rec('claude', t0 + timedelta(minutes=20))], [], snaps, TABLE, desktop_readings=desktop)
+        self.assertEqual(pts, [])
+        self.assertGreaterEqual(skipped.get('ambiguous', 0), 1)
+
+
 if __name__ == '__main__':
     unittest.main()

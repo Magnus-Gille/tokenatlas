@@ -43,6 +43,9 @@ def path_for(db):
 
 
 CACHE_FILE = 'quota-auto-cache.json'
+CACHE_VERSION = 2  # bump when auto-budget derivation logic changes (invalidates stale persisted cache)
+# Maximum gap between two unanchored claude-desktop readings to pair them without risking an unseen window reset.
+DESKTOP_MAX_GAP = {300: timedelta(hours=1), 10080: timedelta(days=1)}
 
 
 def cache_path_for(db):
@@ -539,7 +542,7 @@ def _between(ledger, start, end, inclusive_start=True):
     return (usd[j] - usd[i], bad[j] - bad[i]) if j > i else (0.0, 0)
 
 
-def auto_points(records, hits, snapshots, table):
+def auto_points(records, hits, snapshots, table, desktop_readings=None):
     """(points, skipped): automatic calibration points from evidence already in the history, never stored. A point is {harness, minutes, plan, source,
     usd (list price of the window at 100%), cost, percent, at (datetime), window_end (datetime)}.
     - `limit_hit`: a Claude rejection (five_hour / seven_day) or a Codex `window_full` hit with a known window says the window was at 100% at `at`;
@@ -547,7 +550,10 @@ def auto_points(records, hits, snapshots, table):
     - `statusline`: per Claude window instance, readings are compared with an anchor reading (the first, then each one that moved >= AUTO_RISE points):
       usd = Claude cost after the anchor up to the reading / (rise / 100). Lower readings (a stale idle session) never move the anchor.
     A point whose window holds less than AUTO_MIN_COST, has an unpriced request, runs under another limit id (`other_limit`), has several Claude counters in the window instance (`ambiguous`), has an ambiguous or plan-less Codex request, or whose Codex plan has several
-    accounts is skipped and counted in `skipped` by reason. Ambiguous (id_synthetic) requests and other providers are never in a cost."""
+    accounts is skipped and counted in `skipped` by reason. Ambiguous (id_synthetic) requests and other providers are never in a cost.
+    When `desktop_readings` (unanchored ``claude-desktop`` rows without ``resets_at``, single-account assumption) are given, short monotonic
+    rises (gap <= DESKTOP_MAX_GAP) that do not cross any known statusline/limit-hit reset, do not overlap a split-account window, and are not
+    already covered by a statusline point also contribute `statusline` points; `window_end` snaps to the next known reset when available."""
     points, skipped, seen = [], {}, {}
     skip = lambda why: skipped.__setitem__(why, skipped.get(why, 0) + 1)
     multi = multi_counter_plans(records) if any(r['harness'] in PLANNED and plan_of(r) for r in records) else frozenset()
@@ -563,6 +569,8 @@ def auto_points(records, hits, snapshots, table):
         if len(keys) > 1:
             minutes, due = series[keys[0]][0]['window']
             split.append((minutes, prompts._t(due) - timedelta(minutes=minutes), prompts._t(due)))
+    known_resets = {m: set() for m in WINDOWS.values()}
+    sl_intervals = {m: [] for m in WINDOWS.values()}
     for hit in hits or ():
         harness, minutes, window = hit.get('harness'), hit.get('window_minutes'), hit.get('window')
         if harness not in AUTO_HIT_REACHED or hit.get('reached') not in AUTO_HIT_REACHED[harness] or minutes not in WINDOWS.values():
@@ -595,15 +603,18 @@ def auto_points(records, hits, snapshots, table):
         else:
             at = prompts._t(hit['at'])
             resets = hit.get('resets_at')
+            if harness == 'claude' and resets and not hit.get('rolling'):
+                known_resets[minutes].add(prompts._t(resets))
             points.append(dict(harness=harness, minutes=minutes, plan=plan, source='limit_hit', usd=cost, cost=cost, percent=100.0, at=at,
                                window_end=prompts._t(resets) if resets and not hit.get('rolling') else at))
-    ledger = _ledger(records, table, 'claude') if series else None
+    ledger = _ledger(records, table, 'claude') if (series or desktop_readings) else None
     for keys in instances.values():
         if len(keys) > 1:
             skip('ambiguous')  # more than one account's counter in the window: the cost between two readings cannot be attributed to one of them
             continue
         found = sorted(series[keys[0]], key=lambda s: s['t'])
         minutes, due = found[0]['window']
+        known_resets[minutes].add(prompts._t(due))
         anchor = found[0]
         for s in found[1:]:
             rise = s['used_percent'] - anchor['used_percent']
@@ -616,7 +627,56 @@ def auto_points(records, hits, snapshots, table):
                 skip('little_cost')
             else:
                 points.append(dict(harness='claude', minutes=minutes, plan=None, source='statusline', usd=cost / (rise / 100), cost=cost, percent=rise, at=s['t'], window_end=prompts._t(due)))
+                sl_intervals[minutes].append((anchor['t'], s['t']))
             anchor = s
+    if desktop_readings:
+        for minutes in WINDOWS.values():
+            span = timedelta(minutes=minutes)
+            max_gap = DESKTOP_MAX_GAP.get(minutes, span)
+            drows = []
+            for t, _, wins in desktop_readings:
+                for m, used in wins:
+                    if m == minutes:
+                        drows.append((t, used))
+                        break
+            drows.sort(key=lambda x: x[0])
+            if len(drows) < 2:
+                continue
+            resets = sorted(known_resets.get(minutes, ()))
+            covered = sl_intervals[minutes]
+            anchor_t, anchor_u = drows[0]
+            run_start = anchor_t
+            for t, u in drows[1:]:
+                if t <= anchor_t:
+                    continue
+                if u < anchor_u or (t - run_start) >= span or any(anchor_t < rd <= t for rd in resets):
+                    anchor_t, anchor_u = t, u
+                    run_start = t
+                    continue
+                if (t - anchor_t) > max_gap:
+                    # Gap too long to rule out an unseen reset; advance anchor without emitting a point.
+                    anchor_t, anchor_u = t, u
+                    continue
+                rise = u - anchor_u
+                if rise < AUTO_RISE:
+                    continue
+                if any(m == minutes and begin < t and anchor_t < due for m, begin, due in split):
+                    skip('ambiguous')
+                    anchor_t, anchor_u = t, u
+                    continue
+                if any(s0 < t and anchor_t < s1 for s0, s1 in covered):
+                    anchor_t, anchor_u = t, u
+                    continue
+                cost, unpriced = _between(ledger, anchor_t, t, inclusive_start=False)
+                if unpriced:
+                    skip('unpriced')
+                elif cost < AUTO_MIN_COST:
+                    skip('little_cost')
+                else:
+                    next_reset = next((rd for rd in resets if t <= rd <= run_start + span), None)
+                    win_end = next_reset if next_reset is not None else run_start + span
+                    points.append(dict(harness='claude', minutes=minutes, plan=None, source='statusline', usd=cost / (rise / 100), cost=cost, percent=rise, at=t, window_end=win_end))
+                anchor_t, anchor_u = t, u
     return points, skipped
 
 
@@ -672,9 +732,9 @@ def derive_auto(points, keep=KEEP, now=None):
     return out
 
 
-def auto_budgets(records, hits, snapshots, table, keep=KEEP, now=None):
+def auto_budgets(records, hits, snapshots, table, keep=KEEP, now=None, desktop_readings=None):
     """(derive_auto(...), skipped) for the history: see auto_points."""
-    points, skipped = auto_points(records, hits, snapshots, table)
+    points, skipped = auto_points(records, hits, snapshots, table, desktop_readings=desktop_readings)
     return derive_auto(points, keep, now), skipped
 
 

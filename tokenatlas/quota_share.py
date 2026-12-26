@@ -123,6 +123,50 @@ def read_claude(path):
     return rows, bad
 
 
+def read_claude_desktop(path):
+    """Unanchored ``claude-desktop`` readings from ``claude-quota.jsonl``: tuple of ``(t, ts, ((minutes, used_percent), ...))`` sorted by ``t``.
+
+    Claude Desktop's ``plan-usage-history.json`` omits ``resets_at``, so ``read_claude()`` skips those rows for strict
+    per-turn window allocation. ``budget.auto_points()`` can still derive calibration points from short monotonic rises
+    inside one window length when no known reset boundary falls in between (single-account assumption). Returns an immutable
+    tuple so ``shared.call`` caches cleanly across calls."""
+    rows = []
+    if not path:
+        return ()
+    try:
+        with open(path, encoding='utf-8', errors='replace') as f:
+            for text in f:
+                if not text.strip():
+                    continue
+                try:
+                    row = json.loads(text)
+                    if row.get('source') != 'claude-desktop':
+                        continue
+                    t = _when(row['ts'])
+                    if t is None or t.tzinfo is None:
+                        continue
+                    wins = []
+                    for key, minutes in CLAUDE_WINDOWS:
+                        w = row.get(key)
+                        if not isinstance(w, dict):
+                            continue
+                        if limits._reset(w.get('resets_at')) is not None:
+                            continue
+                        used = w.get('used_percent')
+                        if isinstance(used, bool) or not isinstance(used, (int, float)) or used != used or used in (float('inf'), float('-inf')):
+                            continue
+                        if 0 <= used <= 100:
+                            wins.append((minutes, float(used)))
+                    if wins:
+                        rows.append((t, row['ts'], tuple(wins)))
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    continue
+    except OSError:
+        return ()
+    rows.sort(key=lambda item: item[0])
+    return tuple(rows)
+
+
 def claude_token(path):
     """A cheap change token of the snapshot file (size, mtime), None when there is none: the report cache keys on it."""
     try:
