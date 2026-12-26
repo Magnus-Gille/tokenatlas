@@ -43,9 +43,13 @@ def path_for(db):
 
 
 CACHE_FILE = 'quota-auto-cache.json'
-CACHE_VERSION = 2  # bump when auto-budget derivation logic changes (invalidates stale persisted cache)
+CACHE_VERSION = 3  # bump when auto-budget derivation logic changes (invalidates stale persisted cache)
 # Maximum gap between two unanchored claude-desktop readings to pair them without risking an unseen window reset.
 DESKTOP_MAX_GAP = {300: timedelta(hours=1), 10080: timedelta(days=1)}
+# Symmetric trim factor around the median: sqrt(AUTO_MAX_SPREAD) guarantees kept points have max/min <= AUTO_MAX_SPREAD.
+AUTO_TRIM_FACTOR = AUTO_MAX_SPREAD ** 0.5
+AUTO_TRIM_MIN_POINTS = 6  # require a real sample before trimming outliers (leaves small 4-5 point histories untouched)
+AUTO_TRIM_MIN_KEPT_SHARE = 0.6  # strictly more than 60% of points must fall inside [med / f, med * f]
 
 
 def cache_path_for(db):
@@ -695,6 +699,7 @@ def derive_auto(points, keep=KEEP, now=None):
         values = [p['usd'] for p in found]
         lo, hi = min(values), max(values)
         excluded_low = None
+        excluded_outliers = None
         if len(values) >= AUTO_MIN_POINTS and len(recent) >= AUTO_MIN_WINDOWS and hi / lo > AUTO_MAX_SPREAD:
             # A limit_hit's locally logged cost is a lower bound: off-device/cloud usage can produce
             # artificially low partial-coverage hits. Drop only low-side limit_hit outliers when the
@@ -711,6 +716,27 @@ def derive_auto(points, keep=KEEP, now=None):
                     recent = kept_windows
                     lo, hi = min(values), max(values)
                     excluded_low = dict(count=len(dropped), min_usd=round(min(p['usd'] for p in dropped), 2))
+        if len(values) >= AUTO_MIN_POINTS and len(recent) >= AUTO_MIN_WINDOWS and hi / lo > AUTO_MAX_SPREAD:
+            # Robust median-centered trim: drops isolated cloud-blind lows or reset-skewed highs
+            # when >= AUTO_TRIM_MIN_POINTS exist, > AUTO_TRIM_MIN_KEPT_SHARE fall inside [med/f, med*f],
+            # and dropped points do not form AUTO_MIN_WINDOWS newer windows. Deliberately loosens the
+            # first pass's single-newer-point guard so one blind/reset window does not disable a healthy
+            # budget, while keeping >= AUTO_MIN_WINDOWS newer windows protected for real plan changes.
+            med = statistics.median(values)
+            kept = [p for p in found if med / AUTO_TRIM_FACTOR <= p['usd'] <= med * AUTO_TRIM_FACTOR]
+            dropped = [p for p in found if p['usd'] < med / AUTO_TRIM_FACTOR or p['usd'] > med * AUTO_TRIM_FACTOR]
+            if dropped and len(found) >= AUTO_TRIM_MIN_POINTS and len(kept) > len(found) * AUTO_TRIM_MIN_KEPT_SHARE and len(kept) >= AUTO_MIN_POINTS:
+                kept_windows = {p['window_end'] for p in kept}
+                newest_kept = max(kept_windows)
+                newer_dropped_windows = {p['window_end'] for p in dropped if p['window_end'] > newest_kept}
+                if len(kept_windows) >= AUTO_MIN_WINDOWS and len(newer_dropped_windows) < AUTO_MIN_WINDOWS:
+                    kept_vals = [p['usd'] for p in kept]
+                    if max(kept_vals) / min(kept_vals) <= AUTO_MAX_SPREAD:
+                        found = kept
+                        values = kept_vals
+                        recent = kept_windows
+                        lo, hi = min(values), max(values)
+                        excluded_outliers = dict(count=len(dropped), min_usd=round(min(p['usd'] for p in dropped), 2), max_usd=round(max(p['usd'] for p in dropped), 2))
         if len(values) < AUTO_MIN_POINTS:
             reason = f'not enough evidence yet ({len(values)} of {AUTO_MIN_POINTS} points)'
         elif len(recent) < AUTO_MIN_WINDOWS:
@@ -724,6 +750,8 @@ def derive_auto(points, keep=KEEP, now=None):
                      first_date=min(p['at'] for p in found).date().isoformat(), date=max(p['at'] for p in found).date().isoformat(), used=reason is None, not_used=reason)
         if excluded_low is not None:
             entry['excluded_low_limit_hits'] = excluded_low
+        if excluded_outliers is not None:
+            entry['excluded_outliers'] = excluded_outliers
         out[key] = entry
         if now is not None:
             seconds = (now - max(recent)).total_seconds()
@@ -1033,6 +1061,10 @@ def render(data, derived, now, keep, auto=None, skipped=None, unfit=0):
             lo, hi = v['spread']
             ex = v.get('excluded_low_limit_hits')
             ex_note = (f"; {ex['count']} low limit hit{'s' * (ex['count'] != 1)} from ${ex['min_usd']:,.2f} excluded as partial coverage" if ex else '')
+            eo = v.get('excluded_outliers')
+            if eo:
+                eo_rng = f"${eo['min_usd']:,.2f}" if eo['min_usd'] == eo['max_usd'] else f"${eo['min_usd']:,.2f}-${eo['max_usd']:,.2f}"
+                ex_note += f"; {eo['count']} outlier{'s' * (eo['count'] != 1)} {eo_rng} excluded"
             lines.append(f"  {h}{' ' + p if p else ''} {name[m]}: ≈ ${v['budget_usd']:,.2f} ({v['source'].replace('_', ' ').replace('+', ' + ')}, median of {v['points']} point{'s' * (v['points'] != 1)} in {v['windows']} window{'s' * (v['windows'] != 1)}, "
                          f"range ${lo:,.2f}-${hi:,.2f}, {v['first_date']} to {v['date']}"
                          + ex_note
