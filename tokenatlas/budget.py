@@ -1032,6 +1032,9 @@ def render_gap(g):
         else:
             reset = 'mid-week' if g['minutes'] == 10080 else 'mid-window'
             lines.append(head + f"≈ ${-g['unexplained_usd']:,.0f} more was logged than the budget predicts (${-hi:,.0f} to ${-lo:,.0f} over the budget range); possible causes include a {reset} meter reset, or a budget that is too small for this window.")
+        if g['approximate'] and g['unexplained_usd'] < 0:
+            lines.append('This window is approximate (no --resets): it is the trailing window and can span the previous reset, which makes the logs look larger than they are. '
+                         'Rerun with --resets "<when the window resets, as the app shows it>" before reading anything into this gap.')
         if hi > 0:
             places = ('cloud sessions and other machines, claude.ai chat, Cowork' if g['harness'] == 'claude' else 'other machines, cloud tasks, or usage on another counter')
             lines.append(f'Possible places for it: {places}, or a budget calibrated on windows with less hidden usage. This is derived and not stored; '
