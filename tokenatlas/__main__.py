@@ -406,8 +406,10 @@ def _auto_budgets(history,db,table,records=None,hits=None,snapshots=None,keep=No
             annotated, seen=subscriptions.annotate_with_events(records,history.limit_events() if events is None else events)
             if not (events is not None and all(a is b for a,b in zip(annotated,records)) and all(a is b for a,b in zip(seen,events))):records, events=annotated, seen  # else the same objects: shared results stay reusable
         if hits is None:hits=_hits(history,records,events)
-        if snapshots is None:snapshots=quota_share.snapshots_from_records(records,events=events,claude=_claude_quota(db))
-        return shared.call(budget.auto_budgets,records,hits,snapshots,table,*(() if keep is None else (keep,)))
+        claude_path=_claude_quota(db)
+        if snapshots is None:snapshots=quota_share.snapshots_from_records(records,events=events,claude=claude_path)
+        desktop=quota_share.read_claude_desktop(claude_path)
+        return shared.call(budget.auto_budgets,records,hits,snapshots,table,*(() if keep is None else (keep,)),desktop_readings=desktop)
 
 
 def _over_cap(history,db,auto,manual):
@@ -1008,7 +1010,7 @@ def _main(argv=None):
                         snap_tok=quota_share.claude_token(claude_path) if claude_path else None
                         manual_path=budget.path_for(args.db)
                         manual_tok=quota_share.claude_token(manual_path) if manual_path.is_file() else None
-                        auto_key=(str(history.path),history.revision,history.revision_token,snap_tok,manual_tok,budget.table_id(table_cached),args.keep,now_utc.strftime('%Y-%m-%dT%H'))
+                        auto_key=(budget.CACHE_VERSION,str(history.path),history.revision,history.revision_token,snap_tok,manual_tok,budget.table_id(table_cached),args.keep,now_utc.strftime('%Y-%m-%dT%H'))
                         auto_cpath=budget.cache_path_for(args.db)
                         cached_auto=budget.load_auto_cache(auto_cpath,auto_key)
                         def cached_records():
@@ -1047,7 +1049,8 @@ def _main(argv=None):
                                 if 'hits' not in cache:cache['hits']=_hits(history,records,cache['events'],assigned=assigned)
                                 if 'snapshots' not in cache:cache['snapshots']=quota_share.snapshots_from_records(records,assigned=assigned,events=cache['events'],claude=claude_path)
                                 hits,snapshots=cache['hits'],cache['snapshots']
-                                computed=budget.auto_budgets(records,hits,snapshots,table,keep,now_utc)
+                                desktop=quota_share.read_claude_desktop(claude_path)
+                                computed=budget.auto_budgets(records,hits,snapshots,table,keep,now_utc,desktop_readings=desktop)
                                 cache['computed_auto']=computed
                                 return computed
                         def over_cap(auto,manual):

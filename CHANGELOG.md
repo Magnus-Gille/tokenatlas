@@ -14,6 +14,8 @@ All notable changes to this project are documented in this file. The project fol
 
 ### Fixed
 
+- Add `claude-opus-5-6` and `claude-sonnet-5-6` list prices to `tokenatlas/prices.json` (matching 5.5 rates: `$4/$20/$0.20` and `$2/$10/$0.10` per 1M tokens) so recent Claude Desktop and cloud requests are no longer left unpriced (TOKEN-218).
+- Derive automatic Claude calibration points from unanchored `claude-desktop` readings (`resets_at: null`) in `claude-quota.jsonl` when consecutive readings rise monotonically inside one window length without crossing a known reset or split-account window, keeping `quota_share.read_claude()` strict for per-turn attribution (TOKEN-218).
 - `tokenatlas refresh` now uses the existing `os.stat()`-based `_present()` helper instead of `Path.exists()` when classifying missing roots, so a `PermissionError` on Python 3.12+/3.14 exits with code `1` rather than being misreported as absent with exit code `3` (TOKEN-303).
 - `tokenatlas.cloud_sync._schema()` ignores `sqlite3.OperationalError: duplicate column name` when concurrent processes migrate a pre-revision `dirty` table to add `rev` (TOKEN-222).
 - `tokenatlas.cloud_sync._get()` performs a single bounded retry on transient HTTP `502`/`503`/`504` responses, honoring a capped numeric `Retry-After` header (TOKEN-222).
