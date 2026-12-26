@@ -951,7 +951,7 @@ class Automatic(unittest.TestCase):
         self.assertIn('mid-week meter reset', text)
         self.assertNotIn('Likely places', text)
         self.assertNotIn('Rerun with --resets', text)  # an exact window needs no warning
-        approx = budget.render_gap(budget.gap(dict(reading, used=0.10, approximate=True), {}, auto))  # TOKEN-304: 140% from a trailing window spanning a reset
+        approx = budget.render_gap(budget.gap(dict(reading, used=0.10, approximate=True), {}, auto))  # TOKEN-304: a trailing window that counts usage from before the reset logs more than the budget predicts
         self.assertIn('approximate window: no --resets', approx)
         self.assertIn('Rerun with --resets', approx)
         self.assertNotIn('Rerun with --resets', budget.render_gap(budget.gap(dict(reading, approximate=True), {}, auto)))  # a positive gap is not alarming
