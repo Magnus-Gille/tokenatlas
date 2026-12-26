@@ -1036,6 +1036,9 @@ def render_gap(g):
             places = ('cloud sessions and other machines, claude.ai chat, Cowork' if g['harness'] == 'claude' else 'other machines, cloud tasks, or usage on another counter')
             lines.append(f'Possible places for it: {places}, or a budget calibrated on windows with less hidden usage. This is derived and not stored; '
                          'do not store it with `quota calibrate` until that usage is logged, because that would bake the hidden usage into the budget and inflate every share.')
+    if g['budget_usd'] is not None and g['approximate'] and g['unexplained_usd'] < 0:
+        lines.append('This window is approximate (no --resets): it is the trailing window, which usually starts before the last reset and so counts usage the meter no longer includes. '
+                     'Rerun with --resets "<when the window resets, as the app shows it>" before reading anything into this gap.')
     return '\n'.join(lines)
 
 

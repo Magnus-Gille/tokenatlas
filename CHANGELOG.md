@@ -14,6 +14,7 @@ All notable changes to this project are documented in this file. The project fol
 
 ### Fixed
 
+- `quota show --used` without `--resets` now warns, when the trailing window logs more than the budget predicts, that the window is approximate and may span the previous reset, and tells you to rerun with `--resets` (TOKEN-304).
 - Add conservative median-centered outlier trimming (`AUTO_TRIM_FACTOR = sqrt(AUTO_MAX_SPREAD)`, `AUTO_TRIM_MIN_POINTS = 6`, `AUTO_TRIM_MIN_KEPT_SHARE = 0.6`) to `budget.derive_auto()` when more than 60% of points form a tight cluster and dropped points do not form `AUTO_MIN_WINDOWS` newer windows, surfacing excluded outliers in `quota show`; prevents isolated cloud-blind lows or reset-skewed highs from disabling Claude auto-budgets while keeping `>= AUTO_MIN_WINDOWS` newer windows protected for real plan changes; bumps `CACHE_VERSION` to `3` (TOKEN-218).
 - Add `claude-opus-5-6` and `claude-sonnet-5-6` list prices to `tokenatlas/prices.json` (matching 5.5 rates: `$4/$20/$0.20` and `$2/$10/$0.10` per 1M tokens) so recent Claude Desktop and cloud requests are no longer left unpriced (TOKEN-218).
 - Derive automatic Claude calibration points from unanchored `claude-desktop` readings (`resets_at: null`) in `claude-quota.jsonl` when consecutive readings rise monotonically inside one window length without crossing a known reset or split-account window, keeping `quota_share.read_claude()` strict for per-turn attribution (TOKEN-218).
