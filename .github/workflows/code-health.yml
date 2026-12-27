@@ -1,12 +1,11 @@
 name: Code Health
 
 # Heimdall pulls the `code-health-v1` artifact read-only (TOKEN-306). The
-# workflow path and the artifact name are fixed by Heimdall's registry.
+# workflow path and the artifact name are fixed by Heimdall's registry, and it
+# only collects `schedule` and `workflow_dispatch` runs of master (not push).
 on:
-  push:
-    branches: [master]
   schedule:
-    - cron: '17 4 * * 1'
+    - cron: '17 4 * * *'
   workflow_dispatch:
 
 permissions:
@@ -25,9 +24,6 @@ jobs:
         with:
           python-version: '3.12'
       - name: Build Code Health bundle
-        env:
-          GITHUB_RUN_ID: ${{ github.run_id }}
-          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
         run: python scripts/code_health/produce.py --out "$RUNNER_TEMP/code-health-v1"
       - uses: actions/upload-artifact@v7
         with:
