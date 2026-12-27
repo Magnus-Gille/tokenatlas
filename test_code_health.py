@@ -61,7 +61,7 @@ class BundleTests(unittest.TestCase):
     def test_write_creates_closed_layout(self):
         with tempfile.TemporaryDirectory() as tmp:
             produce.write(tmp, self.docs)
-            files = sorted(str(p.relative_to(tmp)) for p in Path(tmp).rglob('*') if p.is_file())
+            files = sorted(p.relative_to(tmp).as_posix() for p in Path(tmp).rglob('*') if p.is_file())
         self.assertEqual(files, ['evidence-index.json', 'evidence/complexity.json',
                                  'manifest.json', 'snapshots/objective.json'])
 
