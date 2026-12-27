@@ -1,0 +1,33 @@
+name: Code Health
+
+# Heimdall pulls the `code-health-v1` artifact read-only (TOKEN-306). The
+# workflow path and the artifact name are fixed by Heimdall's registry, and it
+# only collects `schedule` and `workflow_dispatch` runs of master (not push).
+on:
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Build Code Health bundle
+        run: python scripts/code_health/produce.py --out "$RUNNER_TEMP/code-health-v1"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: code-health-v1
+          path: ${{ runner.temp }}/code-health-v1/
+          retention-days: 30
+          if-no-files-found: error

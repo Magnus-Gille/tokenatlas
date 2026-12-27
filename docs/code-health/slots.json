@@ -1,0 +1,11 @@
+{
+  "contract_version": "1.0",
+  "repository": { "owner": "Magnus-Gille", "name": "tokenatlas" },
+  "slots": [
+    { "slot_ref": "ref:slot-complex-functions", "metric": "complex_functions", "language": "python", "platform": "linux-x64", "freshness_days": 10, "scope_version": "py-package-functions-v1" },
+    { "slot_ref": "ref:slot-unused-candidates", "metric": "unused_candidates", "language": "python", "platform": "linux-x64", "freshness_days": 10, "scope_version": "py-unused-not-collected-v1" },
+    { "slot_ref": "ref:slot-coverage", "metric": "coverage", "language": "python", "platform": "linux-x64", "freshness_days": 10, "scope_version": "py-coverage-not-collected-v1" },
+    { "slot_ref": "ref:slot-ci-first-attempt", "metric": "ci_first_attempt", "language": "python", "platform": "linux-x64", "freshness_days": 10, "scope_version": "ci-not-collected-v1" },
+    { "slot_ref": "ref:slot-confirmed-regressions", "metric": "confirmed_regressions", "language": "python", "platform": "linux-x64", "freshness_days": 10, "scope_version": "reviewed-release-survey-v1" }
+  ]
+}
