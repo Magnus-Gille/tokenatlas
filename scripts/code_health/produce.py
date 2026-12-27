@@ -6,7 +6,7 @@ complexity per ``def``/``async def`` in the ``tokenatlas`` package). The other
 four slots are reported as ``unknown / not-collected`` (TOKEN-307).
 
 The output directory holds manifest.json, evidence-index.json,
-snapshots/objective.json and evidence/complexity.json. It contains only counts
+snapshots/objective.json and the two evidence files. It contains only counts
 and hashes: no paths of user data, no content from sessions.
 """
 import argparse
@@ -38,7 +38,7 @@ UNKNOWN_SLOTS = (
 )
 
 _BRANCHING = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.IfExp,
-              ast.ExceptHandler, ast.comprehension)
+              ast.ExceptHandler)
 _MATCH_CASE = getattr(ast, 'match_case', None)
 
 
@@ -48,6 +48,17 @@ def _sha256_bytes(data):
 
 def _digest(obj):
     return _sha256_bytes(json.dumps(obj, sort_keys=True, separators=(',', ':')).encode())
+
+
+def _is_default_case(case):
+    """An unconditional ``case _:`` is not a decision."""
+    pattern = case.pattern
+    return (case.guard is None and type(pattern).__name__ == 'MatchAs'
+            and pattern.pattern is None)
+
+
+def _is_test_path(path):
+    return 'tests' in path.parts or path.name.startswith('test_') or path.name == 'conftest.py'
 
 
 def function_complexity(func):
@@ -60,8 +71,11 @@ def function_complexity(func):
             continue
         if isinstance(node, _BRANCHING):
             total += 1
+        elif isinstance(node, ast.comprehension):
+            total += 1 + len(node.ifs)
         elif _MATCH_CASE is not None and isinstance(node, _MATCH_CASE):
-            total += 1
+            if not _is_default_case(node):
+                total += 1
         elif isinstance(node, ast.BoolOp):
             total += len(node.values) - 1
         stack.extend(ast.iter_child_nodes(node))
@@ -72,6 +86,8 @@ def scan_functions(root, source_dir=SOURCE_DIR):
     """Return (eligible, above_threshold, parsed_files) for the package source."""
     eligible = above = files = 0
     for path in sorted((root / source_dir).rglob('*.py')):
+        if _is_test_path(path.relative_to(root / source_dir)):
+            continue
         tree = ast.parse(path.read_bytes(), filename=str(path))
         files += 1
         for node in ast.walk(tree):
@@ -79,6 +95,8 @@ def scan_functions(root, source_dir=SOURCE_DIR):
                 eligible += 1
                 if function_complexity(node) > THRESHOLD:
                     above += 1
+    if files == 0 or eligible == 0:
+        raise SystemExit(f'code-health: no Python source found under {source_dir}/')
     return eligible, above, files
 
 
@@ -149,9 +167,13 @@ def build(root, now, run_id, attempt, commit):
         run_ref: {'kind': 'github-run', 'run_id': run_id, 'attempt': attempt},
     }
     for _metric, slot_ref, _unit in UNKNOWN_SLOTS:
-        refs[slot_ref] = {'kind': 'artifact-file', 'path': 'evidence/complexity.json'}
+        refs[slot_ref] = {'kind': 'artifact-file', 'path': 'evidence/not-collected.json'}
     evidence = {'algorithm': ALGORITHM, 'threshold': THRESHOLD, 'files': files,
-                'eligible_functions': eligible, 'above_threshold_functions': above}
+                'eligible_functions': eligible, 'above_threshold_functions': above,
+                'included': 'def and async def in the tokenatlas package',
+                'excluded': 'tests, conftest, lambdas'}
+    not_collected = {'status': 'not-collected', 'slots': [m for m, _r, _u in UNKNOWN_SLOTS],
+                     'follow_up': 'TOKEN-307'}
     manifest = {
         'contract_version': CONTRACT_VERSION, 'repo_owner': OWNER, 'repo_name': NAME,
         'commit_sha': commit, 'snapshots': ['snapshots/objective.json'],
@@ -162,6 +184,7 @@ def build(root, now, run_id, attempt, commit):
         'evidence-index.json': {'version': '1.0', 'refs': refs},
         'snapshots/objective.json': snapshot,
         'evidence/complexity.json': evidence,
+        'evidence/not-collected.json': not_collected,
     }
 
 

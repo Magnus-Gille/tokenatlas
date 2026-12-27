@@ -3,6 +3,7 @@ import ast
 import importlib.util
 import json
 import re
+import sys
 import tempfile
 import unittest
 from datetime import datetime, timezone
@@ -25,6 +26,25 @@ class ComplexityTests(unittest.TestCase):
     def test_counts_branches_and_boolops(self):
         self.assertEqual(complexity_of('def f():\n    return 1'), 1)
         self.assertEqual(complexity_of('def f(a, b):\n    if a and b:\n        return 1\n    return 2'), 3)
+
+    def test_comprehension_filters_count(self):
+        self.assertEqual(complexity_of('def f(xs):\n    return [x for x in xs if x if x > 1]'), 4)
+
+    @unittest.skipUnless(sys.version_info >= (3, 10), 'match needs 3.10')
+    def test_default_case_is_not_a_decision(self):
+        src = 'def f(a):\n    match a:\n        case 1:\n            return 1\n        case _:\n            return 2'
+        self.assertEqual(complexity_of(src), 2)
+
+    def test_tests_are_excluded_and_missing_source_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'tokenatlas' / 'tests').mkdir(parents=True)
+            (root / 'tokenatlas' / 'a.py').write_text('def f():\n    return 1\n')
+            (root / 'tokenatlas' / 'tests' / 'b.py').write_text('def g():\n    return 1\n')
+            (root / 'tokenatlas' / 'test_c.py').write_text('def h():\n    return 1\n')
+            self.assertEqual(produce.scan_functions(root)[0], 1)
+            with self.assertRaises(SystemExit):
+                produce.scan_functions(root, 'missing')
 
     def test_nested_function_not_counted_in_parent(self):
         src = 'def f(a):\n    def g(b):\n        if b:\n            return 1\n    return g'
@@ -63,7 +83,8 @@ class BundleTests(unittest.TestCase):
             produce.write(tmp, self.docs)
             files = sorted(p.relative_to(tmp).as_posix() for p in Path(tmp).rglob('*') if p.is_file())
         self.assertEqual(files, ['evidence-index.json', 'evidence/complexity.json',
-                                 'manifest.json', 'snapshots/objective.json'])
+                                 'evidence/not-collected.json', 'manifest.json',
+                                 'snapshots/objective.json'])
 
 
 if __name__ == '__main__':
