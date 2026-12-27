@@ -966,7 +966,8 @@ def gap(reading, derived, auto=None, vendor_meter=None):
     where = None if b is None else 'automatic' if is_auto(b) else b['source']
     used, seen = reading['used'], reading['cost_usd']
     out = dict(harness=reading['harness'], minutes=reading['minutes'], used_percent=used * 100, cost_seen_usd=seen, unpriced_requests=reading['unpriced_requests'],
-               approximate=reading['approximate'], excluded_requests=reading.get('excluded_requests', 0), budget_usd=None, budget_source=None)
+               approximate=reading['approximate'], excluded_requests=reading.get('excluded_requests', 0), budget_usd=None, budget_source=None,
+               resets_at=reading.get('resets_at'), taken_at=reading.get('taken_at'))
     if reading.get('bucket') is not None:
         out['bucket'] = reading['bucket']
     if reading.get('unpriced_models'):
@@ -1039,7 +1040,21 @@ def render_gap(g):
     if g['budget_usd'] is not None and g['approximate'] and g['unexplained_usd'] < 0:
         lines.append('This window is approximate (no --resets): it is the trailing window, which usually starts before the last reset and so counts usage the meter no longer includes. '
                      'Rerun with --resets "<when the window resets, as the app shows it>" before reading anything into this gap.')
+    hint = _snapshot_hint(g)
+    if hint:
+        lines.append('Nothing was stored. The Claude desktop app records no readings itself; if this reading came from there and the gap above is small (the logs cover this window), '
+                     'record it to give the automatic budget a fresh point, otherwise hidden usage would shrink the budget (add --db if you use a non-default history): ' + hint)
     return '\n'.join(lines)
+
+
+def _snapshot_hint(g):
+    """The `quota snapshot` command that records a Claude reading given with `--resets` (None when it cannot be built exactly): the desktop app writes none (TOKEN-305)."""
+    if g['harness'] != 'claude' or g.get('bucket') or not g.get('resets_at') or not g.get('taken_at') or not g['used_percent']:
+        return None
+    flag = {300: '5h', 10080: '7d'}.get(g['minutes'])
+    if flag is None:
+        return None
+    return f"tokenatlas quota snapshot --{flag} {g['used_percent']:g} --resets-{flag} {g['resets_at']} --at {g['taken_at']}"
 
 
 def render(data, derived, now, keep, auto=None, skipped=None, unfit=0):
