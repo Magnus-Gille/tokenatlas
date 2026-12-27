@@ -857,6 +857,33 @@ class Automatic(unittest.TestCase):
         four = budget.derive_auto(self.pts(10.0, 40.0, 20.0))[key]  # exactly 4x is still consistent
         self.assertTrue(four['used'])
 
+    def test_points_whose_window_overlaps_the_holiday_2x_campaign_are_flagged_but_kept(self):  # TOKEN-305
+        key = ('claude', 10080, None)
+        start, end = datetime(2026, 12, 21, 18, 0, tzinfo=timezone.utc), datetime(2027, 1, 4, 0, 0, tzinfo=timezone.utc)
+        week = timedelta(days=7)
+
+        def point(usd, window_end, harness='claude', plan=None):
+            return dict(harness=harness, minutes=10080, plan=plan, source='limit_hit', usd=usd, cost=usd, percent=100.0, at=window_end - timedelta(hours=1), window_end=window_end)
+        pts = [point(95.0, datetime(2026, 12, 14, 12, tzinfo=timezone.utc)),      # entirely before
+               point(100.0, datetime(2026, 12, 25, 12, tzinfo=timezone.utc)),     # inside
+               point(105.0, datetime(2027, 1, 8, 12, tzinfo=timezone.utc)),       # starts inside, ends after: overlaps
+               point(98.0, datetime(2027, 1, 12, 12, tzinfo=timezone.utc))]       # entirely after
+        e = budget.derive_auto(pts)[key]
+        self.assertEqual((e['campaign_points'], e['points'], e['used'], e['budget_usd']), (2, 4, True, 99.0))  # kept in the median
+        # boundaries are [start, end): a window ending exactly at the start, or beginning exactly at the end, does not overlap
+        edge = budget.derive_auto([point(90.0, start), point(100.0, end + week), point(95.0, start + timedelta(seconds=1)), point(98.0, end + week - timedelta(seconds=1))])[key]
+        self.assertEqual(edge['campaign_points'], 2)
+        single = budget.derive_auto([point(100.0, start + timedelta(days=2)), point(95.0, datetime(2026, 12, 14, 12, tzinfo=timezone.utc)), point(99.0, datetime(2026, 12, 7, 12, tzinfo=timezone.utc))])[key]
+        text = budget.render({'readings': [], 'budgets': []}, {}, start + timedelta(days=5), 8, {key: single})
+        self.assertIn('1 point measured in a window that overlaps the holiday "2x" limits (reported by third-party sources', text)
+        self.assertIn('US Pacific time', text)
+        self.assertIn('not confirmed which limits changed', text)
+        plain = budget.derive_auto(self.pts(90.0, 100.0, 95.0, days=(0, 1, 1)))[key]
+        self.assertNotIn('campaign_points', plain)
+        self.assertNotIn('holiday', budget.render({'readings': [], 'budgets': []}, {}, self.T + timedelta(days=5), 8, {key: plain}))
+        codex = [dict(p, harness='codex', plan='team') for p in pts]
+        self.assertNotIn('campaign_points', budget.derive_auto(codex)[('codex', 10080, 'team')])  # Anthropic's promotion does not apply to other vendors
+
     def test_low_limit_hit_outliers_are_excluded_when_upper_cluster_agrees(self):
         key = ('claude', 300, None)
         base = [
