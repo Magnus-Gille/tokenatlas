@@ -951,6 +951,11 @@ class Automatic(unittest.TestCase):
         self.assertIn('mid-week meter reset', text)
         self.assertNotIn('Likely places', text)
         self.assertNotIn('Rerun with --resets', text)  # an exact window needs no warning
+        anchored = dict(reading, used=0.22, resets_at='2026-12-31T19:00:00+00:00', taken_at='2026-12-26T15:27:00+00:00')  # TOKEN-305: hint to record the reading
+        hint = budget.render_gap(budget.gap(anchored, {}, auto))
+        self.assertIn('tokenatlas quota snapshot --7d 22 --resets-7d 2026-12-31T19:00:00+00:00 --at 2026-12-26T15:27:00+00:00', hint)
+        self.assertNotIn('quota snapshot', budget.render_gap(budget.gap(reading, {}, auto)))  # no anchored reset: no exact command
+        self.assertNotIn('quota snapshot', budget.render_gap(budget.gap(dict(anchored, harness='codex'), {}, auto)))
         approx = budget.render_gap(budget.gap(dict(reading, used=0.10, approximate=True), {}, auto))  # TOKEN-304: a trailing window that counts usage from before the reset logs more than the budget predicts
         self.assertIn('approximate window: no --resets', approx)
         self.assertIn('Rerun with --resets', approx)
