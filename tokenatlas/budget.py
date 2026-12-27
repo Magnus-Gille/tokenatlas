@@ -1042,13 +1042,14 @@ def render_gap(g):
                      'Rerun with --resets "<when the window resets, as the app shows it>" before reading anything into this gap.')
     hint = _snapshot_hint(g)
     if hint:
-        lines.append('Nothing was stored. The Claude desktop app records no readings itself, so to give the automatic budget a fresh point, record this one: ' + hint)
+        lines.append('Nothing was stored. The Claude desktop app records no readings itself; if this reading came from there and the gap above is small (the logs cover this window), '
+                     'record it to give the automatic budget a fresh point, otherwise hidden usage would shrink the budget (add --db if you use a non-default history): ' + hint)
     return '\n'.join(lines)
 
 
 def _snapshot_hint(g):
     """The `quota snapshot` command that records a Claude reading given with `--resets` (None when it cannot be built exactly): the desktop app writes none (TOKEN-305)."""
-    if g['harness'] != 'claude' or g.get('bucket') or not g.get('resets_at') or not g.get('taken_at'):
+    if g['harness'] != 'claude' or g.get('bucket') or not g.get('resets_at') or not g.get('taken_at') or not g['used_percent']:
         return None
     flag = {300: '5h', 10080: '7d'}.get(g['minutes'])
     if flag is None:
