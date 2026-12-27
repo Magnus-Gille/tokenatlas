@@ -865,6 +865,11 @@ class Automatic(unittest.TestCase):
         pts = []
         for u, at in ((95.0, before), (100.0, inside), (105.0, inside + timedelta(days=1)), (98.0, after)):
             pts.append(dict(harness='claude', minutes=10080, plan=None, source='limit_hit', usd=u, cost=u, percent=100.0, at=at, window_end=at + timedelta(hours=1)))
+        start = datetime(2026, 12, 21, 18, 0, tzinfo=timezone.utc)  # the start is inclusive
+        edge = [dict(p, at=start, window_end=start + timedelta(hours=1)) for p in pts[:1]] + [dict(p, at=start - timedelta(seconds=1), window_end=start) for p in pts[1:2]] + pts[2:]
+        self.assertEqual(budget.derive_auto(edge)[key]['campaign_points'], 2)
+        codex = [dict(p, harness='codex', plan='team') for p in pts]
+        self.assertNotIn('campaign_points', budget.derive_auto(codex)[('codex', 10080, 'team')])  # Anthropic's promotion does not apply to other vendors
         e = budget.derive_auto(pts)[key]
         self.assertEqual((e['campaign_points'], e['points'], e['used']), (2, 4, True))  # kept in the budget
         self.assertNotIn('campaign_points', budget.derive_auto(self.pts(90.0, 100.0, 95.0, days=(0, 1, 1)))[key])
