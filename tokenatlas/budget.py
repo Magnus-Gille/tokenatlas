@@ -43,9 +43,12 @@ def path_for(db):
 
 
 CACHE_FILE = 'quota-auto-cache.json'
-CACHE_VERSION = 3  # bump when auto-budget derivation logic changes (invalidates stale persisted cache)
+CACHE_VERSION = 4  # bump when auto-budget derivation logic changes (invalidates stale persisted cache)
 # Maximum gap between two unanchored claude-desktop readings to pair them without risking an unseen window reset.
 DESKTOP_MAX_GAP = {300: timedelta(hours=1), 10080: timedelta(days=1)}
+# Anthropic's holiday promotion with "up to 2x" usage limits, per third-party reports (not checked against Anthropic's own announcement, and which limits double
+# is unconfirmed): announced 2026-12-21 10:00 PT, ending 2027-01-03 16:00 PT. Points inside it are only flagged in `quota show`, never dropped (TOKEN-305).
+CAMPAIGN_2X = (datetime(2026, 12, 21, 18, 0, tzinfo=timezone.utc), datetime(2027, 1, 4, 0, 0, tzinfo=timezone.utc))
 # Symmetric trim factor around the median: sqrt(AUTO_MAX_SPREAD) guarantees kept points have max/min <= AUTO_MAX_SPREAD.
 AUTO_TRIM_FACTOR = AUTO_MAX_SPREAD ** 0.5
 AUTO_TRIM_MIN_POINTS = 6  # require a real sample before trimming outliers (leaves small 4-5 point histories untouched)
@@ -748,6 +751,9 @@ def derive_auto(points, keep=KEEP, now=None):
         entry = dict(budget_usd=statistics.median(values), source='+'.join(x for x in AUTO if any(p['source'] == x for p in found)), readings=len(values), points=len(values),
                      by_source={x: sum(p['source'] == x for p in found) for x in AUTO if any(p['source'] == x for p in found)}, windows=len(recent), spread=[lo, hi],
                      first_date=min(p['at'] for p in found).date().isoformat(), date=max(p['at'] for p in found).date().isoformat(), used=reason is None, not_used=reason)
+        in_campaign = sum(CAMPAIGN_2X[0] <= p['at'] < CAMPAIGN_2X[1] for p in found)
+        if in_campaign:
+            entry['campaign_points'] = in_campaign
         if excluded_low is not None:
             entry['excluded_low_limit_hits'] = excluded_low
         if excluded_outliers is not None:
@@ -1083,6 +1089,10 @@ def render(data, derived, now, keep, auto=None, skipped=None, unfit=0):
             if eo:
                 eo_rng = f"${eo['min_usd']:,.2f}" if eo['min_usd'] == eo['max_usd'] else f"${eo['min_usd']:,.2f}-${eo['max_usd']:,.2f}"
                 ex_note += f"; {eo['count']} outlier{'s' * (eo['count'] != 1)} {eo_rng} excluded"
+            cp = v.get('campaign_points')
+            if cp:
+                ex_note += (f"; {cp} point{'s' * (cp != 1)} taken during the holiday \"2x\" limits (reported by third-party sources as 21 Dec 2026 to 3 Jan 2027; "
+                            'not confirmed which limits changed) kept in, so the budget may read high')
             lines.append(f"  {h}{' ' + p if p else ''} {name[m]}: ≈ ${v['budget_usd']:,.2f} ({v['source'].replace('_', ' ').replace('+', ' + ')}, median of {v['points']} point{'s' * (v['points'] != 1)} in {v['windows']} window{'s' * (v['windows'] != 1)}, "
                          f"range ${lo:,.2f}-${hi:,.2f}, {v['first_date']} to {v['date']}"
                          + ex_note

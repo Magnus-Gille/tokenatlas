@@ -857,6 +857,22 @@ class Automatic(unittest.TestCase):
         four = budget.derive_auto(self.pts(10.0, 40.0, 20.0))[key]  # exactly 4x is still consistent
         self.assertTrue(four['used'])
 
+    def test_points_during_the_holiday_2x_campaign_are_flagged_but_kept(self):  # TOKEN-305
+        key = ('claude', 10080, None)
+        inside = datetime(2026, 12, 22, 12, tzinfo=timezone.utc)
+        before = datetime(2026, 12, 20, 12, tzinfo=timezone.utc)
+        after = datetime(2027, 1, 4, 0, tzinfo=timezone.utc)  # the end is exclusive
+        pts = []
+        for u, at in ((95.0, before), (100.0, inside), (105.0, inside + timedelta(days=1)), (98.0, after)):
+            pts.append(dict(harness='claude', minutes=10080, plan=None, source='limit_hit', usd=u, cost=u, percent=100.0, at=at, window_end=at + timedelta(hours=1)))
+        e = budget.derive_auto(pts)[key]
+        self.assertEqual((e['campaign_points'], e['points'], e['used']), (2, 4, True))  # kept in the budget
+        self.assertNotIn('campaign_points', budget.derive_auto(self.pts(90.0, 100.0, 95.0, days=(0, 1, 1)))[key])
+        text = budget.render({'readings': [], 'budgets': []}, {}, inside + timedelta(days=5), 8, {key: e})
+        self.assertIn('2 points taken during the holiday "2x" limits (reported by third-party sources', text)
+        self.assertIn('not confirmed which limits changed', text)
+        self.assertNotIn('holiday', budget.render({'readings': [], 'budgets': []}, {}, self.T + timedelta(days=5), 8, {key: budget.derive_auto(self.pts(90.0, 100.0, 95.0, days=(0, 1, 1)))[key]}))
+
     def test_low_limit_hit_outliers_are_excluded_when_upper_cluster_agrees(self):
         key = ('claude', 300, None)
         base = [
