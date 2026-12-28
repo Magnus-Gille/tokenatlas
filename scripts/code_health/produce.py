@@ -10,13 +10,14 @@ tokenatlas uses ``master``) and ``confirmed_regressions`` stays ``unknown``
 until a maintainer has reviewed a release cohort.
 
 The output directory holds manifest.json, evidence-index.json,
-snapshots/objective.json and the two evidence files. It contains only counts
+snapshots/objective.json and the evidence/*.json files. It contains only counts
 and hashes: no paths of user data, no content from sessions.
 """
 import argparse
 import ast
 import hashlib
 import json
+from importlib import metadata as importlib_metadata
 import os
 import re
 import subprocess
@@ -159,6 +160,11 @@ def coverage_payload(report, expected_files):
     }
 
 
+def _unparsed_vulture_lines(text):
+    pattern = re.compile(r'^.+:\d+: .*\(\d+% confidence\)$')
+    return [line for line in text.splitlines() if line.strip() and not pattern.match(line.strip())]
+
+
 def vulture_counts(text, source_dir=SOURCE_DIR):
     """Count vulture findings inside the package, by kind (no names or paths)."""
     counts = {}
@@ -173,9 +179,17 @@ def vulture_counts(text, source_dir=SOURCE_DIR):
     return counts
 
 
+def _installed_version(name):
+    try:
+        return importlib_metadata.version(name)
+    except importlib_metadata.PackageNotFoundError:
+        return None
+
+
 def build(root, now, run_id, attempt, commit, coverage_report=None, tests_ok=False,
-          vulture_text=None, versions=None):
-    versions = versions or {}
+          vulture_text=None, vulture_exit=0, versions=None):
+    versions = {'coverage': _installed_version('coverage'), 'vulture': _installed_version('vulture'),
+                **{k: v for k, v in (versions or {}).items() if v}}
     eligible, above, files = scan_functions(root)
     ts = now.strftime('%Y-%m-%dT%H:%M:%SZ')
     stamp = now.strftime('%Y%m%d')
@@ -220,8 +234,11 @@ def build(root, now, run_id, attempt, commit, coverage_report=None, tests_ok=Fal
     cov_evidence = {'status': 'not-collected'}
     if coverage_report is not None:
         if not tests_ok:
-            cov = _slot('ref:slot-coverage', 'failed', 'lines', 'producer-error', ts)
+            cov = _slot('ref:slot-coverage', 'failed', 'lines', 'incomplete-input', ts)
             cov_evidence = {'status': 'failed', 'cause': 'the test run did not pass'}
+        elif not versions['coverage']:
+            cov = _slot('ref:slot-coverage', 'failed', 'lines', 'incomplete-input', ts)
+            cov_evidence = {'status': 'failed', 'cause': 'coverage.py version unknown'}
         else:
             try:
                 payload = coverage_payload(coverage_report, package_files(root))
@@ -255,7 +272,13 @@ def build(root, now, run_id, attempt, commit, coverage_report=None, tests_ok=Fal
     unused = _slot('ref:slot-unused-candidates', 'unknown', 'candidates', 'not-collected', ts)
     refs['ref:slot-unused-candidates'] = {'kind': 'artifact-file', 'path': 'evidence/unused-candidates.json'}
     unused_evidence = {'status': 'not-collected'}
-    if vulture_text is not None:
+    if vulture_text is not None and (vulture_exit not in (0, 3) or not versions['vulture']):
+        unused = _slot('ref:slot-unused-candidates', 'failed', 'candidates', 'producer-error', ts)
+        unused_evidence = {'status': 'failed', 'cause': 'vulture did not run cleanly'}
+    elif vulture_text is not None and _unparsed_vulture_lines(vulture_text):
+        unused = _slot('ref:slot-unused-candidates', 'failed', 'candidates', 'incomplete-input', ts)
+        unused_evidence = {'status': 'failed', 'cause': 'vulture output could not be parsed'}
+    elif vulture_text is not None:
         counts = vulture_counts(vulture_text)
         total = sum(counts.values())
         run_refs['vulture'] = f'{base}-vulture'
@@ -329,6 +352,7 @@ def main(argv=None):
     ap.add_argument('--coverage-json', help='coverage.py JSON report (omit if not run)')
     ap.add_argument('--tests-exit', type=int, default=None, help='exit code of the test run')
     ap.add_argument('--vulture-output', help='vulture output file (omit if not run)')
+    ap.add_argument('--vulture-exit', type=int, default=0, help='vulture exit code (0 or 3 are clean runs)')
     ap.add_argument('--coverage-version')
     ap.add_argument('--vulture-version')
     args = ap.parse_args(argv)
@@ -339,7 +363,7 @@ def main(argv=None):
     vul_path = Path(args.vulture_output) if args.vulture_output else None
     vulture_text = vul_path.read_text('utf-8') if vul_path and vul_path.exists() else None
     docs = build(ROOT, datetime.now(timezone.utc), run_id, attempt, _git_sha(ROOT),
-                 coverage_report=report, tests_ok=(args.tests_exit == 0), vulture_text=vulture_text,
+                 coverage_report=report, tests_ok=(args.tests_exit == 0), vulture_text=vulture_text, vulture_exit=args.vulture_exit,
                  versions={'coverage': args.coverage_version, 'vulture': args.vulture_version})
     write(args.out, docs)
     for name, metric in docs['snapshots/objective.json']['metrics'].items():

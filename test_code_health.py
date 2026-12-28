@@ -102,6 +102,33 @@ class BundleTests(unittest.TestCase):
         self.assertEqual((payload['candidate_count'], payload['uncertain_count']), (2, 2))
         self.assertEqual(payload['graph_status'], 'unqualified')
         self.assertNotIn('a.py', json.dumps(self.docs))
+        self.assertNotIn("'os'", json.dumps(self.docs))
+
+    def test_vulture_failure_or_garbage_is_not_measured(self):
+        for text, code in (('', 1), ('usage: vulture ...', 2), ('something unexpected', 3)):
+            docs = produce.build(ROOT, NOW, 1, 1, SHA, vulture_text=text, vulture_exit=code,
+                                 versions={'vulture': '2.16'})
+            self.assertEqual(docs['snapshots/objective.json']['metrics']['unused_candidates']['status'],
+                             'failed', (text, code))
+        clean = produce.build(ROOT, NOW, 1, 1, SHA, vulture_text='', vulture_exit=0, versions={'vulture': '2.16'})
+        self.assertEqual(clean['snapshots/objective.json']['metrics']['unused_candidates']['payload']['candidate_count'], 0)
+
+    def test_non_measured_slots_carry_no_payload_and_run_evidence_is_bound(self):
+        snap = self.docs['snapshots/objective.json']['metrics']
+        for name in ('ci_first_attempt', 'confirmed_regressions'):
+            self.assertEqual((snap[name]['payload'], snap[name]['source'], snap[name]['population']),
+                             (None, None, None))
+        for ref, entry in self.docs['evidence-index.json']['refs'].items():
+            if entry['kind'] == 'github-run':
+                self.assertEqual((entry['run_id'], entry['attempt']), (123, 1), ref)
+
+    def test_coverage_payload_rejects_inconsistent_reports(self):
+        files = produce.package_files(ROOT)
+        bad = fake_coverage(files); bad['totals']['covered_lines'] += 1
+        with self.assertRaises(ValueError):
+            produce.coverage_payload(bad, files)
+        with self.assertRaises(ValueError):
+            produce.coverage_payload(fake_coverage(files, 0, 0), files)
 
     def test_coverage_measured_and_failed_run_is_not_measured(self):
         cov = self.docs['snapshots/objective.json']['metrics']['coverage']

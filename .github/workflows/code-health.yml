@@ -34,15 +34,20 @@ jobs:
           python -m coverage json -q -o "$RUNNER_TEMP/coverage.json"
           exit 0
       - name: Find unused candidates
-        run: python -m vulture tokenatlas test_*.py --min-confidence 60 > "$RUNNER_TEMP/vulture.txt" || true
+        id: vulture
+        run: |
+          set +e
+          python -m vulture tokenatlas test_*.py --min-confidence 60 > "$RUNNER_TEMP/vulture.txt"
+          echo "exit=$?" >> "$GITHUB_OUTPUT"
+          exit 0
       - name: Build Code Health bundle
         env:
           TESTS_EXIT: ${{ steps.tests.outputs.exit }}
+          VULTURE_EXIT: ${{ steps.vulture.outputs.exit }}
         run: |
           python scripts/code_health/produce.py --out "$RUNNER_TEMP/code-health-v1" \
             --coverage-json "$RUNNER_TEMP/coverage.json" --tests-exit "$TESTS_EXIT" \
-            --vulture-output "$RUNNER_TEMP/vulture.txt" \
-            --coverage-version 7.18.1 --vulture-version 2.16
+            --vulture-output "$RUNNER_TEMP/vulture.txt" --vulture-exit "$VULTURE_EXIT"
       - uses: actions/upload-artifact@v7
         with:
           name: code-health-v1
