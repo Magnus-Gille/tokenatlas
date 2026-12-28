@@ -1184,6 +1184,99 @@ class AutomaticCli(unittest.TestCase):
         self.assertEqual(labels, {'calibrated'})
 
 
+class SecondQuotaShowTests(unittest.TestCase):
+    """TOKEN-308: with an automatic budget the second run uses the cache and must answer like the first (and never write over the database)."""
+    NOW = datetime.now(UTC).replace(microsecond=0)
+    D = timedelta(days=1)
+    CODEX = ['--harness', 'codex', '--window', '7d', '--used', '7%']
+
+    def usd(self, x, harness='codex'):
+        unit = cost_of([rec('u', self.NOW, harness=harness)])
+        return round(1_000_000 * x / unit)
+
+    def run_twice(self, recs, args, dbname='h.sqlite3', setup=None):
+        outs = []
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            db = tmp / dbname
+            recs = list(recs)
+            t = self.NOW - 60 * self.D  # data that gives an automatic Claude budget, 60 days back, in its own session
+            due = (t + 3 * self.D).isoformat()
+            recs += [rec(f'z{i}', t + timedelta(minutes=10 * i), session='zz', turn=f'z{i}') for i in range(1, 6)]
+            q = tmp / 'claude-quota.jsonl'
+            q.write_text('\n'.join(json.dumps(dict(ts=(t + timedelta(minutes=m)).isoformat(), session='zz', five_hour=None, seven_day=dict(used_percent=u, resets_at=due)))
+                                   for m, u in ((11, 10), (55, 40))) + '\n')
+            q.chmod(0o600)
+            with History(db) as h:
+                for r in recs:
+                    h._insert(h.connection, _encode(r))
+                h.connection.commit()
+            if setup:
+                setup(db)
+            for _ in range(2):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), patch.dict(os.environ, {'HOME': str(tmp), 'XDG_STATE_HOME': str(tmp / 'xdg')}):
+                    try:
+                        code = main(['--db', str(db), 'quota', 'show', *args, '--json'])
+                    except SystemExit as exc:
+                        code = exc.code
+                outs.append((code, out.getvalue(), err.getvalue()))
+            head = db.read_bytes()[:16]
+            cached = budget.cache_path_for(db).is_file() and budget.cache_path_for(db) != db
+        self.assertEqual(outs[0][0], 0, outs[0])
+        if db.name != budget.CACHE_FILE:
+            self.assertTrue(cached, 'run 1 must write the cache, or run 2 is not a cache hit')
+        self.assertEqual(json.loads(outs[0][1])['automatic'] != [], True, 'the history must give an automatic budget, or the cache is not used')
+        return outs, head
+
+    def assertSame(self, outs):
+        self.assertEqual(outs[1][0], 0, outs[1])
+        def stable(x):  # the time the command ran is not part of the answer
+            if isinstance(x, dict):
+                return {k: stable(v) for k, v in x.items() if k not in ('taken_at', 'set_at')}
+            return [stable(v) for v in x] if isinstance(x, list) else x
+        self.assertEqual(stable(json.loads(outs[0][1])), stable(json.loads(outs[1][1])))
+
+    def test_the_last_known_codex_plan_comes_from_an_older_entry(self):
+        outs, _ = self.run_twice([rec('p', self.NOW - 10 * self.D, harness='codex')], self.CODEX)
+        self.assertSame(outs)
+
+    def test_an_entry_without_a_plan_inherits_one_from_an_older_entry(self):
+        recs = [rec('p', self.NOW - 10 * self.D, harness='codex', out=1000), rec('n', self.NOW - timedelta(hours=2), harness='codex', plan=None, out=self.usd(30))]
+        outs, _ = self.run_twice(recs, self.CODEX + ['--plan', 'pro'])
+        self.assertSame(outs)
+        self.assertAlmostEqual(json.loads(outs[1][1])['gap']['cost_seen_usd'], 30.0, places=1)
+
+    def test_resets_with_a_rolling_codex_window(self):
+        recs = [rec('s', datetime(2026, 9, 30, 12, tzinfo=UTC), harness='codex', out=self.usd(30))]
+        outs, _ = self.run_twice(recs, self.CODEX + ['--plan', 'pro', '--at', '2026-10-03T12:00:00Z', '--resets', '2026-10-09T12:00:00Z'])
+        self.assertSame(outs)
+        self.assertAlmostEqual(json.loads(outs[1][1])['gap']['cost_seen_usd'], 30.0, places=1)
+
+    def test_a_calibration_made_with_an_older_price_table(self):
+        def older(db):
+            budget.add_reading(budget.path_for(db), dict(reading(0.5, 5.0, self.NOW - 10 * self.D), table='older-table', plan=None, excluded_requests=0))
+        outs, _ = self.run_twice([rec('c', self.NOW - 11 * self.D, out=self.usd(10, 'claude'))], ['--used', '7%', '--keep', '1000'], setup=older)
+        self.assertSame(outs)
+
+    def test_the_cache_never_overwrites_a_database_named_like_it(self):
+        outs, head = self.run_twice([rec('c', self.NOW - self.D)], [], dbname=budget.CACHE_FILE)
+        self.assertSame(outs)
+        self.assertTrue(head.startswith(b'SQLite format 3'))
+
+    @unittest.skipIf(os.name == 'nt', 'symlinks')
+    def test_a_symlink_loop_at_the_cache_path_does_not_stop_quota_show(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / 'h.sqlite3'
+            with History(db) as h:
+                h._insert(h.connection, _encode(rec('c', self.NOW - self.D)))
+                h.connection.commit()
+            (Path(tmp) / budget.CACHE_FILE).symlink_to(budget.CACHE_FILE)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()), patch.dict(os.environ, {'HOME': tmp, 'XDG_STATE_HOME': str(Path(tmp) / 'xdg')}):
+                self.assertEqual(main(['--db', str(db), 'quota', 'show', '--json']), 0)
+
+
 class AutoBudgetCacheTests(unittest.TestCase):
     def test_auto_cache_roundtrip_key_invalidation_mode_and_symlink(self):
         import os

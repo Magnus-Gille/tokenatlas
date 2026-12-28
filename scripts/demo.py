@@ -776,7 +776,7 @@ def outcomes(path, agent_ids):
     ag = lambda i: {'harness': 'claude', 'agent_id': i}  # noqa: E731
     units = [('map-endpoints', [ag(explore), ag(impl[0])], 'pass', 'Endpoint inventory and first handler port'),
              ('migrate-schema', [ag(impl[1])], 'pass', 'Migration applied and tests green'),
-             ('rewrite-auth-tests', [ag(impl[2])], 'partial', 'Two flaky cases left'),
+             ('rewrite-auth-tests', [ag(impl[2])], 'redo', 'Two flaky cases left, rewritten in a second pass'),
              ('cross-model-review', [{'harness': 'codex', 'session': codex_id('codex-orch-review')}], 'pass', 'Review found no blockers')]
     lines = [{'v': 1, 'root_session': ORCH, 'unit': u, 'threads': t, 'outcome': o, 'note': n, 'ts': '2026-09-24T12:30:00Z'}
              for u, t, o, n in units]

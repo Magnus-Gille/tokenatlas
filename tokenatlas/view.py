@@ -19,7 +19,7 @@ SECTIONS = {
     'analytics': 'Request analytics', 'efficiency': 'Token efficiency', 'activity': 'Tools, skills & LOC',
     'turns': 'Costliest turns', 'limits': 'Limit hits', 'quota-windows': 'Quota windows',
     'subscriptions': 'Subscriptions',
-    'facts': 'Cost facts', 'cache-spend': 'Cache spend', 'plan-facts': 'Plan facts', 'usage': 'Clients and local inference',
+    'facts': 'Cost facts', 'cache-spend': 'Cache spend', 'outcomes': 'Cost per outcome', 'actions': 'Next actions', 'plan-facts': 'Plan facts', 'usage': 'Clients and local inference',
     'work': 'Work context', 'energy': 'Energy', 'environment': 'Environment', 'charts': 'Timeline and ranking',
     'cache': 'Cache comparisons', 'sessions': 'Sessions', 'coverage': 'Data coverage',
 }
@@ -29,14 +29,14 @@ FILTERS = ('period', 'harness', 'plan', 'project_id', 'session', 'account', 'mod
 SHARED_FILTERS = frozenset(('period', 'harness', 'plan', 'model', 'effort', 'provider', 'thread_kind'))
 PRESETS = {
     'subscription': ['subscriptions', 'limits', 'quota-windows', 'glance', 'turns', 'plan-facts', 'facts', 'sessions'],
-    'api-cost': ['answer', 'facts', 'cache-spend', 'turns', 'glance', 'kpis', 'analytics', 'charts', 'cache', 'sessions'],
+    'api-cost': ['answer', 'facts', 'cache-spend', 'outcomes', 'actions', 'turns', 'glance', 'kpis', 'analytics', 'charts', 'cache', 'sessions'],
     'minimal': ['glance', 'kpis', 'turns'],
     'full': list(SECTIONS),
 }
 
 
 def defaults():
-    return dict(version=1, sections=list(SECTIONS), defaults={}, top=10, lang='auto', money_first=False, cache_spend_known=True, activity_known=True)
+    return dict(version=1, sections=list(SECTIONS), defaults={}, top=10, lang='auto', money_first=False, cache_spend_known=True, activity_known=True, outcomes_known=True, actions_known=True)
 
 
 def path_for(db=None):
@@ -73,6 +73,10 @@ def clean(data):
             missing_old.append('cache-spend')
         if data.get('activity_known') is not True:
             missing_old.append('activity')
+        if data.get('outcomes_known') is not True:
+            missing_old.append('outcomes')
+        if data.get('actions_known') is not True:
+            missing_old.append('actions')
         if missing_old:
             cur = result['sections']
             if set(SECTIONS) - set(cur) <= set(missing_old) and cur == [s for s in SECTIONS if s in cur]:

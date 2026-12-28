@@ -227,7 +227,7 @@ def cost_facts(records, table, start=None, end=None, big_turn=BIG_TURN, name=Non
     facts += _energy(inside)
     facts += _limit_hits(hits, start, end)
     facts += _quota_share(clean, inside, memo, quota)
-    order = ('model_share', 'price_comparison', 'cost_parts', 'reasoning_share', 'unpriced_coverage', 'context_size', 'long_context_premium', 'big_turns', 'interrupted_turns', 'subagent_share', 'premium_tiers', 'credits', 'energy', 'limit_hits', 'quota_share')
+    order = ('model_share', 'price_comparison', 'cost_parts', 'reasoning_share', 'unpriced_coverage', 'context_size', 'long_context_premium', 'big_turns', 'interrupted_turns', 'subagent_share', 'premium_tiers', 'rated_outcomes', 'credits', 'energy', 'limit_hits', 'quota_share')
     facts = [_finish(f, ctx) for f in sorted(facts, key=lambda f: order.index(f['id']))]
     return {'window': {'start': start and start.isoformat(), 'end': end and end.isoformat()}, **{k_: scope[k_] for k_ in ('requests', 'priced_requests', 'unpriced_requests')},
             'unpriced_models': unpriced_models, 'ambiguous_requests': ctx['ambiguous'], 'incomplete_requests': ctx['incomplete'],
@@ -577,6 +577,24 @@ def _turns(records, inside, big_turn, scope, memo):
                   'ins_big_turns_c', (*COMMON, 'ins_a_turn_window', 'ins_a_turn_lower', 'ins_a_unattributed'), used=used, big_turn=big_turn)]
 
 
+def add_outcomes(result, summary):
+    """Add the rated-outcomes fact (TOKEN-95) to a cost_facts result once the rated sample is big enough to mention; otherwise leave it untouched.
+    `summary` is outcomes.summarize for the same window. The fact carries its coverage: a small rated sample is not a fact about all spend."""
+    if not summary or not summary['shown']:
+        return result
+    total = summary['total']
+    values = dict(units=summary['units'], unpriced_units=summary['unpriced_units'], coverage=summary['coverage'], rated_cost=summary['rated_cost_usd'],
+                  total_cost=summary['total_cost_usd'], bad_cost=total['bad_cost_usd'], bad_share=total['bad_share'], cost_per_pass=total['cost_per_pass_usd'],
+                  by_outcome=[dict(outcome=o, units=total['by_outcome'][o]['units'], cost=total['by_outcome'][o]['cost_usd']) for o in ('pass', 'partial', 'redo', 'wrong')],
+                  threshold=summary['threshold'], min_units=summary['min_units'])
+    ctx = dict(ambiguous=result['ambiguous_requests'], incomplete=result['incomplete_requests'], retrieved=result['price_table']['retrieved_on'])
+    fact = _finish(_fact('rated_outcomes', values, 'ins_rated_outcomes_c', (*COMMON, 'ins_a_outcomes'), used=()), ctx)
+    order = [f['id'] for f in result['facts']]
+    pos = next((i for i, f in enumerate(result['facts']) if f['id'] in ('credits', 'energy', 'limit_hits', 'quota_share')), len(order))
+    result['facts'].insert(pos, fact)
+    return result
+
+
 def public(result):
     """The compact form for the report payload: keys and numbers only (the page has the texts in its own languages)."""
     return {**result, 'facts': [{k: v for k, v in f.items() if k not in ('computation', 'assumptions')} for f in result['facts']]}
@@ -696,6 +714,14 @@ def _lines(f):
     if i == 'subagent_share':
         return [f"cost from subagents: {u(v['subagent_cost'])} of {u(v['total_cost'])} ({_pct(v['share'])})", f"requests from subagents: {v['subagent_requests']:,} of {v['priced_requests']:,} priced",
                 f"without a complete USD list price: {v['unpriced_requests']:,} of {_rq(v['total_requests'])} ({_pct(v['unpriced_share'])})"]
+    if i == 'rated_outcomes':
+        out = [f"{v['units']:,} units rated, covering {_pct(v['coverage'])} of list-price cost in this period ({_usd_text(v['rated_cost'])} of {_usd_text(v['total_cost'])})"]
+        out += [f"{x['outcome']}: {x['units']:,} units, {_usd_text(x['cost'])}" for x in v['by_outcome'] if x['units']]
+        out.append(f"redo + wrong: {_usd_text(v['bad_cost'])}" + (f" ({_pct(v['bad_share'])} of rated cost)" if v['bad_share'] is not None else ''))
+        out.append('cost per pass: ' + ('n/a' if v['cost_per_pass'] is None else _usd_text(v['cost_per_pass'])))
+        if v['unpriced_units']:
+            out.append(f"units without a priced request (left out of costs and shares): {v['unpriced_units']:,}")
+        return out
     if i == 'energy':
         parts = {'fresh_input': 'input (uncached)', 'cache_write': 'cache write', 'cache_read': 'cache read', 'output': 'output'}
         share = f"{100 * v['unweighted_requests'] / v['requests']:.0f}%" if v['requests'] else '0%'

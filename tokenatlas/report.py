@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 from tokenatlas import __version__, progress, shared
-from tokenatlas import activity as activity_mod, budget, cache_spend, credits as credit_rates, energy, insights, limits, pricing, prompts, quota_history, quota_share, quota_status, usage as usage_mod, usage_profiles
+from tokenatlas import actions as actions_mod, activity as activity_mod, budget, cache_spend, outcomes as outcomes_mod, credits as credit_rates, energy, insights, limits, pricing, prompts, quota_history, quota_share, quota_status, usage as usage_mod, usage_profiles
 from tokenatlas import harnesses
 from tokenatlas.history import ALL_FIELDS
 from tokenatlas.resume import resume_info
@@ -494,7 +494,7 @@ def _public_environment(value, redact):
 
 
 def build_report(records, source_status, timezone_name='Europe/Stockholm', redact=True, prompt_texts=None, table=None, lang='auto',
-                 prompt_context=None, prompt_inputs=None, now=None, credit_table=None, demo=False, limit_hits=None, universe=None, quota=True, all_hits=None, quota_events=None, claude_quota=None, quota_snapshots=None, budgets=None, assigned=None, whole_assigned=None, profile=None, view=None, local_sources=None, include_activity=True, activity_max_turns=120):
+                 prompt_context=None, prompt_inputs=None, now=None, credit_table=None, demo=False, limit_hits=None, universe=None, quota=True, all_hits=None, quota_events=None, claude_quota=None, quota_snapshots=None, budgets=None, assigned=None, whole_assigned=None, profile=None, view=None, local_sources=None, include_activity=True, activity_max_turns=120, outcome_items=None):
     """prompt_texts ({(harness, session, turn_id): text or None} from prompt_store) and prompt_context ({key: turn_context dict}) are for
     prompt_inputs ({key: input count or None}) are for private reports only (any of them with redact=True raises);
     credit_table is the ChatGPT credit rate card behind `credit_classes` and the credits fact (None = packaged credits.json); table is the price table behind the `price_classes` unit prices (None = packaged prices). `insights` holds the cost facts (insights.py) for the
@@ -601,6 +601,11 @@ def build_report(records, source_status, timezone_name='Europe/Stockholm', redac
                        environment=_public_environment(record.get('environment'), redact)
                        if isinstance(record.get('provider'), str) and record['provider'].casefold() == 'berget' else None)
             rows.append(row)
+    turn_outcome = {}
+    if outcome_items:  # the outcome badge of a turn card: the worst rating among the threads that ran its requests (ordinal -> outcome; no ids)
+        with progress.step('Turn outcomes'):
+            turn_outcome = outcomes_mod.turn_outcomes(whole, lambda obs: pricing.price_observation(obs, table), outcome_items,
+                                                      [(r, row['prompt']) for r, row in zip(records, rows) if row['prompt'] is not None])
     coverage = {key: source_status.get(key) for key in COVERAGE_FIELDS}
     coverage.update(coverage_complete=False, billing_verified=False)
     coverage['imports'] = [{key: imp.get(key) for key in IMPORT_FIELDS} for imp in source_status.get('imports', [])]
@@ -624,6 +629,12 @@ def build_report(records, source_status, timezone_name='Europe/Stockholm', redac
                 safe = alias('plan', raw)
                 fact['plan'] = safe
                 fact['label'] = safe
+    outcome_summaries = {}
+    if outcome_items and universe is None:  # a filtered report would show the whole history's ratings
+        with progress.step('Cost per outcome'):
+            price_of = lambda obs: pricing.price_observation(obs, table)
+            for wid, start, end in (('30d', now - timedelta(days=INSIGHT_DAYS), now), ('all', None, None)):
+                outcome_summaries[wid] = outcomes_mod.summarize(whole, price_of, outcome_items, start, end)
     # one captured `now` is the exclusive end of the 30-day window: later-dated observations are not 'the last 30 days'
     with progress.step('Quota shares and cost insights'):
         snapshots = shared.call(quota_share.snapshots_from_records, whole, whole_assigned, quota_events or (), claude=claude_quota) if quota else []  # one per window per request that carries a quota
@@ -632,8 +643,11 @@ def build_report(records, source_status, timezone_name='Europe/Stockholm', redac
         else:
             status_rows = None
         shares = quota_share.turn_shares(whole, snapshots, table, cost_of) if snapshots else None
-        windows = [dict(id=wid, **insights.public(insights.cost_facts(records, table, start, end, name=display, memo=memo, credit_table=credit_table, hits=limit_hits, universe=universe, quota=shares)))
-                   for wid, start, end in (('30d', now - timedelta(days=INSIGHT_DAYS), now), ('all', None, None))]
+        windows = []
+        for wid, start, end in (('30d', now - timedelta(days=INSIGHT_DAYS), now), ('all', None, None)):
+            found = insights.cost_facts(records, table, start, end, name=display, memo=memo, credit_table=credit_table, hits=limit_hits, universe=universe, quota=shares)
+            next_actions = actions_mod.build(found)  # keys and numbers only: the page renders the texts in its own languages (TOKEN-106)
+            windows.append(dict(id=wid, **insights.public(insights.add_outcomes(found, outcome_summaries.get(wid))), actions=next_actions))
     with progress.step('Cache spend'):
         cache_windows = []
         in_scope = {prompts.ident(r) for r in records} if universe is not None else None  # a filtered report counts only its own rows, with the whole history as thread context
@@ -660,6 +674,15 @@ def build_report(records, source_status, timezone_name='Europe/Stockholm', redac
                     ],
                 }
             cache_windows.append(dict(id=wid, **found))
+    outcome_windows = []
+    for wid, found in outcome_summaries.items():
+        keep = ['schema', 'window', 'units', 'unpriced_units', 'rated_cost_usd', 'total_cost_usd', 'coverage', 'total', 'by_harness',
+                'malformed_lines', 'units_outside_window', 'units_unresolved', 'threshold', 'min_units', 'shown']
+        if not redact:
+            keep.append('by_model')  # model names stay out of shared reports
+        outcome_windows.append(dict(id=wid, **{k: found[k] for k in keep}))
+    if not any(w['units'] for w in outcome_windows):
+        outcome_windows = []
     # the page's energy card (filter-following) sums tokens x per-class constant x a multiplier per (provider, model); Claude tiers and models with a published
     # vendor figure have one (the rest is the fallback, multiplier 1), keyed by the provider and model names as the rows carry them (after redaction)
     weights, factor_sources = {}, {}
@@ -748,6 +771,7 @@ def build_report(records, source_status, timezone_name='Europe/Stockholm', redac
                   insights=dict(days=INSIGHT_DAYS, big_turn=insights.BIG_TURN, windows=windows,
                                 plans=plan_facts.get('plans', []), plan_note=plan_facts.get('note')),
                   cache_spend=dict(days=INSIGHT_DAYS, windows=cache_windows),
+                  outcomes=dict(days=INSIGHT_DAYS, windows=outcome_windows, turns={str(k): v for k, v in sorted(turn_outcome.items())}) if outcome_windows or turn_outcome else None,
                   usage=usage)
     if quota:
         report['quota_status'] = quota_status.redact(
