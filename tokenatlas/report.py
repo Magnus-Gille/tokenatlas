@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 from tokenatlas import __version__, progress, shared
-from tokenatlas import activity as activity_mod, budget, cache_spend, outcomes as outcomes_mod, credits as credit_rates, energy, insights, limits, pricing, prompts, quota_history, quota_share, quota_status, usage as usage_mod, usage_profiles
+from tokenatlas import actions as actions_mod, activity as activity_mod, budget, cache_spend, outcomes as outcomes_mod, credits as credit_rates, energy, insights, limits, pricing, prompts, quota_history, quota_share, quota_status, usage as usage_mod, usage_profiles
 from tokenatlas import harnesses
 from tokenatlas.history import ALL_FIELDS
 from tokenatlas.resume import resume_info
@@ -625,7 +625,7 @@ def build_report(records, source_status, timezone_name='Europe/Stockholm', redac
                 fact['plan'] = safe
                 fact['label'] = safe
     outcome_summaries = {}
-    if outcome_items:
+    if outcome_items and universe is None:  # a filtered report would show the whole history's ratings
         with progress.step('Cost per outcome'):
             price_of = lambda obs: pricing.price_observation(obs, table)
             for wid, start, end in (('30d', now - timedelta(days=INSIGHT_DAYS), now), ('all', None, None)):
@@ -638,8 +638,11 @@ def build_report(records, source_status, timezone_name='Europe/Stockholm', redac
         else:
             status_rows = None
         shares = quota_share.turn_shares(whole, snapshots, table, cost_of) if snapshots else None
-        windows = [dict(id=wid, **insights.public(insights.add_outcomes(insights.cost_facts(records, table, start, end, name=display, memo=memo, credit_table=credit_table, hits=limit_hits, universe=universe, quota=shares), outcome_summaries.get(wid) if universe is None else None)))
-                   for wid, start, end in (('30d', now - timedelta(days=INSIGHT_DAYS), now), ('all', None, None))]
+        windows = []
+        for wid, start, end in (('30d', now - timedelta(days=INSIGHT_DAYS), now), ('all', None, None)):
+            found = insights.cost_facts(records, table, start, end, name=display, memo=memo, credit_table=credit_table, hits=limit_hits, universe=universe, quota=shares)
+            next_actions = actions_mod.build(found)  # keys and numbers only: the page renders the texts in its own languages (TOKEN-106)
+            windows.append(dict(id=wid, **insights.public(insights.add_outcomes(found, outcome_summaries.get(wid))), actions=next_actions))
     with progress.step('Cache spend'):
         cache_windows = []
         in_scope = {prompts.ident(r) for r in records} if universe is not None else None  # a filtered report counts only its own rows, with the whole history as thread context

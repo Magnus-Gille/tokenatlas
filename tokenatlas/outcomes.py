@@ -75,57 +75,64 @@ def summarize(records, price, items, start=None, end=None):
             total_cost += c
             priced_requests += 1
     by_root, order = {}, 0
+    outside = unresolved = 0
     for item in items:
         order += 1
-        by_root.setdefault(item['root_session'], []).append((item.get('ts') or '', order, item))
-    total, models, harnesses = _group(), {}, {}
-    warnings, outside, unresolved, units_n = [], 0, 0, 0
-    for root in sorted(by_root):
-        try:
-            tree = sessions.build_tree(inside, root, price=price)
+        ts = item.get('ts') if isinstance(item.get('ts'), str) else ''
+        try:  # `S` and `claude:S` name one root: group by the resolved (harness, session)
+            root = sessions._resolve(inside, item['root_session'])
         except sessions.NotFound:
-            outside += len({i['unit'] for _, _, i in by_root[root]})
+            outside += 1
             continue
         except ValueError:
-            unresolved += len({i['unit'] for _, _, i in by_root[root]})
+            unresolved += 1
             continue
+        by_root.setdefault(root, []).append((ts, order, item))
+    total, models, harnesses = _group(), {}, {}
+    warnings, nodes, owner, units = [], {}, {}, {}
+    for root in sorted(by_root):
+        tree = sessions.build_tree(inside, f'{root[0]}:{root[1]}', price=price)
         index = {sessions.thread_key(n): n for n in sessions.iter_nodes(tree['root']) if n is not tree['root']}
+        for n in sessions.iter_nodes(tree['root']):
+            nodes.setdefault(sessions.thread_key(n), n)
         latest = {}
         for rank in sorted(by_root[root], key=lambda x: (x[0], x[1])):  # by unit name the latest rating wins
             latest[rank[2]['unit']] = rank
-        owner = {}
-        for _, _, item in sorted(latest.values(), key=lambda x: (x[0], x[1])):  # by thread the latest rated unit wins
-            for t in item['threads']:
-                key = sessions._thread_key_of(t)
-                if key == tree['root_key'] or key not in index:
-                    warnings.append(f"{item['unit']}: unknown or coordination thread {key}")
-                    continue
-                for node in sessions.iter_nodes(index[key]):
-                    owner[id(node)] = item['unit']
-        nodes = {id(n): n for n in sessions.iter_nodes(tree['root'])}
-        for name, (_, _, item) in latest.items():
-            mine = [nodes[i] for i, u in owner.items() if u == name]
-            if not mine:
+        for name, (ts, n, item) in latest.items():
+            units[(root, name)] = (ts, n, item, tree['root_key'], index)
+    # by thread, across every root, the unit with the latest rating owns it: a thread is never counted twice
+    for uid, (ts, n, item, root_key, index) in sorted(units.items(), key=lambda kv: (kv[1][0], kv[1][1])):
+        for t in item['threads']:
+            key = sessions._thread_key_of(t)
+            if key == root_key or key not in index:
+                warnings.append(f"{item['unit']}: unknown or coordination thread")
                 continue
-            units_n += 1
-            unit_cost, by_model, by_harness = 0.0, {}, {}
-            for node in mine:
-                for m, agg in node['own']['by_model'].items():
-                    c = _usd(agg['cost'])
-                    for table, key in ((by_model, m), (by_harness, node['harness'])):
-                        slot = table.setdefault(key, None)
-                        if c is not None:
-                            table[key] = (slot or 0.0) + c
-                    if c is not None:
-                        unit_cost += c
-                    by_model.setdefault(m, None)
-                    by_harness.setdefault(node['harness'], None)
-            priced = any(v is not None for v in by_model.values()) or unit_cost > 0
-            _add(total, item['outcome'], unit_cost if priced else None)
-            for key, c in by_model.items():
-                _add(models.setdefault(key, _group()), item['outcome'], c)
-            for key, c in by_harness.items():
-                _add(harnesses.setdefault(key, _group()), item['outcome'], c)
+            for node in sessions.iter_nodes(index[key]):
+                owner[sessions.thread_key(node)] = uid
+    mine = {}
+    for key, uid in owner.items():
+        mine.setdefault(uid, []).append(nodes[key])
+    units_n = 0
+    for uid, (ts, n, item, root_key, index) in units.items():
+        if uid not in mine:
+            continue
+        units_n += 1
+        by_model, by_harness, unit_cost, priced = {}, {}, 0.0, False
+        for node in mine[uid]:
+            for m, agg in node['own']['by_model'].items():
+                c = _usd(agg['cost'])
+                by_model.setdefault(m, None)
+                by_harness.setdefault(node['harness'], None)
+                if c is not None:
+                    priced = True
+                    unit_cost += c
+                    by_model[m] = (by_model[m] or 0.0) + c
+                    by_harness[node['harness']] = (by_harness[node['harness']] or 0.0) + c
+        _add(total, item['outcome'], unit_cost if priced else None)
+        for key, c in by_model.items():
+            _add(models.setdefault(key, _group()), item['outcome'], c)
+        for key, c in by_harness.items():
+            _add(harnesses.setdefault(key, _group()), item['outcome'], c)
     rated = total['cost_usd']
     out = {'schema': SCHEMA, 'window': {'start': start and start.isoformat(), 'end': end and end.isoformat()},
            'units': units_n, 'unpriced_units': units_n - total['priced_units'],
@@ -185,8 +192,8 @@ def render_text(result):
                 for name, g in result[key].items():
                     block(name, g)
     for text, n in (('malformed outcome line(s) ignored', result['malformed_lines']), ('legacy unrated line(s) skipped', result['skipped_lines']),
-                    ('unit(s) rated in a session outside this window', result['units_outside_window']),
-                    ('unit(s) whose session id is ambiguous', result['units_unresolved'])):
+                    ('rating(s) of a session outside this window', result['units_outside_window']),
+                    ('rating(s) whose session id is ambiguous', result['units_unresolved'])):
         if n:
             lines.append(f'{n:,} {text}')
     lines += [f'warning: {w_}' for w_ in result['warnings']]

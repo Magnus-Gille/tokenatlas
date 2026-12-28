@@ -86,6 +86,23 @@ class OutcomesTests(unittest.TestCase):
         self.assertTrue(self.run_(many)['shown'])
         self.assertIn('covering', outcomes.render_text(r))
 
+    def test_non_string_ts_is_not_fatal(self):
+        r = self.run_([line('u1', [ag('a1')], 'pass', ts=123), line('u2', [ag('a2')], 'redo')])
+        self.assertEqual(r['units'], 2)
+
+    def test_same_root_written_two_ways_is_one_root(self):
+        r = self.run_([line('u1', [ag('a1')], 'pass', root='S', ts='2026-09-10T10:00:00Z'),
+                       line('u1', [ag('a1')], 'redo', root='claude:S', ts='2026-09-10T11:00:00Z')])
+        self.assertEqual(r['units'], 1)
+        self.assertEqual(r['total']['by_outcome']['redo']['units'], 1)
+        self.assertAlmostEqual(r['total']['cost_usd'], 1.0)
+
+    def test_thread_rated_under_two_roots_counts_once(self):
+        recs = RECORDS + [rec('claude', 'a1x', 6, parent=None, fresh=1_000_000)]
+        r = self.run_([line('u1', [ag('a1')], 'pass'), line('u2', [{'harness': 'claude', 'session': 'S'}], 'redo', root='S', ts='2026-09-10T12:00:00Z')], records=recs)
+        self.assertLessEqual(r['rated_cost_usd'], r['total_cost_usd'] + 1e-9)
+        self.assertLessEqual(r['coverage'], 1.0)
+
 
 class OutcomesCliTests(unittest.TestCase):
     def test_outcomes_command_text_and_json(self):
@@ -112,3 +129,22 @@ class OutcomesCliTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ReportOutcomes(unittest.TestCase):
+    def test_section_present_unfiltered_absent_when_filtered_and_no_model_names_when_shared(self):
+        from tokenatlas.report import build_report
+        from test_insights import TABLE as T, ob
+        rows = [ob('r1', '2026-12-20T10:00:00+00:00', model='gpt-a', harness='claude', provider='openai', session='S', fresh=1_000_000)]
+        for r in rows:
+            r.update(thread_kind='subagent', parent_session='S', agent='a1', sources=['/p/S/subagents/agent-a1.jsonl'])
+        items = sessions.Outcomes([{'v': 1, 'root_session': 'S', 'unit': 'u', 'threads': [ag('a1')], 'outcome': 'pass', 'ts': '2026-12-20T11:00:00Z'}] * 3)
+        now = datetime(2026, 12, 28, tzinfo=timezone.utc)
+        rows.append(dict(rows[0], id='root', thread_kind='main', parent_session=None, agent='main', sources=[]))
+        local = build_report(rows, {}, redact=False, table=T, now=now, outcome_items=items)
+        shared = build_report(rows, {}, redact=True, table=T, now=now, outcome_items=items)
+        filtered = build_report(rows, {}, redact=False, table=T, now=now, outcome_items=items, universe=rows)
+        self.assertIsNotNone(local['outcomes'])
+        self.assertIn('by_model', local['outcomes']['windows'][0])
+        self.assertNotIn('by_model', shared['outcomes']['windows'][0])
+        self.assertIsNone(filtered['outcomes'])

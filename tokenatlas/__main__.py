@@ -614,6 +614,12 @@ def _main(argv=None):
     rated_cmd.add_argument('--outcomes',type=Path,help='Outcomes JSONL; default outcomes.jsonl next to the database.')
     rated_cmd.add_argument('--prices',type=Path,help='Price table JSON; default the packaged price table.')
     rated_cmd.add_argument('--json',action='store_true')
+    act_cmd=commands.add_parser('actions',help='Next actions: copy-ready experiments tied to your cost facts (investigations, not verdicts; no model call, no savings estimate).')
+    act_cmd.add_argument('--days',type=int,help='Only the last N days (default: all history).')
+    act_cmd.add_argument('--start',help='Inclusive ISO 8601 date/time; no offset uses UTC.')
+    act_cmd.add_argument('--end',help='Exclusive ISO 8601 date/time; no offset uses UTC.')
+    act_cmd.add_argument('--prices',type=Path,help='Price table JSON; default the packaged price table.')
+    act_cmd.add_argument('--json',action='store_true')
     top=commands.add_parser('top',help='Rank the most expensive turns: an initiating input plus everything it caused, including follow-up inputs and subagent work.')
     top.add_argument('-n','--limit',type=int,default=10)
     top.add_argument('--by',choices=('cost','tokens'),default='cost')
@@ -863,7 +869,7 @@ def _main(argv=None):
                     data=usage_profiles.save(args.db,data)
         except (OSError,ValueError) as exc:raise
         emit(args.command,data);return 0
-    slow=args.command in ('refresh','sync-cloud','open','report','top','insights','cache','usage','activity','session','rate','outcomes','import','import-emissions','snapshot','collect') or args.command=='quota' and args.quota in ('show','calibrate','history') or args.command=='overhead'
+    slow=args.command in ('refresh','sync-cloud','open','report','top','insights','cache','usage','activity','session','rate','outcomes','actions','import','import-emissions','snapshot','collect') or args.command=='quota' and args.quota in ('show','calibrate','history') or args.command=='overhead'
     owned=slow and progress.start()
     done=lambda:progress.finish() if owned else None  # before any result goes to stdout
     try:
@@ -879,7 +885,7 @@ def _main(argv=None):
             if args.context_threshold<1:raise ValueError('--context-threshold must be positive')
             if (args.scenario_population is None)!=(args.reduction_percent is None):raise ValueError('--scenario-population and --reduction-percent must be supplied together')
             if args.reduction_percent is not None and not 0<=args.reduction_percent<=100:raise ValueError('--reduction-percent must be finite and between 0 and 100')
-        if args.command=='outcomes':
+        if args.command in ('outcomes','actions'):
             if args.days is not None and (args.days<1 or args.start or args.end):raise ValueError('--days must be at least 1 and cannot be combined with --start or --end')
         if args.command=='cache':
             if args.days is not None and (args.days<1 or args.start or args.end):raise ValueError('--days must be at least 1 and cannot be combined with --start or --end')
@@ -896,7 +902,7 @@ def _main(argv=None):
         if args.command=='quota' and args.quota=='history':
             if args.days is not None and args.days<1:raise ValueError('--days must be at least 1')
             if args.timezone:ZoneInfo(args.timezone)
-        if args.command in ('report','top','insights','cache','outcomes','usage','activity'):
+        if args.command in ('report','top','insights','cache','outcomes','actions','usage','activity'):
             if args.command=='report':
                 max_age=parse_duration(args.max_age) if args.max_age is not None else None
                 if (args.if_changed or max_age is not None) and not args.html:raise ValueError('--if-changed and --max-age need --html')
@@ -908,7 +914,7 @@ def _main(argv=None):
                     if name=='start':start=parsed
                     else:end=parsed
             if start and end and start>=end:raise ValueError('--start must precede --end')
-            if args.command in ('insights','cache','outcomes','usage','activity') and (args.days or args.command=='usage' and not (args.start or args.end)):end=datetime.now(ZoneInfo('UTC'));start=end-timedelta(days=args.days or 7)  # one captured now: the exclusive end
+            if args.command in ('insights','cache','outcomes','actions','usage','activity') and (args.days or args.command=='usage' and not (args.start or args.end)):end=datetime.now(ZoneInfo('UTC'));start=end-timedelta(days=args.days or 7)  # one captured now: the exclusive end
             if args.command=='report' and args.html:_output_path(args.html,args.db)
         if args.command=='open':path=_output_path(args.html or args.db.parent/'report.html',args.db)
         if args.command=='collect':
@@ -1104,7 +1110,7 @@ def _main(argv=None):
         if args.command=='rate' and (args.unit or args.thread or args.outcome) and not (args.unit and args.thread and args.outcome):
             raise ValueError('rating needs --unit, --thread and --outcome')
         if args.command=='import' and not args.snapshot.expanduser().is_file():raise NotFound(f'snapshot not found: {args.snapshot}')
-        read_only = (args.command in ('report', 'insights', 'cache', 'outcomes', 'usage', 'activity', 'session', 'doctor')
+        read_only = (args.command in ('report', 'insights', 'cache', 'outcomes', 'actions', 'usage', 'activity', 'session', 'doctor')
                      or args.command == 'top' and not args.keep_text and not args.forget_text
                      or args.command == 'quota' and args.quota in ('show', 'history'))
         with History(args.db, read_only=read_only) as history:
@@ -1208,6 +1214,17 @@ def _main(argv=None):
                 if not result['applicable']['requests'] and not result['applicable']['not_applicable_requests_with_cache_writes'] and not (result.get('implicit_cache') or {}).get('applicable', {}).get('requests'):raise NoData()
                 if args.json:emit('cache',result)
                 else:print(cache_spend.render_text(result))
+                return 0
+            if args.command=='actions':
+                from tokenatlas import actions as _actions
+                history.connection.execute('BEGIN')
+                table=shared.call(pricing.load_prices,args.prices)
+                with progress.step('Read history'):everything,_events=_plan_history(history)
+                with progress.step('Cost facts'):facts=insights.cost_facts(everything,table,start,end)
+                built=_actions.with_text(_actions.build(facts))
+                done()
+                if args.json:emit('actions',built)
+                else:print(_actions.render_text(built))
                 return 0
             if args.command=='outcomes':
                 from tokenatlas import outcomes as _outcomes

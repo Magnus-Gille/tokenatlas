@@ -377,6 +377,14 @@ tokenatlas outcomes [--days N | --start ISO --end ISO] [--json]
 Costs are API-equivalent list prices, not what was paid; unknown cost prints `n/a`. Once outcomes exist,
 `session` also shows cost per passed result per model, and `outcomes` (also a report section and an `insights` fact) sums them across sessions with the coverage of the rated sample. Details and limits: [docs/sessions.md](docs/sessions.md).
 
+## Next actions
+
+```bash
+tokenatlas actions [--days N | --start ISO --end ISO] [--json]
+```
+
+Copy-ready experiments tied to your cost facts (large turns, fast-tier spend, a same-provider price ladder): each cites its fact and numbers, offers an investigation, not a verdict, and fills no private text into the prompt. Also a report section. Rules and thresholds: [docs/actions.md](docs/actions.md).
+
 ## Top turns
 
 ```bash
