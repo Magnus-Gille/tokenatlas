@@ -1222,7 +1222,10 @@ class SecondQuotaShowTests(unittest.TestCase):
                         code = exc.code
                 outs.append((code, out.getvalue(), err.getvalue()))
             head = db.read_bytes()[:16]
+            cached = budget.cache_path_for(db).is_file() and budget.cache_path_for(db) != db
         self.assertEqual(outs[0][0], 0, outs[0])
+        if db.name != budget.CACHE_FILE:
+            self.assertTrue(cached, 'run 1 must write the cache, or run 2 is not a cache hit')
         self.assertEqual(json.loads(outs[0][1])['automatic'] != [], True, 'the history must give an automatic budget, or the cache is not used')
         return outs, head
 
