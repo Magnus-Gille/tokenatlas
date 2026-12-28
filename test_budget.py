@@ -1264,6 +1264,18 @@ class SecondQuotaShowTests(unittest.TestCase):
         self.assertSame(outs)
         self.assertTrue(head.startswith(b'SQLite format 3'))
 
+    @unittest.skipIf(os.name == 'nt', 'symlinks')
+    def test_a_symlink_loop_at_the_cache_path_does_not_stop_quota_show(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / 'h.sqlite3'
+            with History(db) as h:
+                h._insert(h.connection, _encode(rec('c', self.NOW - self.D)))
+                h.connection.commit()
+            (Path(tmp) / budget.CACHE_FILE).symlink_to(budget.CACHE_FILE)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()), patch.dict(os.environ, {'HOME': tmp, 'XDG_STATE_HOME': str(Path(tmp) / 'xdg')}):
+                self.assertEqual(main(['--db', str(db), 'quota', 'show', '--json']), 0)
+
 
 class AutoBudgetCacheTests(unittest.TestCase):
     def test_auto_cache_roundtrip_key_invalidation_mode_and_symlink(self):

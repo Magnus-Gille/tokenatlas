@@ -1012,7 +1012,9 @@ def _main(argv=None):
                         manual_tok=quota_share.claude_token(manual_path) if manual_path.is_file() else None
                         auto_key=(budget.CACHE_VERSION,str(history.path),history.revision,history.revision_token,snap_tok,manual_tok,budget.table_id(table_cached),args.keep,now_utc.strftime('%Y-%m-%dT%H'))
                         auto_cpath=budget.cache_path_for(args.db)
-                        if auto_cpath.resolve()==Path(args.db).expanduser().resolve() or (auto_cpath.exists() and os.path.samefile(auto_cpath,Path(args.db).expanduser())):auto_cpath=None  # never write the cache over the database (TOKEN-308)
+                        try:
+                            if not auto_cpath.is_symlink() and (auto_cpath.resolve()==Path(args.db).expanduser().resolve() or (auto_cpath.exists() and os.path.samefile(auto_cpath,Path(args.db).expanduser()))):auto_cpath=None  # never write the cache over the database (TOKEN-308)
+                        except (OSError,RuntimeError):pass  # an unusable optional cache path (a symlink loop): the cache helpers ignore it
                         cached_auto=budget.load_auto_cache(auto_cpath,auto_key) if auto_cpath else None
                         def cached_records():
                             if 'records' not in cache:
