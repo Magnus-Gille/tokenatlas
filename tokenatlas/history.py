@@ -733,20 +733,24 @@ class History:
         for table in ('sources', 'files', 'observations'):
             c.execute(f'DROP TABLE v1_{table}')
 
-    def _sid(self, c, value):
+    def _sid(self, c, value, create=True):
         if value is None:
             return None
         found = self._strings.get(value)
         if found is None:
             row = c.execute('SELECT id FROM strings WHERE value=?', (value,)).fetchone()
+            if not row and not create:
+                return False  # read-only lookup: no such string
             found = row[0] if row else c.execute('INSERT INTO strings(value) VALUES (?)', (value,)).lastrowid
             self._strings[value] = found
             self._values[found] = value
         return found
 
-    def _physical_key(self, c, logical):
-        """Compact unique key: the dictionary ids of (provider, harness, machine scope, id), dot-joined."""
-        return '.'.join(str(self._sid(c, part)) for part in json.loads(logical))
+    def _physical_key(self, c, logical, create=True):
+        """Compact unique key: the dictionary ids of (provider, harness, machine scope, id), dot-joined.
+        With create=False nothing is written and a key with an unknown part gives None (no observation can have it)."""
+        ids = [self._sid(c, part, create) for part in json.loads(logical)]
+        return None if any(i is False for i in ids) else '.'.join(str(i) for i in ids)
 
     def _insert(self, c, encoded):
         """Upsert by key, keeping the observation's integer id (and thus its sources) stable; returns that id."""
@@ -768,7 +772,7 @@ class History:
         return row and _decode(tuple(self._value(c, v) if i in _REF_INDEX and v is not None else v
                                      for i, v in enumerate(row)))
 
-    def _booked_as_legacy(self, c, path, renames):
+    def _booked_as_legacy(self, c, path, renames, create=True):
         """True when history already links this rollout (same file name without .zst, in any directory or machine) to a key
         the pre-TOKEN-221 parser gave it. Codex moves and compresses rollouts, and the name holds the thread id. A rollout
         already booked under its own id stays so, even if old rows were imported later."""
@@ -778,7 +782,7 @@ class History:
                 return False  # no observation has this id
             key = _key(dict(provider=provider, harness='codex', machine=self.machine, id_synthetic=synthetic, id=call_id))
             for (source,) in c.execute('SELECT f.path FROM observations o JOIN sources s ON s.observation=o.id'
-                                       ' JOIN files f ON f.id=s.file WHERE o.key=?', (self._physical_key(c, key),)):
+                                       ' JOIN files f ON f.id=s.file WHERE o.key=?', (self._physical_key(c, key, create),)):
                 local = source.split(':', 1)[1] if _REMOTE_PATH.match(source) else source
                 if re.split(r'[\\/]', local)[-1].removesuffix('.zst') == name:
                     return True
@@ -1275,6 +1279,94 @@ class History:
         finally:
             if collecting:
                 gc.enable()
+
+    def codex_fork_report(self):
+        """Read-only (TOKEN-222): which locally collected Codex forks are still booked under their parent's keys (before TOKEN-221), how many
+        tokens a repair could move, and why a repair would be unsafe. Changes nothing. Only files that a local refresh wrote, that still
+        exist under their stored root and parse strictly are read, never a path that an import supplied.
+
+        A legacy key `parent:k` holds max(parent_k, fork_k) per counter, so booking the fork under its own key without rewriting the
+        parent's would double count; a repair is only exact for keys whose every source is a local file still on disk. A key with a
+        remote or imported source (or a missing file) is `blocked`, and so is every file when peers or remote sync are in play."""
+        c = self.connection
+        epoch, far = datetime(1970, 1, 1, tzinfo=timezone.utc), datetime(9999, 1, 1, tzinfo=timezone.utc)
+        decoder, no_decoder = None, False
+        out = dict(files_scanned=0, fork_files=0, not_legacy_booked=0, legacy_booked_files=0, legacy_booked_requests=0,
+                   legacy_booked_tokens=0, repairable_files=0, repairable_tokens=0, blocked_files=0, unreadable_files=0, blocked_reasons={})
+        global_blockers = []
+        if c.execute("SELECT 1 FROM imports WHERE harness='import' LIMIT 1").fetchone():
+            global_blockers.append('imported snapshots')
+        if remote_state.read(db=self.path):
+            global_blockers.append('remote sync')
+        out['global_blockers'] = global_blockers
+
+        def blocked_reason(renames):
+            for provider, call_id, _, _, synthetic in renames:
+                if not c.execute('SELECT 1 FROM strings WHERE value=?', (call_id,)).fetchone():
+                    continue
+                key = _key(dict(provider=provider, harness='codex', machine=self.machine, id_synthetic=synthetic, id=call_id))
+                physical = self._physical_key(c, key, create=False)
+                if physical is None:
+                    continue
+                for source, origin in c.execute('SELECT f.path,f.origin FROM observations o JOIN sources s ON s.observation=o.id'
+                                                ' JOIN files f ON f.id=s.file WHERE o.key=?', (physical,)):
+                    if _REMOTE_PATH.match(source) or origin != 'local':
+                        return 'a source that is not a local rollout'
+                    if not Path(source).is_file():
+                        return 'a source file that is gone'
+            return None
+
+        for path, root in c.execute("SELECT path,root FROM files WHERE harness='codex' AND origin='local' ORDER BY path").fetchall():
+            if _REMOTE_PATH.match(path) or not root:
+                continue
+            path, root = Path(path), Path(root)
+            try:
+                if not path.is_file() or not path.resolve().is_relative_to(root.resolve()):
+                    continue
+            except OSError:
+                continue
+            out['files_scanned'] += 1
+            renames = []
+            try:
+                if path.name.endswith('.zst'):
+                    if no_decoder:
+                        out['unreadable_files'] += 1
+                        continue
+                    if decoder is None:
+                        try:
+                            decoder = why.resolve_zstd_decoder()
+                        except why.ZstdUnavailableError:
+                            no_decoder = True
+                            out['unreadable_files'] += 1
+                            continue
+                diag = dict.fromkeys(DIAGNOSTIC_KEYS, 0)
+                records = why.collect_codex(root, epoch, far, paths=[path], strict=True, decoder=decoder, renames=renames, diagnostics=diag)
+            except (OSError, ValueError, UnicodeError, RecursionError):
+                out['unreadable_files'] += 1
+                continue
+            if diag.get('malformed_lines') or diag.get('partial_lines'):
+                out['unreadable_files'] += 1  # a damaged rollout cannot be judged
+                continue
+            if not renames:
+                continue
+            out['fork_files'] += 1
+            if not self._booked_as_legacy(c, path, renames, create=False):
+                out['not_legacy_booked'] += 1
+                continue
+            tokens = sum(r.fresh_input + r.cache_read + r.cache_write + r.output for r in records)
+            out['legacy_booked_files'] += 1
+            out['legacy_booked_requests'] += sum(1 for r in renames if not str(r[1]).endswith(':quota'))
+            out['legacy_booked_tokens'] += tokens
+            reason = ('peers: ' + ', '.join(global_blockers)) if global_blockers else blocked_reason(renames)
+            if reason:
+                out['blocked_files'] += 1
+                out['blocked_reasons'][reason] = out['blocked_reasons'].get(reason, 0) + 1
+            else:
+                out['repairable_files'] += 1
+                out['repairable_tokens'] += tokens
+        out['note'] = ('Report only: nothing was changed. Tokens are the forks\' own usage that is not booked on them; adding them without rewriting the parent\'s '
+                       'legacy keys would double count part of it, so a repair is exact only where repairable_files applies.')
+        return out
 
     def doctor(self):
         count, first, last, incomplete, unlinked = self.connection.execute(
