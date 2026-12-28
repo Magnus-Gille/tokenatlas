@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 from tokenatlas import __main__ as cli
+from tokenatlas import why
 from tokenatlas import labels
 
 SPLIT = {'ephemeral_5m_input_tokens': 5, 'ephemeral_1h_input_tokens': 0}
@@ -47,6 +48,15 @@ class TopLabels(unittest.TestCase):
                               PI_CODING_AGENT_DIR=str(root / 'no-pi'), XDG_DATA_HOME=str(root / 'no-data'))
         env.start()
         cls.addClassCleanup(env.stop)
+        # tokenatlas.why fixes its default roots from the real HOME when it is first imported (and so before the env above, as soon as another
+        # test module has imported it): without this, `refresh --all` also reads the machine's own logs, for example the macOS Cowork folder
+        for name, value in (('CLAUDE_PROJECTS', root / '.claude/projects'), ('CODEX_SESSIONS', root / '.codex/sessions'), ('PI_SESSIONS', root / '.pi/agent/sessions'),
+                            ('OPENCODE_DB', root / '.local/share/opencode/opencode.db'), ('ANTIGRAVITY_DIR', root / '.gemini/antigravity'),
+                            ('ANTIGRAVITY_CLI_DIR', root / '.gemini/antigravity-cli'), ('ANTIGRAVITY_IDE_DIR', root / '.gemini/antigravity-ide'),
+                            ('GEMINI_CLI_DIR', root / '.gemini'), ('COWORK_SESSIONS', root / 'cowork')):
+            patcher = mock.patch.object(why, name, value)
+            patcher.start()
+            cls.addClassCleanup(patcher.stop)
         cls.addClassCleanup(cls.tmp.cleanup)
         cls.db = root / 'history.sqlite3'
         cls.run_cli('refresh', '--all')
