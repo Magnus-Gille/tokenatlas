@@ -160,5 +160,10 @@ class ReportPayload(unittest.TestCase):
                 for lang in ('en', 'sv'):
                     self.assertIn(f'nx_{rule}_{field}', i18n[lang], (rule, field, lang))
         for lang in ('en', 'sv'):  # the page's own copy
-            for key in ('nx_e', 'nx_title', 'nx_p', 'nx_window', 'nx_copy', 'nx_copied', 'nx_note', 'nx_w_30d', 'nx_w_all', 'nx_empty_no_rule_matched', 'nx_empty_no_priced_requests'):
+            for key in ('nx_e', 'nx_title', 'nx_p', 'nx_window', 'nx_copy', 'nx_copied', 'nx_note', 'nx_w_30d', 'nx_w_all', 'nx_empty_no_rule_matched', 'nx_empty_no_priced_requests', 'nx_teaser_label', 'nx_teaser_all'):
                 self.assertIn(key, i18n[lang], (key, lang))
+
+    def test_answer_card_carries_the_next_step_teaser(self):
+        page = (Path(actions.__file__).parent / 'report_template.html').read_text(encoding='utf-8')
+        self.assertLess(page.index('id="answer-next"'), page.index('id="answer-tools"'))  # inside the answer card, above the tables
+        self.assertIn("renderNextTeaser(A)", page)
