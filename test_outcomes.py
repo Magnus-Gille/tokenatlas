@@ -160,6 +160,16 @@ class TurnBadge(unittest.TestCase):
         self.assertEqual(got, {0: 'redo'})  # turn 1 holds only the unrated root request
         self.assertEqual(outcomes.turn_outcomes(recs, fake_price, sessions.Outcomes(), pairs), {})
 
+    def test_same_agent_type_in_another_session_is_not_badged(self):
+        def inline(session, minute):
+            r = sub(session, 'Explore', minute)
+            r['sources'] = []
+            return r
+        recs = [rec('claude', 'S1', 0), inline('S1', 1), rec('claude', 'S2', 10), inline('S2', 11)]
+        items = sessions.Outcomes([{'v': 1, 'root_session': 'S1', 'unit': 'u', 'threads': [ag('Explore')], 'outcome': 'wrong', 'ts': '2026-09-10T10:00:00Z'}])
+        got = outcomes.turn_outcomes(recs, fake_price, items, [(recs[1], 0), (recs[3], 1)])
+        self.assertEqual(got, {0: 'wrong'})
+
     def test_report_marks_the_card_in_the_payload_and_the_page_shows_the_badge(self):
         from tokenatlas.report import build_report, render_report
         from test_insights import TABLE as T, ob

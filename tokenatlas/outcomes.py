@@ -81,7 +81,7 @@ def _collect(inside, price, items):
             unresolved += 1
             continue
         by_root.setdefault(root, []).append((ts, order, item))
-    warnings, nodes, owner, units = [], {}, {}, {}
+    warnings, nodes, owner, units, scope = [], {}, {}, {}, {}
     for root in sorted(by_root):
         tree = sessions.build_tree(inside, f'{root[0]}:{root[1]}', price=price)
         index = {sessions.thread_key(n): n for n in sessions.iter_nodes(tree['root']) if n is not tree['root']}
@@ -92,6 +92,9 @@ def _collect(inside, price, items):
             latest[rank[2]['unit']] = rank
         for name, (ts, n, item) in latest.items():
             units[(root, name)] = (ts, n, item, tree['root_key'], index)
+        sess = {n['id'] for n in sessions.iter_nodes(tree['root']) if n['kind'] in ('main', 'child')}
+        for name in latest:
+            scope[(root, name)] = sess
     # by thread, across every root, the unit with the latest rating owns it: a thread is never counted twice
     for uid, (ts, n, item, root_key, index) in sorted(units.items(), key=lambda kv: (kv[1][0], kv[1][1])):
         for t in item['threads']:
@@ -104,7 +107,7 @@ def _collect(inside, price, items):
     mine = {}
     for key, uid in owner.items():
         mine.setdefault(uid, []).append(nodes[key])
-    return dict(units=units, owner=owner, mine=mine, warnings=warnings, outside=outside, unresolved=unresolved)
+    return dict(units=units, owner=owner, scope=scope, mine=mine, warnings=warnings, outside=outside, unresolved=unresolved)
 
 
 def _worst(a, b):
@@ -125,11 +128,15 @@ def turn_outcomes(records, price, items, pairs):
     if not items:
         return {}
     got = _collect(records, price, items)
-    outcome_of = {key: got['units'][uid][2]['outcome'] for key, uid in got['owner'].items()}
     out = {}
     for r, turn in pairs:
-        o = outcome_of.get(thread_key_of_record(r))
-        if turn is not None and o:
+        uid = got['owner'].get(thread_key_of_record(r))
+        if uid is None or turn is None:
+            continue
+        if r['harness'] == 'claude' and r.get('thread_kind') == 'subagent' and r['session'] not in got['scope'][uid]:
+            continue  # a subagent key can be a bare agent type: it only counts inside the tree that was rated
+        o = got['units'][uid][2]['outcome']
+        if o:
             out[turn] = _worst(out[turn], o) if turn in out else o
     return out
 
