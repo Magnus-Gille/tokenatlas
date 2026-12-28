@@ -1012,30 +1012,14 @@ def _main(argv=None):
                         manual_tok=quota_share.claude_token(manual_path) if manual_path.is_file() else None
                         auto_key=(budget.CACHE_VERSION,str(history.path),history.revision,history.revision_token,snap_tok,manual_tok,budget.table_id(table_cached),args.keep,now_utc.strftime('%Y-%m-%dT%H'))
                         auto_cpath=budget.cache_path_for(args.db)
-                        cached_auto=budget.load_auto_cache(auto_cpath,auto_key)
+                        try:
+                            if not auto_cpath.is_symlink() and (auto_cpath.resolve()==Path(args.db).expanduser().resolve() or (auto_cpath.exists() and os.path.samefile(auto_cpath,Path(args.db).expanduser()))):auto_cpath=None  # never write the cache over the database (TOKEN-308)
+                        except (OSError,RuntimeError):pass  # an unusable optional cache path (a symlink loop): the cache helpers ignore it
+                        cached_auto=budget.load_auto_cache(auto_cpath,auto_key) if auto_cpath else None
                         def cached_records():
                             if 'records' not in cache:
-                                # When auto budgets hit cache and only --used needs a window comparison,
-                                # query just the requested harness/window instead of decoding all history.
-                                if cached_auto is not None and getattr(args,'used',None) and getattr(args,'harness',None):
-                                    from tokenatlas import subscriptions
-                                    span=timedelta(days=7 if args.window=='7d' else 1)
-                                    end_dt=budget.parse_time(args.at,'--at') if getattr(args,'at',None) else now_utc
-                                    if getattr(args,'resets',None):
-                                        r_dt=budget.parse_time(args.resets,'--resets')
-                                        lo=r_dt-span-timedelta(minutes=5)
-                                        hi=max(end_dt,r_dt)+timedelta(minutes=5)
-                                    else:
-                                        lo=end_dt-span-timedelta(minutes=5)
-                                        hi=end_dt+timedelta(minutes=5)
-                                    with progress.step('Read window'):
-                                        recs=history.records(start=lo,end=hi,harness=args.harness)
-                                        evs=[e for e in history.limit_events() if e.get('harness')==args.harness]
-                                        annotated,events=subscriptions.annotate_with_events(recs,evs)
-                                        subscriptions.apply_profile(annotated,usage_profiles.load(history.path))
-                                        cache['records']=annotated;cache['events']=events
-                                else:
-                                    with progress.step('Read history'):cache['records'],cache['events']=_plan_history(history)
+                                # Always the whole history: a narrowed window changed plan inference, repricing and rolling windows, so a cached second run answered differently (TOKEN-308).
+                                with progress.step('Read history'):cache['records'],cache['events']=_plan_history(history)
                             return cache['records']
                         def automatic(keep):
                             if cached_auto is not None and keep==args.keep:
@@ -1065,7 +1049,7 @@ def _main(argv=None):
                                 memo={};cost_of=insights.memo_cost(table,memo)
                                 shares=quota_share.compute(records,table,cost_of=cost_of,assigned=assigned,events=cache['events'],claude=claude_path)[1]
                                 unfit=budget.over_cap(auto,manual,records,table,{k for k,v in shares.items() if v['label'] in ('observed','estimate','range')})
-                                if 'computed_auto' in cache:
+                                if 'computed_auto' in cache and auto_cpath:
                                     budget.save_auto_cache(auto_cpath,auto_key,cache['computed_auto'][0],cache['computed_auto'][1],unfit)
                                 return unfit
                         def vendor_meter(reading):
