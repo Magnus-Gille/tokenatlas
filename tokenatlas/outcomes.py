@@ -65,15 +65,8 @@ def _windowed(records, start, end):
     return out
 
 
-def summarize(records, price, items, start=None, end=None):
-    """Aggregate rated units across root sessions. `items` is a sessions.Outcomes list (v0/v1 lines of every root)."""
-    inside = _windowed(records, start, end)
-    total_cost, priced_requests = 0.0, 0
-    for r in inside:
-        c = _usd(sessions._aggregate([r], price)[0]['cost'])
-        if c is not None:
-            total_cost += c
-            priced_requests += 1
+def _collect(inside, price, items):
+    """Resolve every rating against the trees of `inside`: the unit that owns each thread (latest rating wins, across roots)."""
     by_root, order = {}, 0
     outside = unresolved = 0
     for item in items:
@@ -88,7 +81,6 @@ def summarize(records, price, items, start=None, end=None):
             unresolved += 1
             continue
         by_root.setdefault(root, []).append((ts, order, item))
-    total, models, harnesses = _group(), {}, {}
     warnings, nodes, owner, units = [], {}, {}, {}
     for root in sorted(by_root):
         tree = sessions.build_tree(inside, f'{root[0]}:{root[1]}', price=price)
@@ -112,6 +104,48 @@ def summarize(records, price, items, start=None, end=None):
     mine = {}
     for key, uid in owner.items():
         mine.setdefault(uid, []).append(nodes[key])
+    return dict(units=units, owner=owner, mine=mine, warnings=warnings, outside=outside, unresolved=unresolved)
+
+
+def _worst(a, b):
+    return a if OUTCOMES.index(a) >= OUTCOMES.index(b) else b  # wrong > redo > partial > pass
+
+
+def thread_key_of_record(r):
+    """The key of the thread a request belongs to, as `sessions.build_tree` names its nodes."""
+    if r['harness'] == 'claude' and r.get('thread_kind') == 'subagent':
+        found = next((m.group(1) for m in map(sessions._AGENT_FILE.search, map(sessions._slashed, r.get('sources') or ())) if m), None)
+        return f"claude:agent:{found or r.get('agent')}"
+    return f"{r['harness']}:{r['session']}"
+
+
+def turn_outcomes(records, price, items, pairs):
+    """{turn: worst outcome} for the turns whose requests ran in rated threads. Ownership is resolved over `records` (the whole history);
+    `pairs` are (record, turn or None) for the requests that carry a turn card."""
+    if not items:
+        return {}
+    got = _collect(records, price, items)
+    outcome_of = {key: got['units'][uid][2]['outcome'] for key, uid in got['owner'].items()}
+    out = {}
+    for r, turn in pairs:
+        o = outcome_of.get(thread_key_of_record(r))
+        if turn is not None and o:
+            out[turn] = _worst(out[turn], o) if turn in out else o
+    return out
+
+
+def summarize(records, price, items, start=None, end=None):
+    """Aggregate rated units across root sessions. `items` is a sessions.Outcomes list (v0/v1 lines of every root)."""
+    inside = _windowed(records, start, end)
+    total_cost, priced_requests = 0.0, 0
+    for r in inside:
+        c = _usd(sessions._aggregate([r], price)[0]['cost'])
+        if c is not None:
+            total_cost += c
+            priced_requests += 1
+    got = _collect(inside, price, items)
+    units, mine, warnings, outside, unresolved = got['units'], got['mine'], got['warnings'], got['outside'], got['unresolved']
+    total, models, harnesses = _group(), {}, {}
     units_n = 0
     for uid, (ts, n, item, root_key, index) in units.items():
         if uid not in mine:

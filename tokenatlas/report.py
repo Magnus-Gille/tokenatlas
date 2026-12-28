@@ -601,6 +601,11 @@ def build_report(records, source_status, timezone_name='Europe/Stockholm', redac
                        environment=_public_environment(record.get('environment'), redact)
                        if isinstance(record.get('provider'), str) and record['provider'].casefold() == 'berget' else None)
             rows.append(row)
+    turn_outcome = {}
+    if outcome_items:  # the outcome badge of a turn card: the worst rating among the threads that ran its requests (ordinal -> outcome; no ids)
+        with progress.step('Turn outcomes'):
+            turn_outcome = outcomes_mod.turn_outcomes(whole, lambda obs: pricing.price_observation(obs, table), outcome_items,
+                                                      [(r, row['prompt']) for r, row in zip(records, rows) if row['prompt'] is not None])
     coverage = {key: source_status.get(key) for key in COVERAGE_FIELDS}
     coverage.update(coverage_complete=False, billing_verified=False)
     coverage['imports'] = [{key: imp.get(key) for key in IMPORT_FIELDS} for imp in source_status.get('imports', [])]
@@ -766,7 +771,7 @@ def build_report(records, source_status, timezone_name='Europe/Stockholm', redac
                   insights=dict(days=INSIGHT_DAYS, big_turn=insights.BIG_TURN, windows=windows,
                                 plans=plan_facts.get('plans', []), plan_note=plan_facts.get('note')),
                   cache_spend=dict(days=INSIGHT_DAYS, windows=cache_windows),
-                  outcomes=dict(days=INSIGHT_DAYS, windows=outcome_windows) if outcome_windows else None,
+                  outcomes=dict(days=INSIGHT_DAYS, windows=outcome_windows, turns={str(k): v for k, v in sorted(turn_outcome.items())}) if outcome_windows or turn_outcome else None,
                   usage=usage)
     if quota:
         report['quota_status'] = quota_status.redact(

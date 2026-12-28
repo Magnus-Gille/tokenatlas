@@ -62,7 +62,7 @@ that was `redo` or `wrong`, and cost per `pass`, in total, per model and per har
   counted as `units_outside_window`. None of these is fatal.
 - The `insights` fact `rated_outcomes` and the report section "Cost per outcome" appear from 3 units covering at
   least 5% of the cost (a presentation choice, not a validated threshold); the report section is hidden when nothing
-  is rated in either window. Shared reports carry per-harness totals but no model names.
+  is rated in either window. A turn card in the report carries an outcome badge when requests of the turn ran in rated threads (the worst rating wins: wrong, redo, partial, pass). Shared reports carry per-harness totals but no model names.
 
 ## Limits
 

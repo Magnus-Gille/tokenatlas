@@ -148,3 +148,26 @@ class ReportOutcomes(unittest.TestCase):
         self.assertIn('by_model', local['outcomes']['windows'][0])
         self.assertNotIn('by_model', shared['outcomes']['windows'][0])
         self.assertIsNone(filtered['outcomes'])
+
+
+class TurnBadge(unittest.TestCase):
+    def test_turn_outcomes_picks_the_worst_rating_among_the_threads_of_a_turn(self):
+        recs = [rec('claude', 'S', 0), sub('S', 'a1', 1), sub('S', 'a2', 2)]
+        items = sessions.Outcomes([{'v': 1, 'root_session': 'S', 'unit': 'x', 'threads': [ag('a1')], 'outcome': 'pass', 'ts': '2026-09-10T10:00:00Z'},
+                                   {'v': 1, 'root_session': 'S', 'unit': 'y', 'threads': [ag('a2')], 'outcome': 'redo', 'ts': '2026-09-10T10:00:00Z'}])
+        pairs = [(recs[0], 0), (recs[1], 0), (recs[2], 0), (recs[0], 1)]
+        got = outcomes.turn_outcomes(recs, fake_price, items, pairs)
+        self.assertEqual(got, {0: 'redo'})  # turn 1 holds only the unrated root request
+        self.assertEqual(outcomes.turn_outcomes(recs, fake_price, sessions.Outcomes(), pairs), {})
+
+    def test_report_marks_the_card_in_the_payload_and_the_page_shows_the_badge(self):
+        from tokenatlas.report import build_report, render_report
+        from test_insights import TABLE as T, ob
+        main = ob('m1', '2026-12-20T10:00:00+00:00', model='gpt-a', harness='claude', provider='openai', session='S', turn='t1', fresh=1000)
+        child = ob('c1', '2026-12-20T10:01:00+00:00', model='gpt-a', harness='claude', provider='openai', session='S', kind='subagent', fresh=1000)
+        child.update(agent='a1', sources=['/p/S/subagents/agent-a1.jsonl'], turn_id=None)
+        items = sessions.Outcomes([{'v': 1, 'root_session': 'S', 'unit': 'u', 'threads': [ag('a1')], 'outcome': 'wrong', 'ts': '2026-12-20T11:00:00Z'}])
+        rep = build_report([main, child], {}, redact=True, table=T, now=datetime(2026, 12, 28, tzinfo=timezone.utc), outcome_items=items)
+        self.assertEqual(list(rep['outcomes']['turns'].values()), ['wrong'])
+        self.assertNotIn('S', json.dumps(rep['outcomes']['turns']))  # ordinals only
+        self.assertIn('oc-badge', render_report(rep))
