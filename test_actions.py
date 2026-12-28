@@ -123,7 +123,7 @@ class Cli(unittest.TestCase):
         from test_sessions import CliTests
         case = CliTests()
         case.setUp()
-        self.addCleanup(case.tearDown)
+        self.addCleanup(case.doCleanups)  # setUp ran outside unittest's runner: its patches must be undone here
         text = case.run_main('actions')
         self.assertIn('Next actions', text)
         data = json.loads(case.run_main('actions', '--json'))

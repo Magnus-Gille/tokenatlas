@@ -113,7 +113,7 @@ class OutcomesCliTests(unittest.TestCase):
         from tokenatlas.__main__ import main
         case = CliTests()
         case.setUp()
-        self.addCleanup(case.tearDown)
+        self.addCleanup(case.doCleanups)  # setUp ran outside unittest's runner: its patches must be undone here
         case.run_main('rate', 'S', '--unit', 'u1', '--thread', 'claude:agent:a1', '--outcome', 'redo')
         text = case.run_main('outcomes')
         self.assertIn('1 units rated, covering', text)
