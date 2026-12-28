@@ -126,33 +126,40 @@ describe("erase ordering and replay", () => {
   const statementsOf = (sql: string) => sql.split(/;\n/).filter((x) => x.trim()).map((x) => x + ";");
   const pullAs = (t: any, query: Record<string, string>) => handle(t.deps, { method: "GET", path: "/v1/events", query, headers: { authorization: `Bearer ${t.read}` }, body: "" });
   const revOf = (t: any) => Number((t.raw.prepare("SELECT COALESCE(MAX(deletion_rev),0) r FROM tenant_state").get() as any).r);
-  it("a pull interleaved between any two erase statements never silently skips the erased row", async () => {
-    const n = statementsOf(erase(["--tenant", "t1", "--session", "s2"]).sql).length;
-    for (let k = 0; k <= n; k++) {
-      const t = await setup(90);
-      t.add("t1", daysAgo(5), "s1"); t.add("t1", daysAgo(5), "s2"); t.add("t1", daysAgo(5), "s3");
-      const stmts = statementsOf(erase(["--tenant", "t1", "--session", "s2"]).sql);
-      for (const x of stmts.slice(0, k)) t.raw.exec(x);
-      const issued = await pullAs(t, { limit: "1" });
-      assert.equal(issued.status, 200);
-      const rowPresent = count(t.raw, "SELECT count(*) FROM events WHERE session_id='s2'") > 0;
-      const revThen = revOf(t);
-      for (const x of stmts.slice(k)) t.raw.exec(x);
-      const next = await pullAs(t, { after: issued.headers["x-next-cursor"] });
-      const mustExpire = rowPresent || revThen !== revOf(t);
-      assert.equal(next.status, mustExpire ? 410 : 200, `interleaved after statement ${k}`);
-    }
-  });
-  it("two erases of disjoint targets interleaved at the revision bump merge their log rows instead of colliding", async () => {
+  it("the erase is a single mutating statement, so a failure part-way leaves nothing half done", async () => {
     const t = await setup(90);
-    t.add("t1", daysAgo(5), "s1"); t.add("t1", daysAgo(5), "s2"); t.add("t1", daysAgo(5), "s3");
-    const a = statementsOf(erase(["--tenant", "t1", "--session", "s1"]).sql), b = statementsOf(erase(["--tenant", "t1", "--session", "s3"]).sql);
-    for (const x of a.slice(0, 4)) t.raw.exec(x);
-    for (const x of b.slice(0, 4)) t.raw.exec(x);
-    for (const x of a.slice(4)) t.raw.exec(x);
-    for (const x of b.slice(4)) t.raw.exec(x);
+    t.add("t1", daysAgo(5), "s1"); t.add("t1", daysAgo(5), "s1");
+    const stmts = statementsOf(erase(["--tenant", "t1", "--session", "s1"]).sql);
+    assert.equal(stmts.filter((x) => !/^SELECT/.test(x.trim())).length, 1);
+    t.raw.exec("CREATE TRIGGER boom BEFORE INSERT ON deletion_log BEGIN SELECT RAISE(ABORT, 'boom'); END;"); // fails after tombstones and delete ran inside the trigger
+    assert.throws(() => t.raw.exec(stmts.join("\n")), /boom/);
+    assert.equal(count(t.raw, "SELECT count(*) FROM events"), 2, "rows still there");
+    assert.equal(count(t.raw, "SELECT count(*) FROM tombstones"), 0, "no tombstones");
+    assert.equal(count(t.raw, "SELECT count(*) FROM erase_ops"), 0, "no receipt");
+    assert.equal(revOf(t), 0, "revision untouched");
+    t.raw.exec("DROP TRIGGER boom");
+    t.raw.exec(stmts.join("\n"));
+    assert.equal(count(t.raw, "SELECT count(*) FROM events"), 0, "the same file works once the fault is gone");
+  });
+  it("a file applied without the trigger fails loudly instead of leaving an empty receipt, and can be re-applied after the fix", async () => {
+    const t = await setup(90);
+    t.add("t1", daysAgo(5), "s1");
+    const file = erase(["--tenant", "t1", "--session", "s1"]).sql;
+    const trigger = (t.raw.prepare("SELECT sql FROM sqlite_master WHERE name = 'erase_ops_apply'").get() as any).sql;
+    t.raw.exec("DROP TRIGGER erase_ops_apply");
+    assert.throws(() => t.raw.exec(file), /integer overflow/);
     assert.equal(count(t.raw, "SELECT count(*) FROM events"), 1);
-    assert.equal(Number((t.raw.prepare("SELECT max_seq m FROM deletion_log WHERE rev = 2").get() as any).m), 3);
+    t.raw.exec("DELETE FROM erase_ops"); // the operator clears the incomplete receipt
+    t.raw.exec(trigger);
+    t.raw.exec(file);
+    assert.equal(count(t.raw, "SELECT count(*) FROM events"), 0);
+  });
+  it("an unknown kind is refused and an old-format receipt (no kind) fires nothing", async () => {
+    const t = await setup(90);
+    t.add("t1", daysAgo(5), "s1");
+    assert.throws(() => t.raw.exec("INSERT INTO erase_ops (op_id, tenant_id, max_seq, rows_erased, kind, target) VALUES ('x','t1',0,0,'Session','s1')"), /unknown erase kind/);
+    t.raw.exec("INSERT INTO erase_ops (op_id, tenant_id, max_seq, rows_erased) VALUES ('old','t1',0,0)");
+    assert.equal(count(t.raw, "SELECT count(*) FROM events"), 1);
   });
   it("replaying the same erase file is a no-op: rows that arrived since stay", async () => {
     const t = await setup(90);
@@ -318,15 +325,5 @@ describe("robustness", () => {
     t.raw.exec("UPDATE tenants SET retention_days = 100000000 WHERE tenant_id='t1'");
     const r = await purgeExpired(t.deps);
     assert.equal(r.eventsDeleted, 1); // t2 is still handled
-  });
-  it("erasure only deletes rows it tombstoned: a row that arrives while the file runs survives", async () => {
-    const t = await setup(90);
-    t.add("t1", daysAgo(5), "s1");
-    const statements = erase(["--tenant", "t1", "--session", "s1"]).sql.split(/;\n/).filter((x) => x.trim());
-    t.raw.exec(statements[0] + ";");
-    t.add("t1", daysAgo(0), "s1"); // ingested between statement 1 and the delete
-    for (const x of statements.slice(1)) t.raw.exec(x + ";");
-    assert.equal(count(t.raw, "SELECT count(*) FROM events"), 1);
-    assert.equal(count(t.raw, "SELECT count(*) FROM tombstones"), 1);
   });
 });
