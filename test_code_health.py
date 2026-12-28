@@ -51,9 +51,24 @@ class ComplexityTests(unittest.TestCase):
         self.assertEqual(complexity_of(src), 1)
 
 
+def fake_coverage(files, covered_each=8, statements_each=10):
+    per = {f: {'summary': {'covered_lines': covered_each, 'num_statements': statements_each}} for f in files}
+    return {'files': per, 'totals': {'covered_lines': covered_each * len(files),
+                                     'num_statements': statements_each * len(files)}}
+
+
+VULTURE = '''tokenatlas/a.py:3: unused function 'f' (60% confidence)
+tokenatlas/a.py:9: unused import 'os' (90% confidence)
+test_x.py:4: unused variable 'y' (60% confidence)
+'''
+
+
 class BundleTests(unittest.TestCase):
     def setUp(self):
-        self.docs = produce.build(ROOT, NOW, 123, 1, SHA)
+        self.docs = produce.build(
+            ROOT, NOW, 123, 1, SHA,
+            coverage_report=fake_coverage(produce.package_files(ROOT)), tests_ok=True,
+            vulture_text=VULTURE, versions={'coverage': '7.18.1', 'vulture': '2.16'})
 
     def test_five_metrics_with_registered_slot_refs(self):
         slots = json.loads((ROOT / 'docs/code-health/slots.json').read_text())['slots']
@@ -61,10 +76,12 @@ class BundleTests(unittest.TestCase):
         self.assertEqual({s['metric'] for s in slots}, set(metrics))
         for slot in slots:
             self.assertEqual(metrics[slot['metric']]['slot_ref'], slot['slot_ref'])
-        source = metrics['complex_functions']['source']
-        reg = next(s for s in slots if s['metric'] == 'complex_functions')
-        for key in ('language', 'platform', 'scope_version'):
-            self.assertEqual(source[key], reg[key])
+        for name, metric in metrics.items():
+            if metric['source'] is None:
+                continue
+            reg = next(s for s in slots if s['metric'] == name)
+            for key in ('language', 'platform', 'scope_version'):
+                self.assertEqual(metric['source'][key], reg[key], name)
 
     def test_every_ref_resolves_in_evidence_index(self):
         refs = self.docs['evidence-index.json']['refs']
@@ -78,12 +95,72 @@ class BundleTests(unittest.TestCase):
         self.assertGreater(payload['eligible_functions'], 100)
         self.assertLessEqual(payload['above_threshold_functions'], payload['eligible_functions'])
 
+    def test_unused_counts_only_package_findings_and_is_unqualified(self):
+        unused = self.docs['snapshots/objective.json']['metrics']['unused_candidates']
+        self.assertEqual(unused['status'], 'measured')
+        payload = unused['payload']
+        self.assertEqual((payload['candidate_count'], payload['uncertain_count']), (2, 2))
+        self.assertEqual(payload['graph_status'], 'unqualified')
+        self.assertNotIn('a.py', json.dumps(self.docs))
+        self.assertNotIn("'os'", json.dumps(self.docs))
+
+    def test_vulture_failure_or_garbage_is_not_measured(self):
+        for text, code in (('', 1), ('usage: vulture ...', 2), ('something unexpected', 3)):
+            docs = produce.build(ROOT, NOW, 1, 1, SHA, vulture_text=text, vulture_exit=code,
+                                 versions={'vulture': '2.16'})
+            self.assertEqual(docs['snapshots/objective.json']['metrics']['unused_candidates']['status'],
+                             'failed', (text, code))
+        clean = produce.build(ROOT, NOW, 1, 1, SHA, vulture_text='', vulture_exit=0, versions={'vulture': '2.16'})
+        self.assertEqual(clean['snapshots/objective.json']['metrics']['unused_candidates']['payload']['candidate_count'], 0)
+
+    def test_non_measured_slots_carry_no_payload_and_run_evidence_is_bound(self):
+        snap = self.docs['snapshots/objective.json']['metrics']
+        for name in ('ci_first_attempt', 'confirmed_regressions'):
+            self.assertEqual((snap[name]['payload'], snap[name]['source'], snap[name]['population']),
+                             (None, None, None))
+        for ref, entry in self.docs['evidence-index.json']['refs'].items():
+            if entry['kind'] == 'github-run':
+                self.assertEqual((entry['run_id'], entry['attempt']), (123, 1), ref)
+
+    def test_coverage_payload_rejects_inconsistent_reports(self):
+        files = produce.package_files(ROOT)
+        bad = fake_coverage(files); bad['totals']['covered_lines'] += 1
+        with self.assertRaises(ValueError):
+            produce.coverage_payload(bad, files)
+        with self.assertRaises(ValueError):
+            produce.coverage_payload(fake_coverage(files, 0, 0), files)
+
+    def test_coverage_measured_and_failed_run_is_not_measured(self):
+        cov = self.docs['snapshots/objective.json']['metrics']['coverage']
+        self.assertEqual((cov['status'], cov['unit']), ('measured', 'lines'))
+        self.assertEqual(cov['payload']['covered'] * 10, cov['payload']['eligible'] * 8)
+        failed = produce.build(ROOT, NOW, 123, 1, SHA,
+                               coverage_report=fake_coverage(produce.package_files(ROOT)), tests_ok=False)
+        self.assertEqual(failed['snapshots/objective.json']['metrics']['coverage']['status'], 'failed')
+
+    def test_coverage_inventory_mismatch_fails(self):
+        docs = produce.build(ROOT, NOW, 123, 1, SHA, coverage_report=fake_coverage(['tokenatlas/x.py']),
+                             tests_ok=True)
+        self.assertEqual(docs['snapshots/objective.json']['metrics']['coverage']['status'], 'failed')
+
+    def test_ci_is_unsupported_and_regressions_unknown(self):
+        metrics = self.docs['snapshots/objective.json']['metrics']
+        self.assertEqual(metrics['ci_first_attempt']['status'], 'unsupported')
+        self.assertEqual(metrics['confirmed_regressions']['status'], 'unknown')
+
+    def test_missing_inputs_leave_slots_unknown(self):
+        docs = produce.build(ROOT, NOW, 123, 1, SHA)
+        metrics = docs['snapshots/objective.json']['metrics']
+        self.assertEqual(metrics['coverage']['status'], 'unknown')
+        self.assertEqual(metrics['unused_candidates']['status'], 'unknown')
+
     def test_write_creates_closed_layout(self):
         with tempfile.TemporaryDirectory() as tmp:
             produce.write(tmp, self.docs)
             files = sorted(p.relative_to(tmp).as_posix() for p in Path(tmp).rglob('*') if p.is_file())
         self.assertEqual(files, ['evidence-index.json', 'evidence/complexity.json',
-                                 'evidence/not-collected.json', 'manifest.json',
+                                 'evidence/coverage.json', 'evidence/not-collected.json',
+                                 'evidence/unused-candidates.json', 'manifest.json',
                                  'snapshots/objective.json'])
 
 
