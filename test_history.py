@@ -1779,7 +1779,7 @@ class CodexForkBookingTests(unittest.TestCase):
             before = (h.revision, h.connection.execute('SELECT count(*) FROM observations').fetchone()[0])
             report = h.codex_fork_report()
             self.assertEqual((h.revision, h.connection.execute('SELECT count(*) FROM observations').fetchone()[0]), before)
-        self.assertEqual((report['files_scanned'], report['fork_files'], report['legacy_booked_files'], report['booked_on_own_keys']), (2, 1, 1, 0))
+        self.assertEqual((report['files_scanned'], report['fork_files'], report['legacy_booked_files'], report['not_legacy_booked']), (2, 1, 1, 0))
         self.assertEqual((report['legacy_booked_requests'], report['legacy_booked_tokens']), (2, 2 * 100 + 7 + 70))
         self.assertEqual((report['repairable_files'], report['repairable_tokens'], report['blocked_files'], report['global_blockers']), (1, 277, 0, []))
 
@@ -1789,7 +1789,7 @@ class CodexForkBookingTests(unittest.TestCase):
         self.refresh()
         with History(self.db) as h:
             report = h.codex_fork_report()
-        self.assertEqual((report['fork_files'], report['booked_on_own_keys'], report['legacy_booked_files']), (1, 1, 0))
+        self.assertEqual((report['fork_files'], report['not_legacy_booked'], report['legacy_booked_files']), (1, 1, 0))
         shutil.rmtree(self.root / 'codex', ignore_errors=True)
         self.db = self.root / 'second/history.sqlite3'
         self.pre_fix()
@@ -1809,6 +1809,27 @@ class CodexForkBookingTests(unittest.TestCase):
             h.connection.execute("INSERT INTO files(harness,path,root,origin) VALUES ('codex',?,?,'local')", (str(outside), str(self.logs)))
             report = h.codex_fork_report()
         self.assertEqual(report['files_scanned'], 2)
+
+    def test_fork_report_runs_on_a_read_only_connection_without_writing(self):
+        from test_why_codex import _write_rollout, _meta, _tokens
+        self.pre_fix()
+        _write_rollout(self.logs / 'rollout-c.jsonl', [_meta('other'), {**_meta('parent'), 'payload': {**_meta('parent')['payload'], 'model_provider': 'azure'}},
+                       _tokens('2026-09-03T09:01:00Z', 1, {'input_tokens': 1, 'cached_input_tokens': 0, 'cache_write_input_tokens': 0, 'output_tokens': 1}, {'input_tokens': 1})])
+        with History(self.db) as h:  # the file is known locally but nothing is booked for it yet
+            h.connection.execute("INSERT INTO files(harness,path,root,origin) VALUES ('codex',?,?,'local')", (str(self.logs / 'rollout-c.jsonl'), str(self.logs)))
+            strings = h.connection.execute('SELECT count(*) FROM strings').fetchone()[0]
+        with History(self.db, read_only=True) as h:
+            report = h.codex_fork_report()
+        with History(self.db) as h:
+            self.assertEqual(h.connection.execute('SELECT count(*) FROM strings').fetchone()[0], strings)
+        self.assertEqual(report['fork_files'], 2)
+
+    def test_fork_report_counts_a_damaged_rollout_as_unreadable(self):
+        self.pre_fix()
+        (self.logs / 'rollout-b.jsonl').write_text('{not json\n')
+        with History(self.db) as h:
+            report = h.codex_fork_report()
+        self.assertEqual((report['fork_files'], report['unreadable_files']), (0, 1))
 
     def test_a_new_fork_is_booked_on_itself(self):
         self.write('rollout-a.jsonl', 'parent', (50,))

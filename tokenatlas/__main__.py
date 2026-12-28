@@ -1444,10 +1444,14 @@ def _main(argv=None):
                 from tokenatlas.berget_import import import_emissions
                 with progress.step('Import Berget emissions'):result=import_emissions(history,args.path)
             elif args.command=='doctor':
+                forks=None
+                if args.codex_forks:  # before the read transaction: a slow scan must not pin a snapshot
+                    try:
+                        with progress.step('Scan Codex forks'):forks=history.codex_fork_report()
+                    except (sqlite3.Error,OSError) as exc:forks={'error':f'{type(exc).__name__}: {exc}'}
                 history.connection.execute('BEGIN')
                 result=history.doctor()
-                if args.codex_forks:
-                    with progress.step('Scan Codex forks'):result['codex_forks']=history.codex_fork_report()
+                if forks is not None:result['codex_forks']=forks
                 now = datetime.now(timezone.utc)
                 recent=history.records(start=now - timedelta(days=30), end=now)
                 result['pricing']=pricing.diagnostics(recent,pricing.load_prices(args.prices), now=now)
