@@ -24,6 +24,7 @@ from tokenatlas.history import History, _encode, _decode, _owned_by_current_user
 # skipping unchanged files run with a clock far past every source's mtime.
 settled_sources = patch.object(History, '_now_ns', new=lambda: 1 << 62)
 from tokenatlas.why import AttributionRecord
+from tokenatlas import remote_state
 from test_why_harnesses import create_opencode_db, pi_message, write_pi_session
 
 
@@ -1746,6 +1747,9 @@ class CodexForkBookingTests(unittest.TestCase):
         clock = patch.object(History, '_now_ns', new=lambda: 1 << 62)
         clock.start()
         self.addCleanup(clock.stop)
+        remote = patch.object(remote_state, 'read', return_value=[])  # never the machine's real remote-sync state
+        remote.start()
+        self.addCleanup(remote.stop)
 
     def write(self, name, session, outputs):
         """A parent rollout (session 'parent') or a fork of it: ordinals 1.. with the given output counts."""
@@ -1782,6 +1786,12 @@ class CodexForkBookingTests(unittest.TestCase):
         self.assertEqual((report['files_scanned'], report['fork_files'], report['legacy_booked_files'], report['not_legacy_booked']), (2, 1, 1, 0))
         self.assertEqual((report['legacy_booked_requests'], report['legacy_booked_tokens']), (2, 2 * 100 + 7 + 70))
         self.assertEqual((report['repairable_files'], report['repairable_tokens'], report['blocked_files'], report['global_blockers']), (1, 277, 0, []))
+
+    def test_fork_report_blocks_every_file_when_remote_sync_or_imports_are_in_play(self):
+        self.pre_fix()
+        with History(self.db) as h, patch.object(remote_state, 'read', return_value=[{'host': 'pi'}]):
+            report = h.codex_fork_report()
+        self.assertEqual((report['repairable_files'], report['blocked_files'], report['global_blockers']), (0, 1, ['remote sync']))
 
     def test_fork_report_leaves_new_forks_out_and_blocks_keys_with_foreign_sources(self):
         self.write('rollout-a.jsonl', 'parent', (50,))
