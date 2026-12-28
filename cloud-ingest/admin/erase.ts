@@ -37,9 +37,11 @@ export function run(argv: string[], opId = randomUUID()): { sql: string } {
   const target = values.session ?? values["token-id"] ?? `${values.before}T00:00:00.000Z`;
   const kind = values.session !== undefined ? "session" : values["token-id"] !== undefined ? "token" : "before";
   const sql = [
-    `INSERT INTO erase_ops (op_id, tenant_id, max_seq, rows_erased, kind, target) VALUES (${q(opId)}, ${t}, 0, 0, ${q(kind)}, ${q(target)}) ON CONFLICT (op_id) DO NOTHING;`,
-    // Fails the file if the receipt is not complete (migration 0003 missing or its trigger dropped): otherwise the erase would silently do nothing and a replay could not repair it.
-    `SELECT abs(-9223372036854775808) WHERE EXISTS (SELECT 1 FROM erase_ops WHERE op_id = ${q(opId)} AND completed = 0);`,
+    // The receipt is only written while the erase trigger exists: with migration 0003/0004 missing or the trigger dropped nothing is inserted, so no
+    // half-made receipt blocks a replay of this same file once the trigger is back.
+    `INSERT INTO erase_ops (op_id, tenant_id, max_seq, rows_erased, kind, target) SELECT ${q(opId)}, ${t}, 0, 0, ${q(kind)}, ${q(target)} WHERE EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'erase_ops_apply') ON CONFLICT (op_id) DO NOTHING;`,
+    // Fails the file unless the operation has a completed receipt, so a missing trigger or migration is an error and not an "erased 0 rows".
+    `SELECT abs(-9223372036854775808) WHERE NOT EXISTS (SELECT 1 FROM erase_ops WHERE op_id = ${q(opId)} AND completed = 1);`,
     `SELECT rows_erased AS erased_rows FROM erase_ops WHERE op_id = ${q(opId)};`,
     "",
   ].join("\n");
