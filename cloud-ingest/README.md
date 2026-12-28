@@ -54,7 +54,7 @@ file when no token was revoked (unknown or already-revoked id), because `wrangle
 - The migration backfills `deletion_rev = 1` and a `deletion_log` row for tenants with earlier deletions, so cursors issued before
   the upgrade cannot slip past them.
 - Admin files rely on `wrangler d1 execute --file` stopping at the first failing statement. Atomicity of the file as a whole is
-  not assumed, so `erase` is a single `INSERT` into `erase_ops` whose trigger (migration `0003_atomic_erase.sql`) does the tombstoning, delete, marker/revision bump and log inside that one statement. Each file carries an operation id and a receipt (`erase_ops`), so replaying
+  not assumed, so `erase` is a single `INSERT` into `erase_ops` whose trigger (migrations `0003_atomic_erase.sql`, `0004_erase_followups.sql`) does the tombstoning, delete, marker/revision bump and log inside that one statement. Each file carries an operation id and a receipt (`erase_ops`), so replaying
   the same file does nothing (a new file, with a new id, is a new operation). A `revoke` or `create-tenant` refusal happens after its
   guard statement only. A refused preflight may leave its small guard table behind; the migration drops it first, so it can be re-applied after fixing the tenant count.
 - The refusal guards use `abs(-9223372036854775808)` ("integer overflow") to fail a file. That is verified only on node:sqlite
@@ -96,7 +96,7 @@ Postgres port needs a lock for tombstone-vs-insert and the `json_each` dialect c
   (503 after 3 tries), and a re-pull from zero is never wedged. Tombstones expire after 30 days, quota counters after 14. Only counts are logged.
 - `node admin/erase.ts --tenant <id> (--session <id> | --token-id <id> | --before YYYY-MM-DD)` prints SQL for
   `wrangler d1 execute`; the last statement selects the stored erased-row count (`wrangler d1 execute --file` discards SELECT results, so read it afterwards with `SELECT rows_erased FROM erase_ops WHERE op_id = '<id in the file>'`). The tombstone time is the database clock at execution, so a stale file does not shorten the replay window. Export is `GET /v1/events`.
-- **Erase is atomic (migration `0003_atomic_erase.sql`, apply it before using the new file).** The file is one `INSERT` into `erase_ops`; its
+- **Erase is atomic (migrations `0003_atomic_erase.sql` and `0004_erase_followups.sql`; apply both before using the new file, which refuses to run without them).** The file is one `INSERT` into `erase_ops`; its
   trigger tombstones, counts and deletes the rows, raises `deleted_through_seq`/`deletion_rev` and writes the log in the same
   statement, which SQLite and D1 commit or roll back as a unit. A pull, ingest or retention run never sees half an erase, and a replay of the
   same file (same operation id) inserts nothing. The file ends with a guard that fails it when the receipt is not complete (migration 0003 missing or its trigger dropped). Not yet run against real D1 (do `wrangler d1 migrations apply --local` and one erase file on staging first). Remaining caveats: the receipt can outlive the tombstone TTL, so a replay long

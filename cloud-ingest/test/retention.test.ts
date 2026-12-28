@@ -169,6 +169,14 @@ describe("erase ordering and replay", () => {
     const plan = t.raw.prepare("EXPLAIN QUERY PLAN SELECT dedupe_key FROM tombstones WHERE tenant_id = 't1' AND op_id = 'x'").all().map((r: any) => r.detail).join(" ");
     assert.match(plan, /tombstones_op/);
   });
+  it("a database that has 0003 but not 0004 makes the new erase file fail instead of keeping the identifier", async () => {
+    const t = await setup(90);
+    t.add("t1", daysAgo(5), "s1");
+    t.raw.exec("DROP INDEX tombstones_op");
+    assert.throws(() => t.raw.exec(erase(["--tenant", "t1", "--session", "s1"]).sql), /integer overflow/);
+    assert.equal(count(t.raw, "SELECT count(*) FROM events"), 1);
+    assert.equal(count(t.raw, "SELECT count(*) FROM erase_ops"), 0);
+  });
   it("an unknown kind is refused and an old-format receipt (no kind) fires nothing", async () => {
     const t = await setup(90);
     t.add("t1", daysAgo(5), "s1");

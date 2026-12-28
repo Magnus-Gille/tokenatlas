@@ -3,9 +3,10 @@
 --    (and for receipts already completed, below), so the live database does not hold an erased identifier after the tombstones expire;
 --  * the row count and highest seq come from one scan instead of two;
 --  * the tombstone lookup by (tenant, op) is indexed, so an erase no longer scans the tenant's whole tombstone history.
-CREATE INDEX tombstones_op ON tombstones (tenant_id, op_id, dedupe_key) WHERE op_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS tombstones_op ON tombstones (tenant_id, op_id, dedupe_key) WHERE op_id IS NOT NULL;
 UPDATE erase_ops SET target = NULL WHERE completed = 1;
-DROP TRIGGER erase_ops_apply;
+DELETE FROM erase_ops WHERE completed = 0 AND kind IS NOT NULL; -- a file that ran while the trigger was missing left a receipt that did nothing and would block its replay
+DROP TRIGGER IF EXISTS erase_ops_apply;
 CREATE TRIGGER erase_ops_apply AFTER INSERT ON erase_ops WHEN NEW.kind IS NOT NULL BEGIN
   INSERT INTO tombstones (tenant_id, dedupe_key, deleted_at, op_id)
     SELECT tenant_id, dedupe_key, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), NEW.op_id FROM events
