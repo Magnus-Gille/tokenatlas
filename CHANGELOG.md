@@ -4,6 +4,11 @@ All notable changes to this project are documented in this file. The project fol
 
 ## [Unreleased]
 
+### Fixed
+
+- Report: the answer card now separates the unit from the big total ("231.4M tokens", it read "231.4Mtokens"), the window toggles (Last 30 days / All history) no longer wrap to two lines, and the median input size per request is rounded to a whole token count.
+- `scripts/demo.py` builds the demo with the clock frozen at the end of its September data, so the report's "last 30 days" sections (Cost facts, Cost per outcome, Next actions) show data instead of "No rated units"; the "generated N ago" chip still reads the real time.
+
 ### Added
 
 - `tokenatlas actions` and a "Next actions" report section: three rules (`split_big_turns`, `compare_fast_tier`, `compare_models`) that turn cost facts into evidence-linked, copy-ready experiments in Swedish and English, deterministic and with explicit thresholds; no savings estimates, no private text in prompts. New `actions` view section (TOKEN-106).
