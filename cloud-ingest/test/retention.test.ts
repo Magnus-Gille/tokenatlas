@@ -154,6 +154,21 @@ describe("erase ordering and replay", () => {
     assert.equal(count(t.raw, "SELECT count(*) FROM events"), 1);
     assert.equal(Number((t.raw.prepare("SELECT max_seq m FROM deletion_log WHERE rev = 2").get() as any).m), 3);
   });
+  it("the erase is a single mutating statement, so a failure part-way leaves nothing half done", async () => {
+    const t = await setup(90);
+    t.add("t1", daysAgo(5), "s1"); t.add("t1", daysAgo(5), "s1");
+    const stmts = statementsOf(erase(["--tenant", "t1", "--session", "s1"]).sql);
+    assert.equal(stmts.filter((x) => !/^SELECT/.test(x.trim())).length, 1);
+    t.raw.exec("CREATE TRIGGER boom BEFORE INSERT ON deletion_log BEGIN SELECT RAISE(ABORT, 'boom'); END;"); // fails after tombstones and delete ran inside the trigger
+    assert.throws(() => t.raw.exec(stmts.join("\n")), /boom/);
+    assert.equal(count(t.raw, "SELECT count(*) FROM events"), 2, "rows still there");
+    assert.equal(count(t.raw, "SELECT count(*) FROM tombstones"), 0, "no tombstones");
+    assert.equal(count(t.raw, "SELECT count(*) FROM erase_ops"), 0, "no receipt");
+    assert.equal(revOf(t), 0, "revision untouched");
+    t.raw.exec("DROP TRIGGER boom");
+    t.raw.exec(stmts.join("\n"));
+    assert.equal(count(t.raw, "SELECT count(*) FROM events"), 0, "the same file works once the fault is gone");
+  });
   it("replaying the same erase file is a no-op: rows that arrived since stay", async () => {
     const t = await setup(90);
     t.add("t1", daysAgo(5), "s1");
