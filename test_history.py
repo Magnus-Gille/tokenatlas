@@ -1773,6 +1773,43 @@ class CodexForkBookingTests(unittest.TestCase):
     BOOKED = {'parent:1:token_count': ('parent', 50), 'parent:2:token_count': ('parent', 70)}
     OWN = {'parent:1:token_count': ('parent', 50), 'child:1:token_count': ('child', 7), 'child:2:token_count': ('child', 70)}
 
+    def test_fork_report_counts_legacy_booked_forks_and_changes_nothing(self):
+        self.pre_fix()
+        with History(self.db) as h:
+            before = (h.revision, h.connection.execute('SELECT count(*) FROM observations').fetchone()[0])
+            report = h.codex_fork_report()
+            self.assertEqual((h.revision, h.connection.execute('SELECT count(*) FROM observations').fetchone()[0]), before)
+        self.assertEqual((report['files_scanned'], report['fork_files'], report['legacy_booked_files'], report['booked_on_own_keys']), (2, 1, 1, 0))
+        self.assertEqual((report['legacy_booked_requests'], report['legacy_booked_tokens']), (2, 2 * 100 + 7 + 70))
+        self.assertEqual((report['repairable_files'], report['repairable_tokens'], report['blocked_files'], report['global_blockers']), (1, 277, 0, []))
+
+    def test_fork_report_leaves_new_forks_out_and_blocks_keys_with_foreign_sources(self):
+        self.write('rollout-a.jsonl', 'parent', (50,))
+        self.write('rollout-b.jsonl', 'child', (7, 70))
+        self.refresh()
+        with History(self.db) as h:
+            report = h.codex_fork_report()
+        self.assertEqual((report['fork_files'], report['booked_on_own_keys'], report['legacy_booked_files']), (1, 1, 0))
+        shutil.rmtree(self.root / 'codex', ignore_errors=True)
+        self.db = self.root / 'second/history.sqlite3'
+        self.pre_fix()
+        with History(self.db) as h:  # a legacy key that also has an imported source: not exactly reproducible
+            h.connection.execute("UPDATE files SET origin='import' WHERE path LIKE '%rollout-a.jsonl'")
+            report = h.codex_fork_report()
+        self.assertEqual((report['repairable_files'], report['blocked_files']), (0, 1))
+        self.assertEqual(list(report['blocked_reasons']), ['a source that is not a local rollout'])
+
+    def test_fork_report_never_opens_a_path_outside_its_root(self):
+        self.pre_fix()
+        outside = self.root / 'elsewhere' / 'rollout-x.jsonl'
+        self.write('rollout-x.jsonl', 'x', (1,))
+        outside.parent.mkdir()
+        shutil.move(self.logs / 'rollout-x.jsonl', outside)
+        with History(self.db) as h:
+            h.connection.execute("INSERT INTO files(harness,path,root,origin) VALUES ('codex',?,?,'local')", (str(outside), str(self.logs)))
+            report = h.codex_fork_report()
+        self.assertEqual(report['files_scanned'], 2)
+
     def test_a_new_fork_is_booked_on_itself(self):
         self.write('rollout-a.jsonl', 'parent', (50,))
         self.write('rollout-b.jsonl', 'child', (7, 70))

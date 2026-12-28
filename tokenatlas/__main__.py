@@ -787,6 +787,7 @@ def _main(argv=None):
     proj_alias_sub.add_parser('show',help='Show configured project aliases.')
     doctor=commands.add_parser('doctor',help='Show source availability, import errors and known coverage limits.')
     doctor.add_argument('--prices',type=Path,help='Override the price table used for coverage diagnostics.')
+    doctor.add_argument('--codex-forks',action='store_true',help='Also scan local Codex rollouts for forks still booked under their parent (before TOKEN-221). Read-only; reads every rollout, so it is slow.')
     parser.set_defaults(json=False)
     configure_json(parser)
     args=parser.parse_args(argv)
@@ -1445,6 +1446,8 @@ def _main(argv=None):
             elif args.command=='doctor':
                 history.connection.execute('BEGIN')
                 result=history.doctor()
+                if args.codex_forks:
+                    with progress.step('Scan Codex forks'):result['codex_forks']=history.codex_fork_report()
                 now = datetime.now(timezone.utc)
                 recent=history.records(start=now - timedelta(days=30), end=now)
                 result['pricing']=pricing.diagnostics(recent,pricing.load_prices(args.prices), now=now)
