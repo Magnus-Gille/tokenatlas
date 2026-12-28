@@ -369,10 +369,13 @@ tokenatlas session <session-id> [--json] [--no-infer]
 # List thread keys, then rate a unit of work (appends to outcomes.jsonl next to the database)
 tokenatlas rate <session-id>
 tokenatlas rate <session-id> --unit review --thread claude:agent:<id> --outcome pass --note "ok"
+
+# What rated work cost across all sessions: per outcome, redo + wrong share, cost per pass, and how much of the spend is rated
+tokenatlas outcomes [--days N | --start ISO --end ISO] [--json]
 ```
 
 Costs are API-equivalent list prices, not what was paid; unknown cost prints `n/a`. Once outcomes exist,
-`session` also shows cost per passed result per model. Details and limits: [docs/sessions.md](docs/sessions.md).
+`session` also shows cost per passed result per model, and `outcomes` (also a report section and an `insights` fact) sums them across sessions with the coverage of the rated sample. Details and limits: [docs/sessions.md](docs/sessions.md).
 
 ## Top turns
 

@@ -266,7 +266,7 @@ class Outcomes(list):
 
 
 def load_outcomes(path, root):
-    """Matching v0/v1 lines for a root session; malformed lines are counted, not fatal."""
+    """Matching v0/v1 lines for a root session (every root when `root` is None); malformed lines are counted, not fatal."""
     out = Outcomes()
     problem = _outcomes_problem(path)
     if problem:
@@ -275,7 +275,7 @@ def load_outcomes(path, root):
         text = Path(path).read_text(encoding='utf-8')
     except FileNotFoundError:
         return out
-    wanted = {root, root.partition(':')[2]}
+    wanted = {root, root.partition(':')[2]} if root is not None else None
     for raw in text.splitlines():
         if not raw.strip():
             continue
@@ -286,7 +286,7 @@ def load_outcomes(path, root):
             if not isinstance(item.get('root_session'), str) or not isinstance(item.get('unit'), str):
                 raise ValueError('keys')
             if item.get('v') == 0 and item.get('outcome') is None:
-                if item['root_session'] in wanted:
+                if wanted is None or item['root_session'] in wanted:
                     out.skipped += 1
                 continue
             if item.get('outcome') not in OUTCOMES or not isinstance(item.get('threads'), list) \
@@ -295,7 +295,7 @@ def load_outcomes(path, root):
         except ValueError:
             out.malformed += 1
             continue
-        if item['root_session'] in wanted or item['root_session'].partition(':')[2] in wanted - {''}:
+        if wanted is None or item['root_session'] in wanted or item['root_session'].partition(':')[2] in wanted - {''}:
             out.append(item)
     return out
 

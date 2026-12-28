@@ -1,0 +1,193 @@
+"""Cost per outcome (TOKEN-95): what rated work cost, summed over every session in a date range.
+
+`tokenatlas rate` stores one rating per unit of work in `outcomes.jsonl`. `sessions.efficiency` reads them for one root session;
+this module aggregates them across sessions: cost and count per outcome, the share of rated cost that was redo or wrong, and cost
+per passed unit, in total, per model and per harness. Local only: no model, no network, no interpretation.
+
+Rules (documented in docs/sessions.md):
+  * Only requests inside the window count, for both the rated cost and the coverage denominator, so the two are comparable.
+  * A unit rated twice by name: the latest rating wins. A thread (with its descendants) in two differently named units: the
+    unit with the latest rating owns it, so no cost is counted twice.
+  * Cost is USD list price. A unit with no priced request is counted (`unpriced_units`) and kept out of every cost and share.
+  * Coverage is rated list-price cost divided by all list-price cost in the window: a small rated sample is not a fact about
+    all spend.
+  * Malformed lines, and ratings whose session is not in the window, are counted and reported, never fatal.
+"""
+from tokenatlas import sessions
+
+SCHEMA = 1
+OUTCOMES = sessions.OUTCOMES
+BAD = ('redo', 'wrong')
+THRESHOLD = 0.05  # rated share of list-price cost from which `insights` and the report show the summary: a presentation choice
+MIN_UNITS = 3
+
+
+def _usd(cost):
+    return float(cost['USD']) if cost and cost.get('USD') is not None else None
+
+
+def _slot():
+    return {'units': 0, 'priced_units': 0, 'cost_usd': 0.0}
+
+
+def _group():
+    return {'by_outcome': {o: _slot() for o in OUTCOMES}, 'units': 0, 'priced_units': 0, 'cost_usd': 0.0}
+
+
+def _add(group, outcome, cost):
+    slot = group['by_outcome'][outcome]
+    slot['units'] += 1
+    group['units'] += 1
+    if cost is not None:
+        slot['priced_units'] += 1
+        slot['cost_usd'] += cost
+        group['priced_units'] += 1
+        group['cost_usd'] += cost
+
+
+def _finish(group):
+    by = group['by_outcome']
+    cost = group['cost_usd']
+    bad = sum(by[o]['cost_usd'] for o in BAD)
+    passed = by['pass']
+    group['bad_cost_usd'] = bad
+    group['bad_share'] = bad / cost if cost > 0 else None
+    group['cost_per_pass_usd'] = passed['cost_usd'] / passed['priced_units'] if passed['priced_units'] else None
+    return group
+
+
+def _windowed(records, start, end):
+    out = []
+    for r in records:
+        t = sessions._t(r['ts'])
+        if (start is None or t >= start) and (end is None or t < end):
+            out.append(r)
+    return out
+
+
+def summarize(records, price, items, start=None, end=None):
+    """Aggregate rated units across root sessions. `items` is a sessions.Outcomes list (v0/v1 lines of every root)."""
+    inside = _windowed(records, start, end)
+    total_cost, priced_requests = 0.0, 0
+    for r in inside:
+        c = _usd(sessions._aggregate([r], price)[0]['cost'])
+        if c is not None:
+            total_cost += c
+            priced_requests += 1
+    by_root, order = {}, 0
+    for item in items:
+        order += 1
+        by_root.setdefault(item['root_session'], []).append((item.get('ts') or '', order, item))
+    total, models, harnesses = _group(), {}, {}
+    warnings, outside, unresolved, units_n = [], 0, 0, 0
+    for root in sorted(by_root):
+        try:
+            tree = sessions.build_tree(inside, root, price=price)
+        except sessions.NotFound:
+            outside += len({i['unit'] for _, _, i in by_root[root]})
+            continue
+        except ValueError:
+            unresolved += len({i['unit'] for _, _, i in by_root[root]})
+            continue
+        index = {sessions.thread_key(n): n for n in sessions.iter_nodes(tree['root']) if n is not tree['root']}
+        latest = {}
+        for rank in sorted(by_root[root], key=lambda x: (x[0], x[1])):  # by unit name the latest rating wins
+            latest[rank[2]['unit']] = rank
+        owner = {}
+        for _, _, item in sorted(latest.values(), key=lambda x: (x[0], x[1])):  # by thread the latest rated unit wins
+            for t in item['threads']:
+                key = sessions._thread_key_of(t)
+                if key == tree['root_key'] or key not in index:
+                    warnings.append(f"{item['unit']}: unknown or coordination thread {key}")
+                    continue
+                for node in sessions.iter_nodes(index[key]):
+                    owner[id(node)] = item['unit']
+        nodes = {id(n): n for n in sessions.iter_nodes(tree['root'])}
+        for name, (_, _, item) in latest.items():
+            mine = [nodes[i] for i, u in owner.items() if u == name]
+            if not mine:
+                continue
+            units_n += 1
+            unit_cost, by_model, by_harness = 0.0, {}, {}
+            for node in mine:
+                for m, agg in node['own']['by_model'].items():
+                    c = _usd(agg['cost'])
+                    for table, key in ((by_model, m), (by_harness, node['harness'])):
+                        slot = table.setdefault(key, None)
+                        if c is not None:
+                            table[key] = (slot or 0.0) + c
+                    if c is not None:
+                        unit_cost += c
+                    by_model.setdefault(m, None)
+                    by_harness.setdefault(node['harness'], None)
+            priced = any(v is not None for v in by_model.values()) or unit_cost > 0
+            _add(total, item['outcome'], unit_cost if priced else None)
+            for key, c in by_model.items():
+                _add(models.setdefault(key, _group()), item['outcome'], c)
+            for key, c in by_harness.items():
+                _add(harnesses.setdefault(key, _group()), item['outcome'], c)
+    rated = total['cost_usd']
+    out = {'schema': SCHEMA, 'window': {'start': start and start.isoformat(), 'end': end and end.isoformat()},
+           'units': units_n, 'unpriced_units': units_n - total['priced_units'],
+           'rated_cost_usd': rated, 'total_cost_usd': total_cost,
+           'coverage': rated / total_cost if total_cost > 0 else None,
+           'requests': len(inside), 'priced_requests': priced_requests,
+           'total': _finish(total),
+           'by_model': {k: _finish(v) for k, v in sorted(models.items())},
+           'by_harness': {k: _finish(v) for k, v in sorted(harnesses.items())},
+           'malformed_lines': getattr(items, 'malformed', 0), 'skipped_lines': getattr(items, 'skipped', 0),
+           'units_outside_window': outside, 'units_unresolved': unresolved, 'warnings': sorted(set(warnings)),
+           'threshold': THRESHOLD, 'min_units': MIN_UNITS}
+    out['shown'] = shown(out)
+    return out
+
+
+def shown(result):
+    """Whether the report and `insights` show the summary: enough rated units covering enough of the cost in the window."""
+    return bool(result['units'] >= MIN_UNITS and result['coverage'] is not None and result['coverage'] >= THRESHOLD)
+
+
+def _money(x):
+    return 'n/a' if x is None else f'${x:,.2f}'
+
+
+def _pct(x):
+    return 'n/a' if x is None else f'{x:.1%}'
+
+
+def render_text(result):
+    w = result['window']
+    span = f"{w['start'] or 'first request'} to {w['end'] or 'last request'}" if w['start'] or w['end'] else 'all history'
+    lines = ['Cost per outcome (rated units, API-equivalent list price, not what was paid)', f'Window: {span}']
+    cov = result['coverage']
+    lines.append(f"{result['units']:,} units rated, covering {_pct(cov)} of list-price cost in this period "
+                 f"({_money(result['rated_cost_usd'])} of {_money(result['total_cost_usd'])}).")
+    if not result['units']:
+        lines.append('No rated units in this window; rate work with `tokenatlas rate SESSION --unit NAME --thread KEY --outcome pass`.')
+    elif not result['shown']:
+        lines.append(f"Below the summary threshold ({result['min_units']} units and {_pct(result['threshold'])} coverage): do not read this as a fact about all spend.")
+    if result['unpriced_units']:
+        lines.append(f"{result['unpriced_units']:,} units have no priced request and are left out of every cost and share.")
+
+    def block(title, group):
+        by = group['by_outcome']
+        lines.append(f'  {title}')
+        for o in OUTCOMES:
+            if by[o]['units']:
+                lines.append(f"    {o:<8} {by[o]['units']:>4,} units  {_money(by[o]['cost_usd']):>12}")
+        lines.append(f"    redo + wrong: {_money(group['bad_cost_usd'])} = {_pct(group['bad_share'])} of rated cost; cost per pass: {_money(group['cost_per_pass_usd'])}")
+    if result['units']:
+        lines.append('')
+        block('All rated units', result['total'])
+        for title, key in (('Per model', 'by_model'), ('Per harness', 'by_harness')):
+            if result[key]:
+                lines += ['', title + ':']
+                for name, g in result[key].items():
+                    block(name, g)
+    for text, n in (('malformed outcome line(s) ignored', result['malformed_lines']), ('legacy unrated line(s) skipped', result['skipped_lines']),
+                    ('unit(s) rated in a session outside this window', result['units_outside_window']),
+                    ('unit(s) whose session id is ambiguous', result['units_unresolved'])):
+        if n:
+            lines.append(f'{n:,} {text}')
+    lines += [f'warning: {w_}' for w_ in result['warnings']]
+    return '\n'.join(lines)

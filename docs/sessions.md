@@ -47,6 +47,23 @@ outcome. This is the same definition as cost per passed result. With zero passes
 Unrated threads are listed as unrated; the root main thread is coordination, not a unit. Ratings are
 never guessed.
 
+## Cost per outcome across sessions
+
+`tokenatlas outcomes [--days N | --start ISO --end ISO] [--outcomes PATH] [--json]` sums every rated unit in
+`outcomes.jsonl`, over all sessions, for a window: units and list-price USD per outcome, the share of rated cost
+that was `redo` or `wrong`, and cost per `pass`, in total, per model and per harness.
+
+- Coverage is always shown: "N units rated, covering X% of list-price cost in this period" (rated cost divided by
+  the cost of every request in the window). Only requests inside the window count, for both numbers.
+- A unit rated twice by name: the latest rating wins. A thread (with its descendants) in two differently named units
+  belongs to the unit with the latest rating, so no cost is counted twice.
+- A unit with no priced request is counted (`unpriced_units`) and left out of every cost and share.
+- Malformed lines and legacy unrated lines are counted; units whose session has no request in the window are
+  counted as `units_outside_window`. None of these is fatal.
+- The `insights` fact `rated_outcomes` and the report section "Cost per outcome" appear from 3 units covering at
+  least 5% of the cost (a presentation choice, not a validated threshold); the report section is hidden when nothing
+  is rated in either window. Shared reports carry per-harness totals but no model names.
+
 ## Limits
 
 A single session is descriptive, not a ranking: n is tiny and tasks differ. Claude subagent output is

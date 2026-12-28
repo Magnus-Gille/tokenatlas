@@ -6,6 +6,7 @@ All notable changes to this project are documented in this file. The project fol
 
 ### Added
 
+- `tokenatlas outcomes` and a "Cost per outcome" report section plus a `rated_outcomes` insights fact: cost and count per rated outcome across all sessions, the share of rated cost that was redo or wrong, cost per pass, per model and harness, always with the coverage of the rated sample (TOKEN-95). New `outcomes` view section (`outcomes_known` marker keeps older saved views showing it).
 - `quota show` flags Claude automatic-budget points whose window overlaps Anthropic's holiday "2x" limits (21 Dec 2026 to 3 Jan 2027 US Pacific time, per third-party reports; unconfirmed which limits changed) and keeps them in the budget; bumps `CACHE_VERSION` to `4` (TOKEN-305).
 - `quota show --used --resets ...` for Claude now ends with the exact `quota snapshot` command that records the reading, so the Claude desktop app (which writes no readings) can still feed automatic budgets fresh points (TOKEN-305).
 - Extend lightweight provenance badges (`logged`, `derived`, `estimate`, `lower_bound`, `unknown`) to the remaining major report cards, tables, and charts (daily/over-time chart legend, model/project/harness/effort breakdown, costliest turns, plan facts, usage by client, work/project breakdown, sessions, energy card, and calendar months) using existing completeness flags without changing the report data format (TOKEN-28).
