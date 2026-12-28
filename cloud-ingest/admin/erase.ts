@@ -21,17 +21,13 @@ export function run(argv: string[], opId = randomUUID()): { sql: string } {
   if (typeof tenant !== "string" || !ID.test(tenant)) throw new Error("--tenant is required (letters, digits, _ and -)");
   const chosen = [values.session, values["token-id"], values.before].filter((v) => v !== undefined);
   if (chosen.length !== 1) throw new Error("give exactly one of --session, --token-id or --before");
-  let where: string;
   if (values.session !== undefined) {
     if (!ID.test(values.session)) throw new Error("--session has characters outside the session id grammar");
-    where = `session_id = ${q(values.session)}`;
   } else if (values["token-id"] !== undefined) {
     if (!/^[a-z0-9]{8,32}$/.test(values["token-id"])) throw new Error("--token-id must be 8-32 lower-case letters or digits");
-    where = `token_id = ${q(values["token-id"])}`;
   } else {
     const d = values.before as string;
     if (!/^\d{4}-\d\d-\d\d$/.test(d) || !isRealDate(d)) throw new Error("--before must be a date like 2026-10-01");
-    where = `received_at < ${q(`${d}T00:00:00.000Z`)}`;
   }
   const t = q(tenant);
   // The whole erase is ONE statement: an INSERT into erase_ops whose AFTER INSERT trigger (migrations/sqlite/0003_atomic_erase.sql)
@@ -42,6 +38,8 @@ export function run(argv: string[], opId = randomUUID()): { sql: string } {
   const kind = values.session !== undefined ? "session" : values["token-id"] !== undefined ? "token" : "before";
   const sql = [
     `INSERT INTO erase_ops (op_id, tenant_id, max_seq, rows_erased, kind, target) VALUES (${q(opId)}, ${t}, 0, 0, ${q(kind)}, ${q(target)}) ON CONFLICT (op_id) DO NOTHING;`,
+    // Fails the file if the receipt is not complete (migration 0003 missing or its trigger dropped): otherwise the erase would silently do nothing and a replay could not repair it.
+    `SELECT abs(-9223372036854775808) WHERE EXISTS (SELECT 1 FROM erase_ops WHERE op_id = ${q(opId)} AND completed = 0);`,
     `SELECT rows_erased AS erased_rows FROM erase_ops WHERE op_id = ${q(opId)};`,
     "",
   ].join("\n");

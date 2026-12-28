@@ -99,7 +99,7 @@ Postgres port needs a lock for tombstone-vs-insert and the `json_each` dialect c
 - **Erase is atomic (migration `0003_atomic_erase.sql`, apply it before using the new file).** The file is one `INSERT` into `erase_ops`; its
   trigger tombstones, counts and deletes the rows, raises `deleted_through_seq`/`deletion_rev` and writes the log in the same
   statement, which SQLite and D1 commit or roll back as a unit. A pull, ingest or retention run never sees half an erase, and a replay of the
-  same file (same operation id) inserts nothing. Remaining caveats: the receipt can outlive the tombstone TTL, so a replay long
+  same file (same operation id) inserts nothing. The file ends with a guard that fails it when the receipt is not complete (migration 0003 missing or its trigger dropped). Not yet run against real D1 (do `wrangler d1 migrations apply --local` and one erase file on staging first). Remaining caveats: the receipt can outlive the tombstone TTL, so a replay long
   afterwards is still a no-op; the erase is one statement over all matching rows, so a very large erase may hit D1's per-query limits (erase in date slices
   with `--before`); and a cursor issued earlier gets 410 as intended, so re-pull afterwards. Retention (cron) and erase can now run at the same time.
 - The cron is configuration only: nothing is deployed by CI, and the trigger starts running when the Worker is deployed.

@@ -4,10 +4,20 @@
 -- SQLite/D1 commits or rolls back the lot. A replayed file hits ON CONFLICT DO NOTHING, inserts nothing and fires nothing.
 ALTER TABLE erase_ops ADD COLUMN kind TEXT;    -- 'session' | 'token' | 'before'; NULL for receipts written by the older multi-statement files
 ALTER TABLE erase_ops ADD COLUMN target TEXT;  -- the session id, token id or received_at cutoff (ISO) to erase
+-- One statement per kind (not a CASE) so each uses its index; an unknown kind is refused instead of leaving a completed empty receipt.
+CREATE TRIGGER erase_ops_kind BEFORE INSERT ON erase_ops WHEN NEW.kind IS NOT NULL AND NEW.kind NOT IN ('session', 'token', 'before') BEGIN SELECT RAISE(ABORT, 'unknown erase kind'); END;
 CREATE TRIGGER erase_ops_apply AFTER INSERT ON erase_ops WHEN NEW.kind IS NOT NULL BEGIN
   INSERT INTO tombstones (tenant_id, dedupe_key, deleted_at, op_id)
     SELECT tenant_id, dedupe_key, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), NEW.op_id FROM events
-    WHERE tenant_id = NEW.tenant_id AND CASE NEW.kind WHEN 'session' THEN session_id = NEW.target WHEN 'token' THEN token_id = NEW.target WHEN 'before' THEN received_at < NEW.target ELSE 0 END
+    WHERE NEW.kind = 'session' AND tenant_id = NEW.tenant_id AND session_id = NEW.target
+    ON CONFLICT (tenant_id, dedupe_key) DO UPDATE SET deleted_at = excluded.deleted_at, op_id = excluded.op_id;
+  INSERT INTO tombstones (tenant_id, dedupe_key, deleted_at, op_id)
+    SELECT tenant_id, dedupe_key, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), NEW.op_id FROM events
+    WHERE NEW.kind = 'token' AND tenant_id = NEW.tenant_id AND token_id = NEW.target
+    ON CONFLICT (tenant_id, dedupe_key) DO UPDATE SET deleted_at = excluded.deleted_at, op_id = excluded.op_id;
+  INSERT INTO tombstones (tenant_id, dedupe_key, deleted_at, op_id)
+    SELECT tenant_id, dedupe_key, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), NEW.op_id FROM events
+    WHERE NEW.kind = 'before' AND tenant_id = NEW.tenant_id AND received_at < NEW.target
     ON CONFLICT (tenant_id, dedupe_key) DO UPDATE SET deleted_at = excluded.deleted_at, op_id = excluded.op_id;
   UPDATE erase_ops SET
     max_seq = COALESCE((SELECT MAX(seq) FROM events WHERE tenant_id = NEW.tenant_id AND dedupe_key IN (SELECT dedupe_key FROM tombstones WHERE tenant_id = NEW.tenant_id AND op_id = NEW.op_id)), 0),
