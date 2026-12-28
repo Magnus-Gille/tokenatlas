@@ -1183,6 +1183,26 @@ class AutomaticCli(unittest.TestCase):
         labels = {p['quota_share']['label'] for p in json.loads(self.run_cli('top', '-n', '5', '--json')[1])['prompts'] if p['quota_share']}
         self.assertEqual(labels, {'calibrated'})
 
+    def test_second_quota_show_gives_the_same_answer_as_the_first(self):
+        # TOKEN-308: the cached run must read the same records as the first one, also with --used.
+        for args in (('quota', 'show', '--json'),
+                     ('quota', 'show', '--json', '--harness', 'claude', '--window', '7d', '--used', '40%', '--resets', '2026-10-08T09:00:00+00:00', '--at', '2026-10-03T12:00:00+00:00')):
+            first = self.run_cli(*args)
+            self.assertTrue(budget.cache_path_for(self.db).is_file())
+            second = self.run_cli(*args)
+            self.assertEqual(first[0], second[0])
+            a, b = json.loads(first[1]), json.loads(second[1])
+            self.assertEqual(a, b)
+
+    def test_cache_never_overwrites_a_database_named_like_the_cache(self):
+        db = self.db.with_name(budget.CACHE_FILE)
+        self.db.replace(db)
+        self.db = db
+        for _ in range(2):
+            self.assertEqual(self.run_cli('quota', 'show', '--json')[0], 0)
+        with History(db) as h:
+            self.assertTrue(list(h.records()))
+
 
 class AutoBudgetCacheTests(unittest.TestCase):
     def test_auto_cache_roundtrip_key_invalidation_mode_and_symlink(self):
