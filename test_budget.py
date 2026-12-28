@@ -1183,25 +1183,83 @@ class AutomaticCli(unittest.TestCase):
         labels = {p['quota_share']['label'] for p in json.loads(self.run_cli('top', '-n', '5', '--json')[1])['prompts'] if p['quota_share']}
         self.assertEqual(labels, {'calibrated'})
 
-    def test_second_quota_show_gives_the_same_answer_as_the_first(self):
-        # TOKEN-308: the cached run must read the same records as the first one, also with --used.
-        for args in (('quota', 'show', '--json'),
-                     ('quota', 'show', '--json', '--harness', 'claude', '--window', '7d', '--used', '40%', '--resets', '2026-10-08T09:00:00+00:00', '--at', '2026-10-03T12:00:00+00:00')):
-            first = self.run_cli(*args)
-            self.assertTrue(budget.cache_path_for(self.db).is_file())
-            second = self.run_cli(*args)
-            self.assertEqual(first[0], second[0])
-            a, b = json.loads(first[1]), json.loads(second[1])
-            self.assertEqual(a, b)
 
-    def test_cache_never_overwrites_a_database_named_like_the_cache(self):
-        db = self.db.with_name(budget.CACHE_FILE)
-        self.db.replace(db)
-        self.db = db
-        for _ in range(2):
-            self.assertEqual(self.run_cli('quota', 'show', '--json')[0], 0)
-        with History(db) as h:
-            self.assertTrue(list(h.records()))
+class SecondQuotaShowTests(unittest.TestCase):
+    """TOKEN-308: with an automatic budget the second run uses the cache and must answer like the first (and never write over the database)."""
+    NOW = datetime.now(UTC).replace(microsecond=0)
+    D = timedelta(days=1)
+    CODEX = ['--harness', 'codex', '--window', '7d', '--used', '7%']
+
+    def usd(self, x, harness='codex'):
+        unit = cost_of([rec('u', self.NOW, harness=harness)])
+        return round(1_000_000 * x / unit)
+
+    def run_twice(self, recs, args, dbname='h.sqlite3', setup=None):
+        outs = []
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            db = tmp / dbname
+            recs = list(recs)
+            t = self.NOW - 60 * self.D  # data that gives an automatic Claude budget, 60 days back, in its own session
+            due = (t + 3 * self.D).isoformat()
+            recs += [rec(f'z{i}', t + timedelta(minutes=10 * i), session='zz', turn=f'z{i}') for i in range(1, 6)]
+            q = tmp / 'claude-quota.jsonl'
+            q.write_text('\n'.join(json.dumps(dict(ts=(t + timedelta(minutes=m)).isoformat(), session='zz', five_hour=None, seven_day=dict(used_percent=u, resets_at=due)))
+                                   for m, u in ((11, 10), (55, 40))) + '\n')
+            q.chmod(0o600)
+            with History(db) as h:
+                for r in recs:
+                    h._insert(h.connection, _encode(r))
+                h.connection.commit()
+            if setup:
+                setup(db)
+            for _ in range(2):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), patch.dict(os.environ, {'HOME': str(tmp), 'XDG_STATE_HOME': str(tmp / 'xdg')}):
+                    try:
+                        code = main(['--db', str(db), 'quota', 'show', *args, '--json'])
+                    except SystemExit as exc:
+                        code = exc.code
+                outs.append((code, out.getvalue(), err.getvalue()))
+            head = db.read_bytes()[:16]
+        self.assertEqual(outs[0][0], 0, outs[0])
+        self.assertEqual(json.loads(outs[0][1])['automatic'] != [], True, 'the history must give an automatic budget, or the cache is not used')
+        return outs, head
+
+    def assertSame(self, outs):
+        self.assertEqual(outs[1][0], 0, outs[1])
+        def stable(x):  # the time the command ran is not part of the answer
+            if isinstance(x, dict):
+                return {k: stable(v) for k, v in x.items() if k not in ('taken_at', 'set_at')}
+            return [stable(v) for v in x] if isinstance(x, list) else x
+        self.assertEqual(stable(json.loads(outs[0][1])), stable(json.loads(outs[1][1])))
+
+    def test_the_last_known_codex_plan_comes_from_an_older_entry(self):
+        outs, _ = self.run_twice([rec('p', self.NOW - 10 * self.D, harness='codex')], self.CODEX)
+        self.assertSame(outs)
+
+    def test_an_entry_without_a_plan_inherits_one_from_an_older_entry(self):
+        recs = [rec('p', self.NOW - 10 * self.D, harness='codex', out=1000), rec('n', self.NOW - timedelta(hours=2), harness='codex', plan=None, out=self.usd(30))]
+        outs, _ = self.run_twice(recs, self.CODEX + ['--plan', 'pro'])
+        self.assertSame(outs)
+        self.assertAlmostEqual(json.loads(outs[1][1])['gap']['cost_seen_usd'], 30.0, places=1)
+
+    def test_resets_with_a_rolling_codex_window(self):
+        recs = [rec('s', datetime(2026, 9, 30, 12, tzinfo=UTC), harness='codex', out=self.usd(30))]
+        outs, _ = self.run_twice(recs, self.CODEX + ['--plan', 'pro', '--at', '2026-10-03T12:00:00Z', '--resets', '2026-10-09T12:00:00Z'])
+        self.assertSame(outs)
+        self.assertAlmostEqual(json.loads(outs[1][1])['gap']['cost_seen_usd'], 30.0, places=1)
+
+    def test_a_calibration_made_with_an_older_price_table(self):
+        def older(db):
+            budget.add_reading(budget.path_for(db), dict(reading(0.5, 5.0, self.NOW - 10 * self.D), table='older-table', plan=None, excluded_requests=0))
+        outs, _ = self.run_twice([rec('c', self.NOW - 11 * self.D, out=self.usd(10, 'claude'))], ['--used', '7%', '--keep', '1000'], setup=older)
+        self.assertSame(outs)
+
+    def test_the_cache_never_overwrites_a_database_named_like_it(self):
+        outs, head = self.run_twice([rec('c', self.NOW - self.D)], [], dbname=budget.CACHE_FILE)
+        self.assertSame(outs)
+        self.assertTrue(head.startswith(b'SQLite format 3'))
 
 
 class AutoBudgetCacheTests(unittest.TestCase):
