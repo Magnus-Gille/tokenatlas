@@ -1068,9 +1068,9 @@ def _run_wrapped(args, db, stdin, now):
             previous[signum] = signal.signal(signum, cancelled)
         try:
             if os.name == 'nt':
-                from tokenatlas.upgrade_process import ProcessJob as _Job
+                from tokenatlas import upgrade_process
                 python = _wrapper_python()
-                job = _Job()
+                job = upgrade_process._Job()
                 # The helper cannot launch the command until the parent assigns
                 # its job and sends the stdin header.
                 process = subprocess.Popen([str(python), '-I', '-S', '-c', _WRAP_HELPER], stdin=subprocess.PIPE,

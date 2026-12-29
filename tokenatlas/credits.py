@@ -114,8 +114,8 @@ def credit_observation(obs: dict[str, Any], table: dict[str, Any]) -> dict[str, 
     """{'status': 'credited' | 'other_provider' | 'unrated' (model without a rate) | 'cache_write' (the card has no cache-write rate) | 'nonstandard' | 'partial' (a
     fresh/cached/cache-write/output count is unknown), 'credits': float or None, 'model': canonical model id when known, 'assumptions', 'reason', 'label' (the speed/tier of a nonstandard row)}."""
     early, found = _resolve(obs, table)
-    if early:
-        return early
+    if early or found is None:
+        return early or _result('other_provider')
     entry, mult, assumptions = found
     t = obs.get('tokens') or {}
     if any(t.get(k) is None for k in ('fresh_input', 'cache_read', 'cache_write', 'output')):  # an unknown cache-write count is not zero
@@ -131,7 +131,10 @@ def credit_vector(obs: dict[str, Any], table: dict[str, Any]) -> list[float] | N
     r = credit_observation(obs, table)
     if r['status'] != 'credited':
         return None
-    entry, mult, _ = _resolve(obs, table)[1]
+    found = _resolve(obs, table)[1]
+    if found is None:
+        return None
+    entry, mult, _ = found
     return [mult * entry[k] for k in RATE_KEYS]
 
 

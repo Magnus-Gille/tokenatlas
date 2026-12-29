@@ -13,7 +13,7 @@ UUID = re.compile(r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-
 CONTROL = re.compile(r'[\x00-\x1f\x7f]')
 # Each tool's own resume invocation (from its --help); Claude Code sessions are stored per project, so it needs the directory.
 from tokenatlas import harnesses
-COMMANDS = {h: list(v['resume']) for h, v in harnesses.HARNESSES.items()}
+COMMANDS: dict[str, list[str]] = {h: [str(x) for x in v['resume']] for h, v in harnesses.HARNESSES.items() if isinstance(v.get('resume'), (list, tuple))}
 
 
 def _windows() -> bool:
@@ -39,16 +39,18 @@ def resume_command(harness: str, session: object, cwd: object = None, windows: b
     base = COMMANDS.get(harness)
     if base is None or not isinstance(session, str) or not SAFE_ID.fullmatch(session):
         return None
-    has_cwd = isinstance(cwd, str) and bool(cwd.strip())
-    if has_cwd and CONTROL.search(cwd):
+    cwd_str = cwd if isinstance(cwd, str) and cwd.strip() else None
+    if cwd_str is not None and CONTROL.search(cwd_str):
         return None
-    if not has_cwd and harness == 'claude':
+    if cwd_str is None and harness == 'claude':
         return None
     win = _windows() if windows is None else windows
-    parts = [shell_command([*base, session], windows=win)]
-    if has_cwd:
-        parts.insert(0, shell_command(['cd', '/d', cwd] if win else ['cd', cwd], windows=win))
-    return None if None in parts else ' && '.join(parts)
+    parts: list[str | None] = [shell_command([*base, session], windows=win)]
+    if cwd_str is not None:
+        parts.insert(0, shell_command(['cd', '/d', cwd_str] if win else ['cd', cwd_str], windows=win))
+    if any(p is None for p in parts):
+        return None
+    return ' && '.join(p for p in parts if p is not None)
 
 
 def resume_info(harness: str, session: object, cwd: object = None, windows: bool | None = None) -> dict[str, str | None] | None:

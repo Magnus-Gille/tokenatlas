@@ -20,7 +20,7 @@ def _num(v: object) -> bool:
 
 def _usd_of(cost: object, node: dict[str, Any]) -> tuple[bool, int | float | None]:
     """(found, value): the USD amount of an old-style `cost` value, or found=False when it is not USD."""
-    if _num(cost):
+    if isinstance(cost, (int, float)) and not isinstance(cost, bool):
         cur = node.get('currency')
         return (cur in (None, 'USD')), cost
     if cost is None:

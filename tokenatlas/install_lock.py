@@ -36,7 +36,7 @@ def installation_lock(prefix: str | Path | None = None) -> Iterator[None]:
         if os.name == 'nt':
             import msvcrt
             try:
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
             except OSError as exc:
                 raise Busy('collection or upgrade is already running; retry after it finishes') from exc
         else:

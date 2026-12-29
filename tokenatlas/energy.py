@@ -46,8 +46,9 @@ def tier(provider: str | None, model: str | None) -> str | None:
 
 def factor(provider: str | None, model: str | None) -> tuple[float, str]:
     """(multiplier, factor_source): 'tier', a 'vendor:<name>:<date>' id, or 'fallback' (1.0, the Opus level, for a model with no published data)."""
-    if tier(provider, model):
-        return TIERS[tier(provider, model)], 'tier'
+    t = tier(provider, model)
+    if t is not None:
+        return TIERS[t], 'tier'
     p, m = (provider or '').lower(), (model or '').lower()
     p = (credits.packaged().get('provider_aliases') or {}).get(p, p)
     if p in VENDORS and _is_vendor_model(p, m):
@@ -55,7 +56,7 @@ def factor(provider: str | None, model: str | None) -> tuple[float, str]:
     return 1.0, 'fallback'
 
 
-def _is_vendor_model(p: str, m: str) -> str | None:
+def _is_vendor_model(p: str, m: str) -> bool:
     """Gemini: the name contains 'gemini'. OpenAI: the name (after an optional 'vendor/' prefix) starts 'gpt-' and is not open-weights gpt-oss."""
     if p == 'openai':
         name = m.rsplit('/', 1)[-1]
@@ -63,7 +64,7 @@ def _is_vendor_model(p: str, m: str) -> str | None:
     return VENDORS[p][0] in m
 
 
-def multiplier(provider: str | None, model: str | None) -> float:
+def multiplier(provider: str | None, model: str | None) -> tuple[float, bool]:
     """(multiplier, weighted): weighted is False only for the fallback (factor 1.0, no tier and no published vendor figure)."""
     mult, source = factor(provider, model)
     return mult, source != 'fallback'
