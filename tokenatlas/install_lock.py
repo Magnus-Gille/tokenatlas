@@ -1,15 +1,18 @@
 """Advisory per-environment lock shared by collect and the explicit updater."""
+from __future__ import annotations
+
 import contextlib
 import contextvars
 import os
 import stat
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
-_held_fd = contextvars.ContextVar('tokenatlas_install_lock',default=None)
+_held_fd: contextvars.ContextVar[int | None] = contextvars.ContextVar('tokenatlas_install_lock', default=None)
 
 
-def inherited_fds():
+def inherited_fds() -> tuple[int, ...]:
     fd = _held_fd.get()
     return (fd,) if fd is not None and os.name != 'nt' else ()
 
@@ -19,7 +22,7 @@ class Busy(ValueError):
 
 
 @contextlib.contextmanager
-def installation_lock(prefix=None):
+def installation_lock(prefix: str | Path | None = None) -> Iterator[None]:
     prefix = Path(prefix or sys.prefix).resolve()
     # System/source executions have no mutable tool environment to coordinate.
     if prefix == Path(sys.base_prefix).resolve():

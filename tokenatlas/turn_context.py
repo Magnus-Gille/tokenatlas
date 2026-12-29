@@ -19,15 +19,26 @@ from .provenance import local_file
 from urllib.parse import urlsplit
 
 from .prompt_text import (
-    _ag_arg_str, _ag_is_user_row, _ag_user_content, _antigravity_transcript_for,
-    _blocks_text, _codex_genuine, _codex_prompt, _codex_text, _json_rows,
-    _strip_antigravity_wrappers, _strip_claude_wrappers, sanitize,
+    ag_arg_str as _ag_arg_str, ag_is_user_row as _ag_is_user_row,
+    ag_user_content as _ag_user_content,
+    antigravity_transcript_for as _antigravity_transcript_for,
+    blocks_text as _blocks_text, codex_genuine as _codex_genuine,
+    codex_prompt as _codex_prompt, codex_text as _codex_text,
+    json_rows as _json_rows,
+    strip_antigravity_wrappers as _strip_antigravity_wrappers,
+    strip_claude_wrappers as _strip_claude_wrappers, sanitize,
 )
 from .why import (
-    _CODEX_TURN_END, _antigravity_app_dir, _antigravity_root_metadata,
-    _codex_event_turn_id, _codex_user_event_identity, _explicit_turn_id, _first_text,
-    _is_genuine_user_row, _mapping, _meta_text, _open_sqlite_readonly,
-    _pb_fields, _pb_packed_varints, _pb_str, _pb_timestamp, _uri_to_path,
+    CODEX_TURN_END as _CODEX_TURN_END,
+    antigravity_app_dir as _antigravity_app_dir,
+    antigravity_root_metadata as _antigravity_root_metadata,
+    codex_event_turn_id as _codex_event_turn_id,
+    codex_user_event_identity as _codex_user_event_identity,
+    explicit_turn_id as _explicit_turn_id, first_text as _first_text,
+    is_genuine_user_row as _is_genuine_user_row, mapping as _mapping,
+    meta_text as _meta_text, open_sqlite_readonly as _open_sqlite_readonly,
+    pb_fields as _pb_fields, pb_packed_varints as _pb_packed_varints,
+    pb_str as _pb_str, pb_timestamp as _pb_timestamp, uri_to_path as _uri_to_path,
     codex_session_index, parse_iso_timestamp,
 )
 
@@ -148,15 +159,24 @@ def _claude_edit_lines(name: object, tool_input: dict) -> tuple[int, int] | None
     """(added, removed) line counts of one Claude Edit/MultiEdit/Write call, numbers only (TOKEN-228): the lines of the text written and of the
     text replaced, not a diff, so a rewritten line counts once on each side. NotebookEdit and unknown shapes give None (not counted, not zero)."""
     if name == "Write":
-        return (_nlines(tool_input.get("content")), 0) if isinstance(tool_input.get("content"), str) else None
+        content = tool_input.get("content")
+        return (_nlines(content), 0) if isinstance(content, str) else None
     if name == "Edit":
         old, new = tool_input.get("old_string"), tool_input.get("new_string")
         return (_nlines(new), _nlines(old)) if isinstance(old, str) and isinstance(new, str) else None
-    if name == "MultiEdit" and isinstance(tool_input.get("edits"), list):
-        pairs = [(e.get("old_string"), e.get("new_string")) for e in tool_input["edits"] if isinstance(e, dict)]
-        if pairs and all(isinstance(o, str) and isinstance(n, str) for o, n in pairs):
-            return sum(_nlines(n) for _, n in pairs), sum(_nlines(o) for o, _ in pairs)
-    return None
+    if name != "MultiEdit" or not isinstance(tool_input.get("edits"), list):
+        return None
+    added = removed = count = 0
+    for e in tool_input["edits"]:
+        if not isinstance(e, dict):
+            continue
+        old, new = e.get("old_string"), e.get("new_string")
+        if not (isinstance(old, str) and isinstance(new, str)):
+            return None
+        added += _nlines(new)
+        removed += _nlines(old)
+        count += 1
+    return (added, removed) if count else None
 
 
 def _apply_patch_lines(text: object) -> tuple[int, int] | None:
@@ -419,18 +439,11 @@ def _plugin_from_tool(name: object, args: dict | None = None) -> str | None:
         return None
     if name == "call_mcp_tool" and isinstance(args, dict):
         srv = _ag_arg_str(args.get("ServerName") or args.get("server_name") or args.get("server"))
-        if isinstance(srv, str) and _SAFE_TOOL.match(srv):
-            return srv
-        return None
-    m = _MCP_DUNDER.match(name)
-    if m and _SAFE_TOOL.match(m.group(1)):
-        return m.group(1)
-    m = _MCP_SINGLE.match(name)
-    if m and _SAFE_TOOL.match(m.group(1)):
-        return m.group(1)
-    m = _CODEX_NS.match(name)
-    if m and m.group(1).lower() not in _NON_PLUGIN_NS and _SAFE_TOOL.match(m.group(1)):
-        return m.group(1)
+        return srv if isinstance(srv, str) and _SAFE_TOOL.match(srv) else None
+    for pattern, excluded in ((_MCP_DUNDER, ()), (_MCP_SINGLE, ()), (_CODEX_NS, _NON_PLUGIN_NS)):
+        m = pattern.match(name)
+        if m and m.group(1).lower() not in excluded and _SAFE_TOOL.match(m.group(1)):
+            return m.group(1)
     return None
 
 
@@ -1125,7 +1138,23 @@ def _ag_subagent_activity(
     return counts
 
 
-def _antigravity(sources: object, session: str, turn_id: str) -> dict | None:
+def _ag_add_child_source(child_sources: dict, cid: str, db: Path | None = None, tf: Path | None = None, parent: str | None = None) -> None:
+    prev_db, prev_tf, prev_parent = child_sources.get(cid, (None, None, None))
+    child_sources[cid] = (prev_db or db, prev_tf or tf, prev_parent or parent)
+
+
+def _ag_backfill_sources(db_path: Path | None, transcript_path: Path | None, fallback_transcript: Path | None, session: str) -> tuple[Path | None, Path | None]:
+    if transcript_path is None and db_path is not None:
+        transcript_path = _antigravity_transcript_for(db_path, session)
+    transcript_path = transcript_path or fallback_transcript
+    if db_path is None and transcript_path is not None:
+        cand = _antigravity_app_dir(transcript_path) / "conversations" / f"{session}.db"
+        if cand.is_file():
+            db_path = cand
+    return db_path, transcript_path
+
+
+def _ag_resolve_sources(sources: object, session: str):
     db_path: Path | None = None
     transcript_path: Path | None = None
     fallback_transcript: Path | None = None
@@ -1136,8 +1165,7 @@ def _antigravity(sources: object, session: str, turn_id: str) -> dict | None:
             if cid == session:
                 db_path = db_path or path
             else:
-                prev_db, prev_tf, prev_parent = child_sources.get(cid, (None, None, None))
-                child_sources[cid] = (prev_db or path, prev_tf, prev_parent or parent)
+                _ag_add_child_source(child_sources, cid, db=path, parent=parent)
         elif path.name in ("transcript.jsonl", "transcript_full.jsonl"):
             cid = _ag_transcript_cid(path)
             if cid == session:
@@ -1145,153 +1173,139 @@ def _antigravity(sources: object, session: str, turn_id: str) -> dict | None:
             elif cid is None:
                 fallback_transcript = fallback_transcript or path
             else:
-                prev_db, prev_tf, prev_parent = child_sources.get(cid, (None, None, None))
-                child_sources[cid] = (prev_db, prev_tf or path, prev_parent)
+                _ag_add_child_source(child_sources, cid, tf=path)
+    db_path, transcript_path = _ag_backfill_sources(db_path, transcript_path, fallback_transcript, session)
+    return db_path, transcript_path, child_sources
 
-    if transcript_path is None and db_path is not None:
-        transcript_path = _antigravity_transcript_for(db_path, session)
-    if transcript_path is None:
-        transcript_path = fallback_transcript
-    if db_path is None and transcript_path is not None:
-        app_dir = _antigravity_app_dir(transcript_path)
-        cand = app_dir / "conversations" / f"{session}.db"
-        if cand.is_file():
-            db_path = cand
-    if db_path is None and transcript_path is None:
-        return None
 
-    raw = _raw()
-    app_dir = _antigravity_app_dir(db_path or transcript_path)
-    summaries = _antigravity_root_metadata(app_dir)
-    summary = summaries.get(session) or (summaries.get(db_path.stem) if db_path else None) or {}
-    if summary.get("title"):
-        raw["title"] = summary["title"]
-        raw["title_source"] = "summary"
+def _ag_parse_traj_repo(blob: bytes) -> str | None:
+    repo_name = repo_url = None
+    for rf, rw, rv in _pb_fields(blob):
+        if rf == 1 and rw == 2 and repo_name is None:
+            repo_name = _meta_text(_pb_str(rv), limit=512)
+        elif rf == 2 and rw == 2 and repo_url is None:
+            repo_url = _meta_text(_pb_str(rv), limit=512)
+    return repo_url or repo_name
 
+
+def _ag_parse_traj_workspace(blob: bytes, raw: dict) -> None:
+    for wf, ww, wv in _pb_fields(blob):
+        if ww != 2:
+            continue
+        if wf in (1, 2) and raw["cwd"] is None:
+            raw["cwd"] = _uri_to_path(_pb_str(wv))
+        elif wf == 3 and isinstance(wv, bytes) and raw["repo"] is None:
+            raw["repo"] = _ag_parse_traj_repo(wv)
+        elif wf == 4 and raw["branch"] is None:
+            raw["branch"] = _meta_text(_pb_str(wv), limit=256)
+
+
+def _ag_read_db_steps_and_gm(con, tables):
     db_steps: list[tuple[int, int | None, str | None, datetime | None]] = []
     gm_exec_steps: dict[str, list[int]] = {}
-    if db_path is not None:
-        try:
-            with _open_sqlite_readonly(db_path) as con:
-                tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-                if "trajectory_metadata_blob" in tables:
-                    blob_row = con.execute("SELECT data FROM trajectory_metadata_blob WHERE id='main' LIMIT 1").fetchone()
-                    if blob_row and isinstance(blob_row[0], (bytes, bytearray)):
-                        for f, w, v in _pb_fields(bytes(blob_row[0])):
-                            if f == 1 and w == 2 and isinstance(v, bytes):
-                                for wf, ww, wv in _pb_fields(v):
-                                    if wf in (1, 2) and ww == 2 and raw["cwd"] is None:
-                                        raw["cwd"] = _uri_to_path(_pb_str(wv))
-                                    elif wf == 3 and ww == 2 and isinstance(wv, bytes) and raw["repo"] is None:
-                                        repo_name = repo_url = None
-                                        for rf, rw, rv in _pb_fields(wv):
-                                            if rf == 1 and rw == 2 and repo_name is None:
-                                                repo_name = _meta_text(_pb_str(rv), limit=512)
-                                            elif rf == 2 and rw == 2 and repo_url is None:
-                                                repo_url = _meta_text(_pb_str(rv), limit=512)
-                                        raw["repo"] = repo_url or repo_name
-                                    elif wf == 4 and ww == 2 and raw["branch"] is None:
-                                        raw["branch"] = _meta_text(_pb_str(wv), limit=256)
-                            elif f == 7 and w == 2 and raw["cwd"] is None:
-                                raw["cwd"] = _uri_to_path(_pb_str(v))
-                if "steps" in tables:
-                    for sidx, stype, smeta in con.execute("SELECT idx, step_type, metadata FROM steps ORDER BY idx"):
-                        created_at = completed_at = None
-                        step_exec_id: str | None = None
-                        if isinstance(smeta, (bytes, bytearray)):
-                            for f, w, v in _pb_fields(bytes(smeta)):
-                                if f == 1 and w == 2 and created_at is None:
-                                    created_at = _pb_timestamp(v)
-                                elif f in (8, 7, 6) and w == 2 and completed_at is None:
-                                    completed_at = _pb_timestamp(v)
-                                elif f == 12 and w == 2 and step_exec_id is None:
-                                    step_exec_id = _meta_text(_pb_str(v))
-                        db_steps.append((sidx, stype, step_exec_id, completed_at or created_at))
-                if "gen_metadata" in tables:
-                    for (blob,) in con.execute("SELECT data FROM gen_metadata ORDER BY idx"):
-                        if not isinstance(blob, (bytes, bytearray)):
-                            continue
-                        s_indices: list[int] = []
-                        g_exec: str | None = None
-                        for f, w, v in _pb_fields(bytes(blob)):
-                            if f == 2 and w == 2 and isinstance(v, bytes):
-                                s_indices.extend(_pb_packed_varints(v))
-                            elif f == 2 and w == 0 and isinstance(v, int):
-                                s_indices.append(v)
-                            elif f == 4 and w == 2 and g_exec is None:
-                                g_exec = _meta_text(_pb_str(v))
-                        if g_exec and s_indices:
-                            gm_exec_steps.setdefault(g_exec, []).extend(s_indices)
-        except (sqlite3.Error, OSError):
-            pass
+    if "steps" in tables:
+        for sidx, stype, smeta in con.execute("SELECT idx, step_type, metadata FROM steps ORDER BY idx"):
+            created_at = completed_at = step_exec_id = None
+            if isinstance(smeta, (bytes, bytearray)):
+                for f, w, v in _pb_fields(bytes(smeta)):
+                    if f == 1 and w == 2 and created_at is None:
+                        created_at = _pb_timestamp(v)
+                    elif f in (8, 7, 6) and w == 2 and completed_at is None:
+                        completed_at = _pb_timestamp(v)
+                    elif f == 12 and w == 2 and step_exec_id is None:
+                        step_exec_id = _meta_text(_pb_str(v))
+            db_steps.append((sidx, stype, step_exec_id, completed_at or created_at))
+    if "gen_metadata" in tables:
+        for (blob,) in con.execute("SELECT data FROM gen_metadata ORDER BY idx"):
+            if not isinstance(blob, (bytes, bytearray)):
+                continue
+            s_indices: list[int] = []
+            g_exec: str | None = None
+            for f, w, v in _pb_fields(bytes(blob)):
+                if f == 2 and w == 2 and isinstance(v, bytes):
+                    s_indices.extend(_pb_packed_varints(v))
+                elif f == 2 and w == 0 and isinstance(v, int):
+                    s_indices.append(v)
+                elif f == 4 and w == 2 and g_exec is None:
+                    g_exec = _meta_text(_pb_str(v))
+            if g_exec and s_indices:
+                gm_exec_steps.setdefault(g_exec, []).extend(s_indices)
+    return db_steps, gm_exec_steps
 
-    raw["cwd"] = raw["cwd"] or summary.get("cwd")
-    rows = _rows(transcript_path) if transcript_path is not None else []
 
-    start_step: int | None = None
-    end_step: int | None = None
-    span_rows: list[dict] | None = None
-    next_turn_row: dict | None = None
+def _ag_read_db_context(db_path: Path | None, raw: dict):
+    if db_path is None:
+        return [], {}
+    try:
+        with _open_sqlite_readonly(db_path) as con:
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "trajectory_metadata_blob" in tables:
+                blob_row = con.execute("SELECT data FROM trajectory_metadata_blob WHERE id='main' LIMIT 1").fetchone()
+                if blob_row and isinstance(blob_row[0], (bytes, bytearray)):
+                    for f, w, v in _pb_fields(bytes(blob_row[0])):
+                        if f == 1 and w == 2 and isinstance(v, bytes):
+                            _ag_parse_traj_workspace(v, raw)
+                        elif f == 7 and w == 2 and raw["cwd"] is None:
+                            raw["cwd"] = _uri_to_path(_pb_str(v))
+            return _ag_read_db_steps_and_gm(con, tables)
+    except (sqlite3.Error, OSError):
+        return [], {}
 
+
+def _ag_find_turn_in_rows(turn_id: str, rows: list[dict]):
+    for pos, row in enumerate(rows):
+        if _ag_is_user_row(row) and _meta_text(row.get("turn_id")) == turn_id:
+            sidx = row.get("step_index")
+            if isinstance(sidx, int):
+                end_step = next(
+                    (r["step_index"] for r in rows[pos + 1:]
+                     if _ag_is_user_row(r) and isinstance(r.get("step_index"), int)
+                     and _meta_text(r.get("turn_id")) != turn_id),
+                    None,
+                )
+                return sidx, end_step, None, None
+            end_pos = next(
+                (i for i in range(pos + 1, len(rows))
+                 if _ag_is_user_row(rows[i]) and _meta_text(rows[i].get("turn_id")) != turn_id),
+                len(rows),
+            )
+            return None, None, rows[pos:end_pos], (rows[end_pos] if end_pos < len(rows) else None)
+    return None, None, None, None
+
+
+def _ag_resolve_turn_span(turn_id: str, db_steps, gm_exec_steps, rows: list[dict]):
     user_db_steps = [(sidx, eid or f"step:{sidx}") for sidx, stype, eid, _ in db_steps if stype in (14, 101)]
     user_row_steps = [r["step_index"] for r in rows if _ag_is_user_row(r) and isinstance(r.get("step_index"), int)]
-
     if turn_id.startswith("step:"):
         try:
             target = int(turn_id[5:])
         except ValueError:
-            return None
+            return None, None, None, None
         if target in user_row_steps or any(sidx == target for sidx, _ in user_db_steps):
-            start_step = target
-            next_candidates = [s for s in user_row_steps if s > target] + [s for s, _ in user_db_steps if s > target]
-            end_step = min(next_candidates) if next_candidates else None
-    else:
-        for sidx, tid in user_db_steps:
-            if tid == turn_id:
-                start_step = sidx
-                end_step = next((ns for ns, nt in user_db_steps if ns > sidx and nt != turn_id), None)
-                break
-        if start_step is None:
-            matched_indices = [sidx for sidx, _, eid, _ in db_steps if eid == turn_id]
-            matched_indices.extend(gm_exec_steps.get(turn_id, ()))
-            if matched_indices:
-                first_m, last_m = min(matched_indices), max(matched_indices)
-                prev_u = [sidx for sidx, _ in user_db_steps if sidx <= first_m]
-                start_step = prev_u[-1] if prev_u else first_m
-                end_step = next((ns for ns, _ in user_db_steps if ns > last_m), None)
-        if start_step is None:
-            for pos, row in enumerate(rows):
-                if _ag_is_user_row(row) and _meta_text(row.get("turn_id")) == turn_id:
-                    sidx = row.get("step_index")
-                    if isinstance(sidx, int):
-                        start_step = sidx
-                        end_step = next(
-                            (r["step_index"] for r in rows[pos + 1:]
-                             if _ag_is_user_row(r) and isinstance(r.get("step_index"), int)
-                             and _meta_text(r.get("turn_id")) != turn_id),
-                            None,
-                        )
-                    else:
-                        end_pos = next(
-                            (i for i in range(pos + 1, len(rows))
-                             if _ag_is_user_row(rows[i]) and _meta_text(rows[i].get("turn_id")) != turn_id),
-                            len(rows),
-                        )
-                        span_rows = rows[pos:end_pos]
-                        next_turn_row = rows[end_pos] if end_pos < len(rows) else None
-                    break
+            next_cands = [s for s in user_row_steps if s > target] + [s for s, _ in user_db_steps if s > target]
+            return target, (min(next_cands) if next_cands else None), None, None
+        return None, None, None, None
+    for sidx, tid in user_db_steps:
+        if tid == turn_id:
+            return sidx, next((ns for ns, nt in user_db_steps if ns > sidx and nt != turn_id), None), None, None
+    matched = [sidx for sidx, _, eid, _ in db_steps if eid == turn_id] + list(gm_exec_steps.get(turn_id, ()))
+    if matched:
+        first_m, last_m = min(matched), max(matched)
+        prev_u = [sidx for sidx, _ in user_db_steps if sidx <= first_m]
+        return (prev_u[-1] if prev_u else first_m), next((ns for ns, _ in user_db_steps if ns > last_m), None), None, None
+    return _ag_find_turn_in_rows(turn_id, rows)
 
-    if start_step is None and span_rows is None:
-        return None
 
+def _ag_collect_span_rows(start_step, end_step, db_steps, rows, span_rows, next_turn_row, raw):
     next_turn_start: datetime | None = None
     if start_step is not None:
         for sidx, _stype, _eid, ts in db_steps:
-            if sidx >= start_step and (end_step is None or sidx < end_step) and ts is not None:
+            if ts is None:
+                continue
+            if sidx >= start_step and (end_step is None or sidx < end_step):
                 _span(raw, ts.isoformat())
-            elif end_step is not None and sidx == end_step and ts is not None:
-                if next_turn_start is None or ts < next_turn_start:
-                    next_turn_start = ts
+            elif end_step is not None and sidx == end_step and (next_turn_start is None or ts < next_turn_start):
+                next_turn_start = ts
         if end_step is not None:
             for r in rows:
                 if isinstance(r.get("step_index"), int) and r["step_index"] == end_step:
@@ -1306,20 +1320,57 @@ def _antigravity(sources: object, session: str, turn_id: str) -> dict | None:
         ]
     elif next_turn_row is not None:
         next_turn_start = parse_iso_timestamp(next_turn_row.get("created_at") or next_turn_row.get("timestamp"))
+    return list(span_rows or ()), next_turn_start
 
+
+def _ag_find_tool_result(tc: dict, j: int, pos: int, sidx, span_list: list[dict], by_step: dict, by_call_id: dict):
+    tc_id = tc.get("id") or tc.get("call_id") or tc.get("tool_call_id")
+    if isinstance(tc_id, str) and tc_id in by_call_id:
+        return by_call_id[tc_id]
+    cand = by_step.get(sidx + 1 + j) if isinstance(sidx, int) else (span_list[pos + 1 + j] if pos + 1 + j < len(span_list) else None)
+    return cand if cand is not None and cand.get("type") not in ("PLANNER_RESPONSE", "USER_INPUT") else None
+
+
+def _ag_status_is_error(status: object) -> bool:
+    return isinstance(status, str) and status.upper() in _AG_ERROR_STATUS
+
+
+def _ag_scan_planner_row(row, pos, span_list, by_step, by_call_id, calls, tool_counts, plugins, skills, raw):
+    text = _blocks_text(row.get("content"))
+    if text.strip():
+        raw["final"] = text
+    row_failed = _ag_status_is_error(row.get("status"))
+    sidx = row.get("step_index")
+    added = removed = edits_with_lines = failed_edits = 0
+    for j, tc in enumerate(row.get("tool_calls") if isinstance(row.get("tool_calls"), list) else ()):
+        if not isinstance(tc, dict):
+            continue
+        name = tc.get("name")
+        args = _mapping(tc.get("args") or tc.get("arguments") or tc.get("input"))
+        _record_tool(tool_counts, plugins, skills, name, args)
+        res = _ag_find_tool_result(tc, j, pos, sidx, span_list, by_step, by_call_id)
+        if row_failed or _ag_status_is_error(tc.get("status")) or _ag_result_failed(res):
+            failed_edits += _CATEGORY["antigravity"].get(name) == "edits"
+        elif (lines := _antigravity_edit_lines(name, args)) is not None:
+            added += lines[0]
+            removed += lines[1]
+            edits_with_lines += 1
+        calls.append((name, _ag_arg_str(args.get("CommandLine") or args.get("command") or args.get("cmd"))))
+    return added, removed, edits_with_lines, failed_edits
+
+
+def _ag_scan_span_activity(span_list: list[dict], raw: dict):
     calls: list[tuple[object, object]] = []
     tool_counts: dict[str, int] = {}
     plugins: dict[str, int] = {}
     skills: dict[str, int] = {}
     added = removed = edits_with_lines = failed_edits = 0
-    span_list = list(span_rows or ())
     by_step = {r["step_index"]: r for r in span_list if isinstance(r.get("step_index"), int)}
-    by_call_id: dict[str, dict] = {}
-    for r in span_list:
-        if r.get("type") not in ("PLANNER_RESPONSE", "USER_INPUT"):
-            ckey = r.get("tool_call_id") or r.get("call_id")
-            if isinstance(ckey, str) and ckey:
-                by_call_id[ckey] = r
+    by_call_id = {
+        ckey: r for r in span_list
+        if r.get("type") not in ("PLANNER_RESPONSE", "USER_INPUT")
+        and isinstance((ckey := r.get("tool_call_id") or r.get("call_id")), str) and ckey
+    }
     for pos, row in enumerate(span_list):
         _span(raw, row.get("created_at"), row.get("timestamp"))
         raw["cwd"] = raw["cwd"] or _uri_to_path(row.get("cwd"))
@@ -1328,44 +1379,12 @@ def _antigravity(sources: object, session: str, turn_id: str) -> dict | None:
             if text.strip():
                 raw["inputs"].append(text)
         elif row.get("type") == "PLANNER_RESPONSE":
-            text = _blocks_text(row.get("content"))
-            if text.strip():
-                raw["final"] = text
-            row_failed = isinstance(row.get("status"), str) and row["status"].upper() in _AG_ERROR_STATUS
-            sidx = row.get("step_index")
-            tool_calls = row.get("tool_calls")
-            if isinstance(tool_calls, list):
-                for j, tc in enumerate(tool_calls):
-                    if not isinstance(tc, dict):
-                        continue
-                    name = tc.get("name")
-                    args = _mapping(tc.get("args") or tc.get("arguments") or tc.get("input"))
-                    _record_tool(tool_counts, plugins, skills, name, args)
-                    res = None
-                    tc_id = tc.get("id") or tc.get("call_id") or tc.get("tool_call_id")
-                    if isinstance(tc_id, str) and tc_id in by_call_id:
-                        res = by_call_id[tc_id]
-                    elif isinstance(sidx, int):
-                        cand = by_step.get(sidx + 1 + j)
-                        if cand is not None and cand.get("type") not in ("PLANNER_RESPONSE", "USER_INPUT"):
-                            res = cand
-                    elif pos + 1 + j < len(span_list):
-                        cand = span_list[pos + 1 + j]
-                        if cand.get("type") not in ("PLANNER_RESPONSE", "USER_INPUT"):
-                            res = cand
-                    tc_failed = row_failed or (isinstance(tc.get("status"), str) and tc["status"].upper() in _AG_ERROR_STATUS) or _ag_result_failed(res)
-                    if tc_failed:
-                        if _CATEGORY["antigravity"].get(name) == "edits":
-                            failed_edits += 1
-                    else:
-                        lines = _antigravity_edit_lines(name, args)
-                        if lines is not None:
-                            added += lines[0]
-                            removed += lines[1]
-                            edits_with_lines += 1
-                    cmd = _ag_arg_str(args.get("CommandLine") or args.get("command") or args.get("cmd"))
-                    calls.append((name, cmd))
+            da, dr, de, df = _ag_scan_planner_row(row, pos, span_list, by_step, by_call_id, calls, tool_counts, plugins, skills, raw)
+            added += da; removed += dr; edits_with_lines += de; failed_edits += df
+    return calls, tool_counts, plugins, skills, added, removed, edits_with_lines, failed_edits
 
+
+def _ag_apply_span_metrics(raw: dict, span_list: list[dict], calls, tool_counts, plugins, skills, added, removed, edits_with_lines, failed_edits) -> None:
     if span_list:
         raw["count"] = len(raw["inputs"]) or None
         _tools(raw, "antigravity", calls)
@@ -1375,14 +1394,30 @@ def _antigravity(sources: object, session: str, turn_id: str) -> dict | None:
             raw["edits_with_lines"] = edits_with_lines
         if failed_edits:
             raw["failed_edits"] = failed_edits
-    if tool_counts:
-        raw["tool_counts"] = _sorted_counts(tool_counts)
-    if plugins:
-        raw["plugins"] = _sorted_counts(plugins)
-    if skills:
-        raw["skills"] = _sorted_counts(skills)
-    turn_start = parse_iso_timestamp(raw["start"])
-    sub_act = _ag_subagent_activity(session, child_sources, summaries, turn_start, next_turn_start)
+    for key, counts in (("tool_counts", tool_counts), ("plugins", plugins), ("skills", skills)):
+        if counts:
+            raw[key] = _sorted_counts(counts)
+
+
+def _antigravity(sources: object, session: str, turn_id: str) -> dict | None:
+    db_path, transcript_path, child_sources = _ag_resolve_sources(sources, session)
+    if db_path is None and transcript_path is None:
+        return None
+    raw = _raw()
+    app_dir = _antigravity_app_dir(db_path or transcript_path)
+    summaries = _antigravity_root_metadata(app_dir)
+    summary = summaries.get(session) or (summaries.get(db_path.stem) if db_path else None) or {}
+    if summary.get("title"):
+        raw["title"], raw["title_source"] = summary["title"], "summary"
+    db_steps, gm_exec_steps = _ag_read_db_context(db_path, raw)
+    raw["cwd"] = raw["cwd"] or summary.get("cwd")
+    rows = _rows(transcript_path) if transcript_path is not None else []
+    start_step, end_step, span_rows, next_turn_row = _ag_resolve_turn_span(turn_id, db_steps, gm_exec_steps, rows)
+    if start_step is None and span_rows is None:
+        return None
+    span_list, next_turn_start = _ag_collect_span_rows(start_step, end_step, db_steps, rows, span_rows, next_turn_row, raw)
+    _ag_apply_span_metrics(raw, span_list, *_ag_scan_span_activity(span_list, raw))
+    sub_act = _ag_subagent_activity(session, child_sources, summaries, parse_iso_timestamp(raw["start"]), next_turn_start)
     if sub_act is not None:
         raw["sub_act"] = sub_act
     return raw
@@ -1437,11 +1472,22 @@ def git_commits(cwd: object, start: object, end: object) -> list[str]:
         return []
 
 
+def _finish_optional_fields(raw: dict, out: dict) -> None:
+    if raw.get("sub_act") is not None:
+        out["subagent_activity"] = dict(raw["sub_act"])
+    for key in ("tool_counts", "plugins", "skills"):
+        if raw.get(key):
+            out[key] = dict(raw[key])
+    for key in ("edits_with_lines", "failed_edits"):
+        if raw.get(key):
+            out[key] = raw[key]
+
+
 def _finish(raw: dict, limit: int, start: object, end: object) -> dict:
     out = _empty()
     title = sanitize(raw["title"], 200)
     out["title"], out["title_source"] = title, raw["title_source"] if title else None
-    cwd = _meta_text(raw["cwd"], limit=4096)  # raw: only the local git lookup below uses it
+    cwd = _meta_text(raw["cwd"], limit=4096)
     out["cwd"] = sanitize(cwd, 4096)
     out["branch"] = sanitize(_meta_text(raw["branch"], limit=256), 256)
     out["repository"] = sanitize(_repo_url(raw["repo"]), 512)
@@ -1450,49 +1496,38 @@ def _finish(raw: dict, limit: int, start: object, end: object) -> dict:
                      "followups": [s for s in (sanitize(t, 100) for t in texts[1:6]) if s]}
     out["final"] = sanitize(raw["final"], limit)
     out["activity"] = dict(raw["act"] or out["activity"])
-    if raw.get("sub_act") is not None:
-        out["subagent_activity"] = dict(raw["sub_act"])
-    if raw.get("tool_counts"):
-        out["tool_counts"] = dict(raw["tool_counts"])
-    if raw.get("plugins"):
-        out["plugins"] = dict(raw["plugins"])
-    if raw.get("skills"):
-        out["skills"] = dict(raw["skills"])
-    if raw.get("edits_with_lines"):
-        out["edits_with_lines"] = raw["edits_with_lines"]
-    if raw.get("failed_edits"):
-        out["failed_edits"] = raw["failed_edits"]
+    _finish_optional_fields(raw, out)
     out["outcomes"]["prs"] = _prs(raw["cmds"], raw["final"])
     out["outcomes"]["commits"] = git_commits(cwd, raw["start"] or start, raw["end"] or end)
     return out
+
+
+def _claude_first_prompt(rows: list[dict], limit: int) -> str | None:
+    for row in rows:
+        if row.get("isSidechain") or not _is_genuine_user_row(row):
+            continue
+        message = _mapping(row.get("message"))
+        got = sanitize(_strip_claude_wrappers(_blocks_text(message.get("content", row.get("content")))), limit)
+        if got:
+            return got
+    return None
+
+
+def _claude_explicit_title(rows: list[dict], row_type: str, field: str, limit: int) -> str | None:
+    values = [r.get(field) for r in rows if r.get("type") == row_type and isinstance(r.get(field), str) and r[field].strip()]
+    return sanitize(values[-1], limit) if values else None
 
 
 def _session_title_claude(sources: object, limit: int) -> tuple[str | None, str | None]:
     fallback_prompt: str | None = None
     for path in _first_file(sources):
         rows = _rows(path)
-        titles = [r.get("customTitle") for r in rows if r.get("type") == "custom-title"
-                  and isinstance(r.get("customTitle"), str) and r["customTitle"].strip()]
-        if titles:
-            got = sanitize(titles[-1], limit)
+        for row_type, field in (("custom-title", "customTitle"), ("ai-title", "aiTitle")):
+            got = _claude_explicit_title(rows, row_type, field, limit)
             if got:
-                return got, "custom-title"
-        generated = [r.get("aiTitle") for r in rows if r.get("type") == "ai-title"
-                     and isinstance(r.get("aiTitle"), str) and r["aiTitle"].strip()]
-        if generated:
-            got = sanitize(generated[-1], limit)
-            if got:
-                return got, "ai-title"
+                return got, row_type
         if fallback_prompt is None:
-            for row in rows:
-                if row.get("isSidechain") or not _is_genuine_user_row(row):
-                    continue
-                message = _mapping(row.get("message"))
-                text = _strip_claude_wrappers(_blocks_text(message.get("content", row.get("content"))))
-                got = sanitize(text, limit)
-                if got:
-                    fallback_prompt = got
-                    break
+            fallback_prompt = _claude_first_prompt(rows, limit)
     return (fallback_prompt, "first_prompt") if fallback_prompt else (None, None)
 
 
@@ -1513,6 +1548,18 @@ def _session_title_codex(sources: object, session: str, index: Path, limit: int)
     return None, None
 
 
+def _opencode_part_texts(db, message_id: str, session: str) -> list[str]:
+    texts: list[str] = []
+    for p in db.execute("SELECT data FROM part WHERE message_id=? AND session_id=? ORDER BY time_created, id", (message_id, session)):
+        try:
+            pdata = _load(p["data"])
+        except ValueError:
+            continue
+        if pdata.get("type") == "text" and isinstance(pdata.get("text"), str) and not pdata.get("synthetic"):
+            texts.append(pdata["text"])
+    return texts
+
+
 def _session_title_opencode(sources: object, session: str, limit: int) -> tuple[str | None, str | None]:
     for path in _first_file(sources, parent_only=False):
         try:
@@ -1523,25 +1570,14 @@ def _session_title_opencode(sources: object, session: str, limit: int) -> tuple[
                     got = sanitize(ses["title"], limit)
                     if got:
                         return got, "session.title"
-                msgs = db.execute("SELECT id, data FROM message WHERE session_id=? ORDER BY time_created, id", (session,)).fetchall()
-                for m in msgs:
+                for m in db.execute("SELECT id, data FROM message WHERE session_id=? ORDER BY time_created, id", (session,)):
                     try:
                         data = _load(m["data"])
                     except ValueError:
                         continue
                     if data.get("role") != "user":
                         continue
-                    parts = db.execute("SELECT data FROM part WHERE message_id=? AND session_id=? ORDER BY time_created, id",
-                                       (m["id"], session)).fetchall()
-                    texts = []
-                    for p in parts:
-                        try:
-                            pdata = _load(p["data"])
-                        except ValueError:
-                            continue
-                        if pdata.get("type") == "text" and isinstance(pdata.get("text"), str) and not pdata.get("synthetic"):
-                            texts.append(pdata["text"])
-                    got = sanitize("\n".join(texts), limit)
+                    got = sanitize("\n".join(_opencode_part_texts(db, m["id"], session)), limit)
                     if got:
                         return got, "first_prompt"
         except (sqlite3.Error, OSError):
@@ -1567,19 +1603,7 @@ def _session_title_pi(sources: object, limit: int) -> tuple[str | None, str | No
 
 
 def _session_title_antigravity(sources: object, session: str, limit: int) -> tuple[str | None, str | None]:
-    db_path: Path | None = None
-    transcript_path: Path | None = None
-    for path in _first_file(sources):
-        if path.suffix == ".db" and path.name != "conversation_summaries.db":
-            cid, _ = _ag_db_identity(path)
-            if cid == session:
-                db_path = db_path or path
-        elif path.name in ("transcript.jsonl", "transcript_full.jsonl"):
-            cid = _ag_transcript_cid(path)
-            if cid == session or cid is None:
-                transcript_path = transcript_path or path
-    if transcript_path is None and db_path is not None:
-        transcript_path = _antigravity_transcript_for(db_path, session)
+    db_path, transcript_path, _ = _ag_resolve_sources(sources, session)
     if db_path is None and transcript_path is None:
         return None, None
     app_dir = _antigravity_app_dir(db_path or transcript_path)

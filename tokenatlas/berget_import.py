@@ -15,6 +15,22 @@ MAX_LINE_BYTES = 65536
 ALLOWED_HARNESSES = frozenset(('pi', 'opencode'))
 
 
+def _parse_timestamp(row: dict, number: int) -> str:
+    try:
+        timestamp = datetime.fromisoformat(row['timestamp'].replace('Z', '+00:00'))
+        if timestamp.tzinfo is None:
+            raise ValueError
+        return timestamp.astimezone(timezone.utc).isoformat()
+    except (KeyError, AttributeError, TypeError, ValueError) as exc:
+        raise ValueError(f'line {number}: timestamp must include a UTC offset') from exc
+
+
+def _validate_id_field(value: object, label: str, number: int) -> str:
+    if not isinstance(value, str) or not value or len(value) > 256:
+        raise ValueError(f'line {number}: {label}')
+    return value
+
+
 def _parse_line(raw: bytes, number: int):
     if len(raw) > MAX_LINE_BYTES:
         raise ValueError(f'line {number}: exceeds {MAX_LINE_BYTES} bytes')
@@ -24,18 +40,12 @@ def _parse_line(raw: bytes, number: int):
         raise ValueError(f'line {number}: invalid JSON') from exc
     if not isinstance(row, dict):
         raise ValueError(f'line {number}: expected a JSON object')
-    harness, request_id, model = (row.get(key) for key in ('harness', 'request_id', 'model'))
-    if not isinstance(harness, str) or harness not in ALLOWED_HARNESSES or not isinstance(request_id, str) or not request_id or len(request_id) > 256:
+    harness = row.get('harness')
+    if not isinstance(harness, str) or harness not in ALLOWED_HARNESSES:
         raise ValueError(f'line {number}: expected pi/opencode harness and bounded request_id')
-    if not isinstance(model, str) or not model or len(model) > 256:
-        raise ValueError(f'line {number}: model is required')
-    try:
-        timestamp = datetime.fromisoformat(row['timestamp'].replace('Z', '+00:00'))
-        if timestamp.tzinfo is None:
-            raise ValueError
-        timestamp = timestamp.astimezone(timezone.utc).isoformat()
-    except (KeyError, AttributeError, TypeError, ValueError) as exc:
-        raise ValueError(f'line {number}: timestamp must include a UTC offset') from exc
+    request_id = _validate_id_field(row.get('request_id'), 'expected pi/opencode harness and bounded request_id', number)
+    model = _validate_id_field(row.get('model'), 'model is required', number)
+    timestamp = _parse_timestamp(row, number)
     usage = row.get('usage')
     if not isinstance(usage, dict) or 'emissions' not in usage:
         raise ValueError(f'line {number}: usage.emissions is required')
@@ -52,7 +62,7 @@ def import_emissions(history, path: Path):
     Repeated identical rows are harmless. Conflicting estimates or ambiguous IDs
     abort the entire file rather than silently selecting a value.
     """
-    from tokenatlas.history import _encode, _key
+    from tokenatlas.history import encode_record as _encode, record_key as _key
     path = Path(path).expanduser()
     parsed = {}
     try:

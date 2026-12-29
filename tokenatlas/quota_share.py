@@ -85,6 +85,28 @@ class _ClaudeRows(list):
         self.source_sessions = []
 
 
+def _valid_pct(used):
+    return not isinstance(used, bool) and isinstance(used, (int, float)) and math.isfinite(used)
+
+
+def _parse_claude_windows(row, *, anchored):
+    wins = []
+    for key, minutes in CLAUDE_WINDOWS:
+        w = row.get(key)
+        if not isinstance(w, dict):
+            continue
+        due = limits._reset(w.get('resets_at'))
+        used = w.get('used_percent')
+        if not _valid_pct(used):
+            continue
+        if anchored:
+            if due is not None:
+                wins.append((minutes, used, due))
+        elif due is None and 0 <= used <= 100:
+            wins.append((minutes, float(used)))
+    return wins
+
+
 def read_claude(path):
     """(rows, malformed) from a claude-quota.jsonl (written by `tokenatlas statusline --record-quota`): rows = [(t, ts, session, [(minutes,
     used_percent, resets_at ISO)])] (a missing session becomes a unique string per line) in file order, only lines with a valid time and at least one valid window; `malformed` counts the lines
@@ -98,15 +120,7 @@ def read_claude(path):
                 try:
                     row = json.loads(text)
                     t, session = _when(row['ts']), row.get('session')
-                    wins = []
-                    for key, minutes in CLAUDE_WINDOWS:
-                        w = row.get(key)
-                        if not isinstance(w, dict):
-                            continue
-                        used, due = w.get('used_percent'), limits._reset(w.get('resets_at'))
-                        if isinstance(used, bool) or not isinstance(used, (int, float)) or used != used or used in (float('inf'), float('-inf')) or due is None:
-                            continue
-                        wins.append((minutes, used, due))
+                    wins = _parse_claude_windows(row, anchored=True)
                     if t is None or t.tzinfo is None or not (session is None or isinstance(session, str)):
                         raise ValueError('not a snapshot')
                     if not wins:
@@ -116,7 +130,7 @@ def read_claude(path):
                 except (ValueError, KeyError, TypeError, AttributeError):
                     bad += 1
                     continue
-                rows.append((t, row['ts'], session or f'\x00{n}', wins))  # a reading without a session is its own participant: never matched, never compared with a real id
+                rows.append((t, row['ts'], session or f'\x00{n}', wins))
                 rows.source_sessions.append(session)
     except OSError:
         return [], 0
@@ -124,12 +138,7 @@ def read_claude(path):
 
 
 def read_claude_desktop(path):
-    """Unanchored ``claude-desktop`` readings from ``claude-quota.jsonl``: tuple of ``(t, ts, ((minutes, used_percent), ...))`` sorted by ``t``.
-
-    Claude Desktop's ``plan-usage-history.json`` omits ``resets_at``, so ``read_claude()`` skips those rows for strict
-    per-turn window allocation. ``budget.auto_points()`` can still derive calibration points from short monotonic rises
-    inside one window length when no known reset boundary falls in between (single-account assumption). Returns an immutable
-    tuple so ``shared.call`` caches cleanly across calls."""
+    """Unanchored ``claude-desktop`` readings from ``claude-quota.jsonl``: tuple of ``(t, ts, ((minutes, used_percent), ...))`` sorted by ``t``."""
     rows = []
     if not path:
         return ()
@@ -145,18 +154,7 @@ def read_claude_desktop(path):
                     t = _when(row['ts'])
                     if t is None or t.tzinfo is None:
                         continue
-                    wins = []
-                    for key, minutes in CLAUDE_WINDOWS:
-                        w = row.get(key)
-                        if not isinstance(w, dict):
-                            continue
-                        if limits._reset(w.get('resets_at')) is not None:
-                            continue
-                        used = w.get('used_percent')
-                        if isinstance(used, bool) or not isinstance(used, (int, float)) or used != used or used in (float('inf'), float('-inf')):
-                            continue
-                        if 0 <= used <= 100:
-                            wins.append((minutes, float(used)))
+                    wins = _parse_claude_windows(row, anchored=False)
                     if wins:
                         rows.append((t, row['ts'], tuple(wins)))
                 except (ValueError, KeyError, TypeError, AttributeError):
@@ -612,6 +610,102 @@ def _weight(record):
     return (t.get('fresh_input') or 0) + (t.get('cache_write') or 0) + (t.get('output') or 0) + 0.1 * (t.get('cache_read') or 0)
 
 
+def _group_instance_rows(rows):
+    groups, times, pcts = [], [], []
+    for s in rows:
+        if times and s['t'] == times[-1]:
+            groups[-1].append(s)
+            pcts[-1] = max(pcts[-1], s['used_percent'])
+        else:
+            groups.append([s])
+            times.append(s['t'])
+            pcts.append(max(s['used_percent'], pcts[-1]) if pcts else s['used_percent'])
+    mine = {}
+    for s in rows:
+        mine.setdefault(s['who'], []).append(s)
+    return groups, times, pcts, mine
+
+
+def _sweep_instance_steps(groups, times, pcts, spans, rate, only, in_step):
+    lower, upper, point, estimated, nopoint = {}, {}, {}, set(), set()
+    entries = list(spans.items())
+    by_first = sorted(range(len(entries)), key=lambda k: entries[k][1][0])
+    opened, live, expiry = 0, set(), []
+    for g in range(1, len(groups)):
+        move = pcts[g] - pcts[g - 1]
+        if not move:
+            continue
+        tp, tc = times[g - 1].timestamp(), times[g].timestamp()
+        while opened < len(by_first) and entries[by_first[opened]][1][0] <= tc:
+            k = by_first[opened]
+            heapq.heappush(expiry, (entries[k][1][1], k))
+            live.add(k)
+            opened += 1
+        while expiry and expiry[0][0] <= tp:
+            live.discard(heapq.heappop(expiry)[1])
+        active = [entries[k][0] for k in sorted(live)]
+        if not active or (only is not None and not (only & set(active))):
+            continue
+        for w in active:
+            upper[w] = upper.get(w, 0.0) + move
+        if len(active) == 1:
+            w = active[0]
+            lower[w] = lower.get(w, 0.0) + move
+            point[w] = point.get(w, 0.0) + move
+            continue
+        weights, missing = {}, False
+        for w in active:
+            money, lost, lost_tokens = in_step(w, tp, tc)
+            missing = missing or (lost > 0 and rate is None)
+            weights[w] = money + (rate or 0.0) * lost_tokens
+        total = sum(weights.values())
+        for w, weight in weights.items():
+            estimated.add(w)
+            if missing or total <= 0:
+                nopoint.add(w)
+            else:
+                point[w] = point.get(w, 0.0) + move * weight / total
+    return lower, upper, point, estimated, nopoint
+
+
+def _build_turn_share(turn, rs, key, times, pcts, requests, spans, starts, ends, lower, upper, point, estimated, nopoint):
+    lo, hi = requests[turn][0], requests[turn][1]
+    gi = bisect_left(times, lo)
+    a, b = spans[turn]
+    shared = bisect_right(starts, b) - bisect_left(ends, a) - 1
+    share = dict(window_key=key, observed=None, estimate=None, label='unknown', lower=None, upper=None)
+    if gi <= 0:
+        return share
+    low, high = lower.get(turn, 0.0), upper.get(turn, 0.0)
+    share['observed'] = dict(before=pcts[gi - 1], after=pcts[bisect_right(times, max(hi, rs[-1]['t'])) - 1], delta=low, shared_with=shared)
+    share.update(lower=low, upper=high)
+    first_ok, last_ok = rs[0].get('at', rs[0]['t']) == lo, rs[-1].get('at', rs[-1]['t']) == hi
+    if not last_ok:
+        if floor_pct(low) < 1:
+            share.update(observed=None, lower=None, upper=None)
+        else:
+            share.update(label='range', upper=None)
+    elif turn not in estimated:
+        if first_ok:
+            share['label'] = 'observed'
+        else:
+            share.update(estimate=low, label='estimate')
+    elif turn not in nopoint and high - low <= NARROW:
+        share.update(estimate=point.get(turn, 0.0), label='estimate')
+    else:
+        share['label'] = 'range'
+    return share
+
+
+def _instance_price_rate(rows, records, cost):
+    priced_cost = priced_tokens = 0.0
+    for i in {s['i'] for s in rows if s['i'] is not None}:
+        if not records[i].get('id_synthetic') and cost(i) is not None:
+            priced_cost += cost(i)
+            priced_tokens += _weight(records[i])
+    return priced_cost / priced_tokens if priced_cost > 0 and priced_tokens > 0 else None
+
+
 @_nogc
 def turn_shares(records, snapshots, table=None, cost_of=None, only=None):
     """{turn: {window minutes: share}} with turn = (harness, session, turn_id) and share = {window_key, observed: {before, after, delta,
@@ -633,53 +727,47 @@ def turn_shares(records, snapshots, table=None, cost_of=None, only=None):
     with `table`) lets a caller reuse costs; ambiguous (id_synthetic) requests weigh 0. `only` (a set of turn keys) skips the work for steps
     in which none of them is active."""
     price = cost_of or (lambda r: prompts._cost(r, table))
-    costs = {}
+    costs, stamps, session_index, ledger = {}, {}, {}, {}
 
     def cost(i):
         if i not in costs:
             r = records[i]
-            costs[i] = 0.0 if r.get('id_synthetic') else price(r)  # None: unpriced, which is not the same as free
+            costs[i] = 0.0 if r.get('id_synthetic') else price(r)
         return costs[i]
 
     requests = getattr(snapshots, 'requests', None)
-    if requests is None:  # plain snapshot lists carry only the requests that have a snapshot
+    if requests is None:
         requests = {}
         for s in sorted(snapshots, key=_by_time):
             x = requests.setdefault(s['who'], [s['t'], s['t'], []])
             x[1] = s['t']
             x[2].append((s['t'], s['i']))
     bearing = {s['who'] for s in snapshots}
-    here, kin = {}, {}  # who reports a series; who reports any window of an account's plan (the series' siblings, e.g. the 5-hour one)
+    here, kin = {}, {}
     for s in snapshots:
         here.setdefault(_series(s['key']), set()).add(s['who'])
         kin.setdefault((*s['key'][:2], s['key'][4]), set()).add(s['who'])
-    nowhere = [w for w in requests if w not in bearing]  # participants whose requests carry no snapshot at all
-    stamps = {}
 
-    def rspan(w):  # the first and last request of a participant as epoch seconds, converted once (TOKEN-189)
+    def rspan(w):
         if w not in stamps:
             stamps[w] = (requests[w][0].timestamp(), requests[w][1].timestamp())
         return stamps[w]
 
     def indexed(ws):
-        """(participants in their order, their indices by first request, those first requests, the widest span): finds the ones that meet a time range."""
         by_start = sorted(range(len(ws)), key=lambda k: rspan(ws[k])[0])
         return ws, by_start, [rspan(ws[k])[0] for k in by_start], max((rspan(w)[1] - rspan(w)[0] for w in ws), default=0.0)
 
     def overlapping(index, first, last):
-        """The indexed participants whose first-to-last request span meets [first, last], in their original order."""
         ws, by_start, starts, widest = index
-        found = [k for k in by_start[bisect_left(starts, first - widest):bisect_right(starts, last)] if rspan(ws[k])[1] >= first]
-        found.sort()
+        found = sorted(k for k in by_start[bisect_left(starts, first - widest):bisect_right(starts, last)] if rspan(ws[k])[1] >= first)
         return [ws[k] for k in found]
 
-    loose = {}  # harness -> the indexed participants whose requests carry no snapshot at all
-    for w in nowhere:
-        loose.setdefault(w[0], []).append(w)
+    loose = {}
+    for w in requests:
+        if w not in bearing:
+            loose.setdefault(w[0], []).append(w)
     loose = {harness: indexed(ws) for harness, ws in loose.items()}
-    session_index = {}
-    ledger = {}
-    sessions = {}  # (harness, session) -> the participants (turns) that ran in it
+    sessions = {}
     for who in requests:
         sessions.setdefault(who[:2], []).append(who)
 
@@ -691,7 +779,6 @@ def turn_shares(records, snapshots, table=None, cost_of=None, only=None):
         return overlapping(session_index[session], first, last)
 
     def books(who):
-        """A participant's requests by time with running totals: (times, priced cost so far, unpriced requests so far)."""
         if who not in ledger:
             items = sorted((t.timestamp(), i) for t, i in requests[who][2])
             money, missing, tokens = [0.0], [0], [0.0]
@@ -703,131 +790,39 @@ def turn_shares(records, snapshots, table=None, cost_of=None, only=None):
             ledger[who] = ([t for t, _ in items], money, missing, tokens)
         return ledger[who]
 
-    def in_step(who, tp, tc):  # (priced cost, unpriced requests, their token weight) of the participant's requests in (tp, tc]
+    def in_step(who, tp, tc):
         times, money, missing, tokens = books(who)
         lo, hi = bisect_right(times, tp), bisect_right(times, tc)
         return money[hi] - money[lo], missing[hi] - missing[lo], tokens[hi] - tokens[lo]
 
-    per_turn = {}  # (turn, series) -> {key: result}
-    reporters = {}  # counter series -> sessions that reported it in this or an earlier instance
+    per_turn, reporters = {}, {}
     for key, rows in _instances(snapshots).items():
-        groups, times, pcts = [], [], []  # pcts: the highest value seen: a lower reading is a stale one
-        for s in rows:
-            if times and s['t'] == times[-1]:
-                groups[-1].append(s)
-                pcts[-1] = max(pcts[-1], s['used_percent'])
-            else:
-                groups.append([s])
-                times.append(s['t'])
-                pcts.append(max(s['used_percent'], pcts[-1]) if pcts else s['used_percent'])
-        mine = {}
-        for s in rows:
-            mine.setdefault(s['who'], []).append(s)
-        spans = {w: rspan(w) for w in mine}
-        for w, rs in mine.items():  # a reading follows its request: the participant is active until its last reading (request times stay as they are)
-            spans[w] = (spans[w][0], max(spans[w][1], rs[-1]['t'].timestamp()))
+        groups, times, pcts, mine = _group_instance_rows(rows)
+        spans = {w: (rspan(w)[0], max(rspan(w)[1], rs[-1]['t'].timestamp())) for w, rs in mine.items()}
         first, last = rows[0]['t'].timestamp(), rows[-1]['t'].timestamp()
-        # competitors that do not report this window but may draw on its counter: turns that only report a sibling window of the same account
-        # and plan (a 5-hour-only turn in the weekly window), and requests that report no window at all
         series = _series(key)
         known = reporters.setdefault((*series, key[5]), set())
         known.update(s['root'] for s in rows)
-        # and any turn of a session that reported this counter in this or an earlier instance, whether or not it has a reading in this instance
-        # (readings lost after a reset leave the turn running without them)
-        for w in [*(kin.get((*key[:2], key[4]), ()) - here.get(series, set())), *(overlapping(loose[key[0]], first, last) if key[0] in loose else ()),
-                  *(x for session in known for x in session_overlapping(session, first, last))]:
-            if w in spans:
-                continue
-            lo, hi = rspan(w)
-            if hi >= first and lo <= last:
-                spans[w] = (lo, hi)
-        # An unpriced request weighs its tokens at the instance's average list price per token of its priced requests (none priced: no rate).
-        priced_cost = priced_tokens = 0.0
-        for i in {s['i'] for s in rows if s['i'] is not None}:
-            if not records[i].get('id_synthetic') and cost(i) is not None:
-                priced_cost += cost(i)
-                priced_tokens += _weight(records[i])
-        rate = priced_cost / priced_tokens if priced_cost > 0 and priced_tokens > 0 else None
-        lower, upper, point, estimated, nopoint = {}, {}, {}, set(), set()  # per participant: sole-step movement, all active-step movement, cost-split movement
-        # The participants active in a step (first request at or before its end, last request after its start), in the order of `spans`. Steps
-        # move forward in time, so one sweep keeps the open set instead of testing every participant in every step.
-        entries = list(spans.items())
-        by_first = sorted(range(len(entries)), key=lambda k: entries[k][1][0])
-        opened, live, expiry = 0, set(), []
-        for g in range(1, len(groups)):
-            move = pcts[g] - pcts[g - 1]
-            if not move:
-                continue
-            tp, tc = times[g - 1].timestamp(), times[g].timestamp()
-            while opened < len(by_first) and entries[by_first[opened]][1][0] <= tc:
-                k = by_first[opened]
-                heapq.heappush(expiry, (entries[k][1][1], k))
-                live.add(k)
-                opened += 1
-            while expiry and expiry[0][0] <= tp:
-                live.discard(heapq.heappop(expiry)[1])
-            active = [entries[k][0] for k in sorted(live)]
-            if not active:
-                continue
-            if only is not None and not (only & set(active)):
-                continue
-            for w in active:
-                upper[w] = upper.get(w, 0.0) + move  # the most any participant active in the step can have had of it: all of it
-            if len(active) == 1:
-                w = active[0]
-                lower[w] = lower.get(w, 0.0) + move  # the least: what moved while it was the only one active
-                point[w] = point.get(w, 0.0) + move
-                continue
-            # A shared step: the bounds need no prices. The point (a split by what each participant's own requests in the step cost) is only
-            # as good as the prices: an unpriced request is weighed by its tokens at the instance's average price, or not at all.
-            weights, missing = {}, False
-            for w in active:
-                money, lost, lost_tokens = in_step(w, tp, tc)
-                missing = missing or (lost > 0 and rate is None)
-                weights[w] = money + (rate or 0.0) * lost_tokens
-            total = sum(weights.values())
-            for w, weight in weights.items():
-                estimated.add(w)
-                if missing or total <= 0:
-                    nopoint.add(w)
-                else:
-                    point[w] = point.get(w, 0.0) + move * weight / total
+        competitors = [*(kin.get((*key[:2], key[4]), ()) - here.get(series, set())),
+                       *(overlapping(loose[key[0]], first, last) if key[0] in loose else ()),
+                       *(x for session in known for x in session_overlapping(session, first, last))]
+        for w in competitors:
+            if w not in spans:
+                lo, hi = rspan(w)
+                if hi >= first and lo <= last:
+                    spans[w] = (lo, hi)
+        rate = _instance_price_rate(rows, records, cost)
+        lower, upper, point, estimated, nopoint = _sweep_instance_steps(groups, times, pcts, spans, rate, only, in_step)
         starts = sorted(lo for lo, _ in spans.values())
         ends = sorted(hi for _, hi in spans.values())
         for turn, rs in mine.items():
             if turn[2] is None or (only is not None and turn not in only):
                 continue
-            lo, hi = requests[turn][0], requests[turn][1]
-            gi = bisect_left(times, lo)
-            a, b = spans[turn]
-            shared = bisect_right(starts, b) - bisect_left(ends, a) - 1
-            share = dict(window_key=key, observed=None, estimate=None, label='unknown', lower=None, upper=None)
-            if gi > 0:
-                low, high = lower.get(turn, 0.0), upper.get(turn, 0.0)
-                share['observed'] = dict(before=pcts[gi - 1], after=pcts[bisect_right(times, max(hi, rs[-1]['t'])) - 1], delta=low, shared_with=shared)
-                share.update(lower=low, upper=high)
-                # both the first and the last request carry a snapshot of the window (a Claude reading follows its request: `at` is that request's time)
-                first_ok, last_ok = rs[0].get('at', rs[0]['t']) == lo, rs[-1].get('at', rs[-1]['t']) == hi
-                if not last_ok:
-                    # a request after the last reading may have moved the counter further, so no upper bound is known: only "at least the lower"
-                    if floor_pct(low) < 1:
-                        share.update(observed=None, lower=None, upper=None)  # and a lower bound that floors to nothing is no information: unknown
-                    else:
-                        share.update(label='range', upper=None)
-                elif turn not in estimated:
-                    if first_ok:
-                        share['label'] = 'observed'
-                    else:
-                        share.update(estimate=low, label='estimate')  # alone in every step, but a request without a reading may hide movement
-                elif turn not in nopoint and high - low <= NARROW:
-                    share.update(estimate=point.get(turn, 0.0), label='estimate')
-                else:
-                    share['label'] = 'range'
-            per_turn.setdefault(turn, {}).setdefault(_series(key), {})[key] = share
+            share = _build_turn_share(turn, rs, key, times, pcts, requests, spans, starts, ends, lower, upper, point, estimated, nopoint)
+            per_turn.setdefault(turn, {}).setdefault(series, {})[key] = share
     result = {}
     for turn, series in per_turn.items():
         for group in series.values():
-            # a turn that ended in a later instance of the window than it started in crossed a reset: unknown
             share = max(group.values(), key=lambda x: x['window_key'][6])
             if len(group) > 1:
                 share = dict(window_key=share['window_key'], observed=None, estimate=None, label='unknown', lower=None, upper=None)
@@ -944,6 +939,14 @@ def _bounded(item, name):
     return f"{bare(item['label'], item.get('delta_percent'), lo, up)} of {name}{_shared_note(item.get('shared_with'))}"
 
 
+def _calibrated_line(item, name, prefix, note):
+    v = item.get('exact_percent', item['delta_percent'])
+    if item.get('lower_bound'):
+        floor = int(v)
+        return f"≥{floor}% of {prefix} {name} ({note})" if floor >= 1 else f"share of {prefix} {name}: unknown (some requests are unpriced, incomplete or ambiguous; {note})"
+    return f"{_percent('calibrated', v)} of {prefix} {name} ({note})"
+
+
 def line(item, harness):
     """For `top`, from the `quota_share` JSON of a turn (as_json): '~3% of weekly Codex limit', '≈2% of weekly Codex limit (estimate)',
     '< 1% of ...', or 'share of ...: n/a'."""
@@ -955,22 +958,10 @@ def line(item, harness):
         return _bounded(item, name)
     if item['label'] not in ('observed', 'estimate', 'calibrated', 'auto-calibrated') or item['delta_percent'] is None:
         return f'share of {name}: n/a'
-    if item['label'] == 'auto-calibrated':  # from budgets tokenatlas derived itself (budget.py, #116), never an observation
-        if item.get('unfit'):  # more than a whole window: the estimate does not fit this turn
-            return 'share unknown: the automatic estimate does not fit this turn'
-        note = 'estimated from ' + auto_evidence(item['calibration'])
-        v = item.get('exact_percent', item['delta_percent'])
-        if item.get('lower_bound'):
-            floor = int(v)
-            return f"≥{floor}% of the {name} ({note})" if floor >= 1 else f"share of the {name}: unknown (some requests are unpriced, incomplete or ambiguous; {note})"
-        return f"{_percent('calibrated', v)} of the {name} ({note})"
-    if item['label'] == 'calibrated':  # from the user's own calibration (budget.py), never an observation
-        note = f"your calibration, {item['calibration']['date']}"
-        v = item.get('exact_percent', item['delta_percent'])  # full precision until flooring or rounding
-        if item.get('lower_bound'):  # unpriced, incomplete or ambiguous requests are left out: only a floor, and never '< 1%'
-            floor = int(v)
-            return f"≥{floor}% of your {name} ({note})" if floor >= 1 else f"share of your {name}: unknown (some requests are unpriced, incomplete or ambiguous; {note})"
-        return f"{_percent('calibrated', v)} of your {name} ({note})"
+    if item['label'] == 'auto-calibrated':
+        return _calibrated_line(item, name, 'the', 'estimated from ' + auto_evidence(item['calibration']))
+    if item['label'] == 'calibrated':
+        return _calibrated_line(item, name, 'your', f"your calibration, {item['calibration']['date']}")
     return f"{_percent(item['label'], item['delta_percent'])} of {name}" + (' (estimate)' if item['label'] == 'estimate' else '')
 
 

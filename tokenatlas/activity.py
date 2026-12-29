@@ -6,7 +6,8 @@ numeric counts and allowlisted tool/plugin/skill identifiers survive.
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
+from typing import Any
 
 from tokenatlas import insights, prompt_store, prompts, provenance, turn_context
 from tokenatlas.terminal import terminal_safe
@@ -14,11 +15,11 @@ from tokenatlas.terminal import terminal_safe
 KINDS = ('fresh_input', 'cache_write', 'cache_read', 'output')
 
 
-def _t(value):
+def _t(value: object) -> datetime:
     return datetime.fromisoformat(value.replace('Z', '+00:00')) if isinstance(value, str) else value
 
 
-def _tz_name(tz):
+def _tz_name(tz: tzinfo | None) -> str:
     if tz is None:
         return datetime.now().astimezone().tzname() or 'local'
     key = getattr(tz, 'key', None)
@@ -29,7 +30,7 @@ def _tz_name(tz):
     return str(tz)
 
 
-def _bucket(ts, by, tz):
+def _bucket(ts: object, by: str, tz: tzinfo | None) -> str:
     """Local calendar day, or the Monday of the local ISO week, as an ISO date."""
     dt = _t(ts)
     local_dt = dt.astimezone(tz) if tz is not None else dt.astimezone()
@@ -37,7 +38,7 @@ def _bucket(ts, by, tz):
     return (d - timedelta(days=d.weekday()) if by == 'week' else d).isoformat()
 
 
-def _safe_map(mapping):
+def _safe_map(mapping: object) -> dict[str, int]:
     if not isinstance(mapping, dict):
         return {}
     out = {}
@@ -47,7 +48,7 @@ def _safe_map(mapping):
     return out
 
 
-def _add_entity(store, counts, harness, tokens, cost, cost_complete):
+def _add_entity(store: dict[str, Any], counts: dict[str, int], harness: str, tokens: int, cost: float | None, cost_complete: bool) -> None:
     """Attribute a turn's tokens and list-price cost proportionally across observed calls within one category."""
     total_calls = sum(counts.values())
     if total_calls <= 0:
@@ -75,7 +76,7 @@ def _add_entity(store, counts, harness, tokens, cost, cost_complete):
             e['cost_complete'] = False
 
 
-def _finalize_entities(store):
+def _finalize_entities(store: dict[str, Any]) -> list[dict[str, Any]]:
     rows = []
     for e in store.values():
         rows.append({
@@ -91,52 +92,23 @@ def _finalize_entities(store):
     return rows
 
 
-def build_activity(
-    records,
-    assigned,
-    table,
-    *,
-    local=frozenset(),
-    universe=None,
-    by='day',
-    tz=None,
-    max_turns=200,
-    memo=None,
-):
-    """Aggregate tool, plugin/MCP, skill, and observed edit LOC activity across sampled local turns.
+def _is_int(v: object) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
 
-    Returns only numeric counts and sanitized tool/plugin/skill names — never prompt text, source code, or paths.
-    """
-    if by not in ('day', 'week'):
-        raise ValueError("by must be 'day' or 'week'")
-    if isinstance(max_turns, bool) or not isinstance(max_turns, int) or max_turns < 0:
-        raise ValueError('max_turns must be a non-negative integer')
 
-    local_set = local if isinstance(local, frozenset) else frozenset(local or ())
-    assigned = prompts.assign_prompts(records) if assigned is None else assigned
-    memo = {} if memo is None else memo
-    cost_of = insights.memo_cost(table, memo)
-
+def _collect_activity_turns(records: list[dict[str, Any]], assigned: Any, cost_of: Any) -> dict[Any, dict[str, Any]]:
     turns = {}
     for r, a in zip(records, assigned):
         if r.get('id_synthetic') or not a or not a[2]:
             continue
         key = (a[0], a[1], a[2])
         t = turns.get(key)
+        dt = _t(r['ts'])
         if t is None:
             t = {
-                'harness': a[0],
-                'session': a[1],
-                'turn_id': a[2],
-                'tokens': 0,
-                'cost': 0.0,
-                'priced': 0,
-                'unpriced': 0,
-                'incomplete': 0,
-                'first_ts': r['ts'],
-                'last_ts': r['ts'],
-                'first_dt': _t(r['ts']),
-                'last_dt': _t(r['ts']),
+                'harness': a[0], 'session': a[1], 'turn_id': a[2],
+                'tokens': 0, 'cost': 0.0, 'priced': 0, 'unpriced': 0, 'incomplete': 0,
+                'first_ts': r['ts'], 'last_ts': r['ts'], 'first_dt': dt, 'last_dt': dt,
             }
             turns[key] = t
         toks = r.get('tokens') or {}
@@ -149,14 +121,14 @@ def build_activity(
             t['priced'] += 1
         if r.get('complete') is False:
             t['incomplete'] += 1
-        dt = _t(r['ts'])
         if dt < t['first_dt']:
-            t['first_dt'] = dt
-            t['first_ts'] = r['ts']
+            t['first_dt'], t['first_ts'] = dt, r['ts']
         if dt > t['last_dt']:
-            t['last_dt'] = dt
-            t['last_ts'] = r['ts']
+            t['last_dt'], t['last_ts'] = dt, r['ts']
+    return turns
 
+
+def _activity_sources_by_turn(records: list[dict[str, Any]], assigned: Any, universe: Any, local_set: frozenset[str], memo: dict[Any, Any]) -> dict[Any, set[str]]:
     src_key = ('activity_sources', local_set)
     if src_key not in memo:
         src_map = {}
@@ -169,172 +141,67 @@ def build_activity(
                 if srcs:
                     src_map.setdefault((a[0], a[1], a[2]), set()).update(srcs)
         memo[src_key] = src_map
-    sources_by_turn = memo[src_key]
+    return memo[src_key]
 
-    turns_total = len(turns)
-    chosen = sorted(turns.items(), key=lambda kv: (-kv[1]['tokens'], kv[1]['first_dt'], kv[0]))[:max_turns]
-    turns_sampled = len(chosen)
 
-    # Group reads by (harness, session) so turn_context.reading_once() reuses each parsed transcript in memory.
-    read_order = sorted(chosen, key=lambda kv: (kv[0][0], kv[0][1], kv[1]['first_dt']))
+def _extract_edit_loc(ctx: dict[str, Any]) -> tuple[int, int, int, int, bool]:
+    act = ctx.get('activity') if isinstance(ctx.get('activity'), dict) else {}
+    t_edits = act['edits'] if _is_int(act.get('edits')) else 0
+    raw_failed = ctx.get('failed_edits')
+    t_failed = raw_failed if _is_int(raw_failed) and raw_failed > 0 else 0
+    t_effective_edits = max(0, t_edits - t_failed)
+    has_lines = _is_int(act.get('lines_added')) and _is_int(act.get('lines_removed'))
+    t_added = act['lines_added'] if has_lines else 0
+    t_removed = act['lines_removed'] if has_lines else 0
+    raw_ewl = ctx.get('edits_with_lines')
+    t_ewl = min(raw_ewl, t_effective_edits) if _is_int(raw_ewl) and raw_ewl >= 0 else (t_effective_edits if has_lines else 0)
+    return t_edits, t_ewl, t_added, t_removed, t_effective_edits > t_ewl
 
-    turns_read = 0
-    unreadable_turns = 0
-    total_tool_calls = 0
-    total_plugin_calls = 0
-    total_skill_calls = 0
-    total_added = 0
-    total_removed = 0
-    total_edits = 0
-    total_edits_with_lines = 0
-    any_lines_partial = False
-    attributed_tokens = 0
-    attributed_cost = 0.0
-    priced_turns = 0
-    edit_tokens = 0
-    edit_cost = 0.0
-    edit_priced_turns = 0
-    all_cost_complete = True
 
-    tools_store = {}
-    plugins_store = {}
-    skills_store = {}
-    harness_loc = {}
-    buckets_store = {}
+def _accumulate_harness_loc(harness_loc: dict[str, Any], harness: str, added: int, removed: int, edits: int, partial: bool, tokens: int, cost: float | None) -> None:
+    h = harness_loc.setdefault(harness, {
+        'harness': harness, 'lines_added': 0, 'lines_removed': 0, 'edits': 0,
+        'lines_partial': False, 'tokens': 0, 'cost': 0.0, 'priced': 0,
+        'edit_tokens': 0, 'edit_cost': 0.0, 'edit_priced': 0,
+    })
+    h['lines_added'] += added
+    h['lines_removed'] += removed
+    h['edits'] += edits
+    h['lines_partial'] = h['lines_partial'] or partial
+    h['tokens'] += tokens
+    if cost is not None:
+        h['cost'] += cost
+        h['priced'] += 1
+    if (added + removed) > 0:
+        h['edit_tokens'] += tokens
+        if cost is not None:
+            h['edit_cost'] += cost
+            h['edit_priced'] += 1
 
-    with turn_context.reading_once():
-        for key, t in read_order:
-            sources = sources_by_turn.get(key)
-            if not sources:
-                unreadable_turns += 1
-                continue
-            if key not in memo:
-                memo[key] = turn_context.turn_context(
-                    t['harness'], sorted(sources), t['session'], t['turn_id'], t['first_ts'], t['last_ts']
-                )
-            ctx = memo[key]
-            if prompt_store._blank(ctx):
-                unreadable_turns += 1
-                continue
 
-            turns_read += 1
-            t_tokens = t['tokens']
-            t_cost = t['cost'] if t['priced'] > 0 else None
-            t_complete = t['unpriced'] == 0 and t['incomplete'] == 0 and t['priced'] > 0
+def _accumulate_bucket(buckets_store: dict[str, Any], bkey: str, n_tools: int, n_plugins: int, n_skills: int, t_plugins: dict[str, int], t_skills: dict[str, int], added: int, removed: int, edits: int, tokens: int, cost: float | None) -> None:
+    b = buckets_store.setdefault(bkey, {
+        'bucket': bkey, 'tool_calls': 0, 'plugin_calls': 0, 'skill_calls': 0,
+        'plugins': {}, 'skills': {}, 'lines_added': 0, 'lines_removed': 0,
+        'edits': 0, 'tokens': 0, 'cost': 0.0, 'priced': 0,
+    })
+    b['tool_calls'] += n_tools
+    b['plugin_calls'] += n_plugins
+    b['skill_calls'] += n_skills
+    for pname, pcnt in t_plugins.items():
+        b['plugins'][pname] = b['plugins'].get(pname, 0) + pcnt
+    for sname, scnt in t_skills.items():
+        b['skills'][sname] = b['skills'].get(sname, 0) + scnt
+    b['lines_added'] += added
+    b['lines_removed'] += removed
+    b['edits'] += edits
+    b['tokens'] += tokens
+    if cost is not None:
+        b['cost'] += cost
+        b['priced'] += 1
 
-            attributed_tokens += t_tokens
-            if t_cost is not None:
-                attributed_cost += t_cost
-                priced_turns += 1
-            if not t_complete:
-                all_cost_complete = False
 
-            t_tools = _safe_map(ctx.get('tool_counts'))
-            t_plugins = _safe_map(ctx.get('plugins'))
-            t_skills = _safe_map(ctx.get('skills'))
-            n_tools = sum(t_tools.values())
-            n_plugins = sum(t_plugins.values())
-            n_skills = sum(t_skills.values())
-
-            total_tool_calls += n_tools
-            total_plugin_calls += n_plugins
-            total_skill_calls += n_skills
-
-            _add_entity(tools_store, t_tools, t['harness'], t_tokens, t_cost, t_complete)
-            _add_entity(plugins_store, t_plugins, t['harness'], t_tokens, t_cost, t_complete)
-            _add_entity(skills_store, t_skills, t['harness'], t_tokens, t_cost, t_complete)
-
-            act = ctx.get('activity') if isinstance(ctx.get('activity'), dict) else {}
-            t_edits = act['edits'] if isinstance(act.get('edits'), int) and not isinstance(act.get('edits'), bool) else 0
-            raw_failed = ctx.get('failed_edits')
-            t_failed = raw_failed if isinstance(raw_failed, int) and not isinstance(raw_failed, bool) and raw_failed > 0 else 0
-            t_effective_edits = max(0, t_edits - t_failed)
-            has_lines = (isinstance(act.get('lines_added'), int) and not isinstance(act.get('lines_added'), bool)
-                         and isinstance(act.get('lines_removed'), int) and not isinstance(act.get('lines_removed'), bool))
-            t_added = act['lines_added'] if has_lines else 0
-            t_removed = act['lines_removed'] if has_lines else 0
-            raw_ewl = ctx.get('edits_with_lines')
-            if isinstance(raw_ewl, int) and not isinstance(raw_ewl, bool) and raw_ewl >= 0:
-                t_ewl = min(raw_ewl, t_effective_edits)
-            else:
-                t_ewl = t_effective_edits if has_lines else 0
-            t_partial = t_effective_edits > t_ewl
-
-            total_edits += t_edits
-            total_edits_with_lines += t_ewl
-            total_added += t_added
-            total_removed += t_removed
-            any_lines_partial = any_lines_partial or t_partial
-
-            t_has_loc = (t_added + t_removed) > 0
-            if t_has_loc:
-                edit_tokens += t_tokens
-                if t_cost is not None:
-                    edit_cost += t_cost
-                    edit_priced_turns += 1
-
-            h = harness_loc.setdefault(t['harness'], {
-                'harness': t['harness'],
-                'lines_added': 0,
-                'lines_removed': 0,
-                'edits': 0,
-                'lines_partial': False,
-                'tokens': 0,
-                'cost': 0.0,
-                'priced': 0,
-                'edit_tokens': 0,
-                'edit_cost': 0.0,
-                'edit_priced': 0,
-            })
-            h['lines_added'] += t_added
-            h['lines_removed'] += t_removed
-            h['edits'] += t_edits
-            h['lines_partial'] = h['lines_partial'] or t_partial
-            h['tokens'] += t_tokens
-            if t_cost is not None:
-                h['cost'] += t_cost
-                h['priced'] += 1
-            if t_has_loc:
-                h['edit_tokens'] += t_tokens
-                if t_cost is not None:
-                    h['edit_cost'] += t_cost
-                    h['edit_priced'] += 1
-
-            bkey = _bucket(t['first_ts'], by, tz)
-            b = buckets_store.setdefault(bkey, {
-                'bucket': bkey,
-                'tool_calls': 0,
-                'plugin_calls': 0,
-                'skill_calls': 0,
-                'plugins': {},
-                'skills': {},
-                'lines_added': 0,
-                'lines_removed': 0,
-                'edits': 0,
-                'tokens': 0,
-                'cost': 0.0,
-                'priced': 0,
-            })
-            b['tool_calls'] += n_tools
-            b['plugin_calls'] += n_plugins
-            b['skill_calls'] += n_skills
-            for pname, pcnt in t_plugins.items():
-                b['plugins'][pname] = b['plugins'].get(pname, 0) + pcnt
-            for sname, scnt in t_skills.items():
-                b['skills'][sname] = b['skills'].get(sname, 0) + scnt
-            b['lines_added'] += t_added
-            b['lines_removed'] += t_removed
-            b['edits'] += t_edits
-            b['tokens'] += t_tokens
-            if t_cost is not None:
-                b['cost'] += t_cost
-                b['priced'] += 1
-
-    total_loc = total_added + total_removed
-    final_cost = attributed_cost if priced_turns > 0 else None
-    final_edit_cost = edit_cost if edit_priced_turns > 0 else None
-    cost_complete = all_cost_complete and turns_read > 0 and priced_turns == turns_read
-
+def _finalize_loc_rows(harness_loc: dict[str, Any]) -> list[dict[str, Any]]:
     loc_rows = []
     for h in harness_loc.values():
         h_loc = h['lines_added'] + h['lines_removed']
@@ -342,36 +209,35 @@ def build_activity(
         h_edit_cost = h['edit_cost'] if h['edit_priced'] > 0 else None
         loc_rows.append({
             'harness': h['harness'],
-            'lines_added': h['lines_added'],
-            'lines_removed': h['lines_removed'],
+            'lines_added': h['lines_added'], 'lines_removed': h['lines_removed'],
             'net_lines': h['lines_added'] - h['lines_removed'],
-            'edits': h['edits'],
-            'lines_partial': h['lines_partial'],
-            'tokens': h['tokens'],
-            'cost': h_cost,
+            'edits': h['edits'], 'lines_partial': h['lines_partial'],
+            'tokens': h['tokens'], 'cost': h_cost,
             'tokens_per_loc': (h['edit_tokens'] / h_loc) if h_loc > 0 else None,
             'cost_per_loc': (h_edit_cost / h_loc) if (h_loc > 0 and h_edit_cost is not None) else None,
         })
     loc_rows.sort(key=lambda r: (-(r['lines_added'] + r['lines_removed']), -r['tokens'], r['harness']))
+    return loc_rows
 
-    bucket_rows = []
+
+def _finalize_bucket_rows(buckets_store: dict[str, Any]) -> list[dict[str, Any]]:
+    rows = []
     for bkey in sorted(buckets_store):
         b = buckets_store[bkey]
-        bucket_rows.append({
-            'bucket': b['bucket'],
-            'tool_calls': b['tool_calls'],
-            'plugin_calls': b['plugin_calls'],
-            'skill_calls': b['skill_calls'],
+        rows.append({
+            'bucket': b['bucket'], 'tool_calls': b['tool_calls'],
+            'plugin_calls': b['plugin_calls'], 'skill_calls': b['skill_calls'],
             'plugins': dict(sorted(b['plugins'].items(), key=lambda kv: (-kv[1], kv[0]))),
             'skills': dict(sorted(b['skills'].items(), key=lambda kv: (-kv[1], kv[0]))),
-            'lines_added': b['lines_added'],
-            'lines_removed': b['lines_removed'],
+            'lines_added': b['lines_added'], 'lines_removed': b['lines_removed'],
             'net_lines': b['lines_added'] - b['lines_removed'],
-            'edits': b['edits'],
-            'tokens': b['tokens'],
+            'edits': b['edits'], 'tokens': b['tokens'],
             'cost': b['cost'] if b['priced'] > 0 else None,
         })
+    return rows
 
+
+def _activity_notes(turns_sampled: int, turns_total: int, unreadable_turns: int, any_lines_partial: bool, turns_read: int, cost_complete: bool) -> list[str]:
     notes = [
         'Line counts reflect text written or replaced in observed edit/patch tool calls (not a git diff); shell-based edits are not counted.',
         'Tokens/LOC and $/LOC divide tokens and list-price cost of turns with observed edit lines by total changed lines (added + removed).',
@@ -385,42 +251,131 @@ def build_activity(
         notes.append('Some edit tool calls did not expose line payloads, so line counts are a lower bound.')
     if turns_read > 0 and not cost_complete:
         notes.append('Costs are API list-price lower bounds where some requests lack a price or final counters.')
+    return notes
 
+
+def _process_activity_turn(t: dict[str, Any], ctx: dict[str, Any], state: dict[str, Any], by: str, tz: tzinfo | None) -> None:
+    state['turns_read'] += 1
+    t_tokens = t['tokens']
+    t_cost = t['cost'] if t['priced'] > 0 else None
+    t_complete = t['unpriced'] == 0 and t['incomplete'] == 0 and t['priced'] > 0
+    state['attributed_tokens'] += t_tokens
+    if t_cost is not None:
+        state['attributed_cost'] += t_cost
+        state['priced_turns'] += 1
+    if not t_complete:
+        state['all_cost_complete'] = False
+    t_tools, t_plugins, t_skills = _safe_map(ctx.get('tool_counts')), _safe_map(ctx.get('plugins')), _safe_map(ctx.get('skills'))
+    n_tools, n_plugins, n_skills = sum(t_tools.values()), sum(t_plugins.values()), sum(t_skills.values())
+    state['total_tool_calls'] += n_tools
+    state['total_plugin_calls'] += n_plugins
+    state['total_skill_calls'] += n_skills
+    _add_entity(state['tools'], t_tools, t['harness'], t_tokens, t_cost, t_complete)
+    _add_entity(state['plugins'], t_plugins, t['harness'], t_tokens, t_cost, t_complete)
+    _add_entity(state['skills'], t_skills, t['harness'], t_tokens, t_cost, t_complete)
+    t_edits, t_ewl, t_added, t_removed, t_partial = _extract_edit_loc(ctx)
+    state['total_edits'] += t_edits
+    state['total_edits_with_lines'] += t_ewl
+    state['total_added'] += t_added
+    state['total_removed'] += t_removed
+    state['any_lines_partial'] = state['any_lines_partial'] or t_partial
+    if (t_added + t_removed) > 0:
+        state['edit_tokens'] += t_tokens
+        if t_cost is not None:
+            state['edit_cost'] += t_cost
+            state['edit_priced_turns'] += 1
+    _accumulate_harness_loc(state['harness_loc'], t['harness'], t_added, t_removed, t_edits, t_partial, t_tokens, t_cost)
+    _accumulate_bucket(state['buckets'], _bucket(t['first_ts'], by, tz), n_tools, n_plugins, n_skills, t_plugins, t_skills, t_added, t_removed, t_edits, t_tokens, t_cost)
+
+
+def _finalize_activity_totals(state: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    total_loc = state['total_added'] + state['total_removed']
+    final_cost = state['attributed_cost'] if state['priced_turns'] > 0 else None
+    final_edit_cost = state['edit_cost'] if state['edit_priced_turns'] > 0 else None
+    cost_complete = state['all_cost_complete'] and state['turns_read'] > 0 and state['priced_turns'] == state['turns_read']
+    totals = {
+        'tool_calls': state['total_tool_calls'], 'plugin_calls': state['total_plugin_calls'],
+        'skill_calls': state['total_skill_calls'], 'lines_added': state['total_added'],
+        'lines_removed': state['total_removed'], 'net_lines': state['total_added'] - state['total_removed'],
+        'edits': state['total_edits'], 'edits_with_lines': state['total_edits_with_lines'],
+        'lines_partial': state['any_lines_partial'], 'attributed_tokens': state['attributed_tokens'],
+        'attributed_cost': final_cost, 'cost_complete': cost_complete,
+        'tokens_per_loc': (state['edit_tokens'] / total_loc) if total_loc > 0 else None,
+        'cost_per_loc': (final_edit_cost / total_loc) if (total_loc > 0 and final_edit_cost is not None) else None,
+    }
+    return totals, cost_complete
+
+
+def _scan_activity_turns(read_order: list[Any], sources_by_turn: dict[Any, set[str]], memo: dict[Any, Any], state: dict[str, Any], by: str, tz: tzinfo | None) -> None:
+    with turn_context.reading_once():
+        for key, t in read_order:
+            sources = sources_by_turn.get(key)
+            if not sources:
+                state['unreadable_turns'] += 1
+                continue
+            if key not in memo:
+                memo[key] = turn_context.turn_context(
+                    t['harness'], sorted(sources), t['session'], t['turn_id'], t['first_ts'], t['last_ts']
+                )
+            ctx = memo[key]
+            if prompt_store._blank(ctx):
+                state['unreadable_turns'] += 1
+                continue
+            _process_activity_turn(t, ctx, state, by, tz)
+
+
+def build_activity(
+    records: list[dict[str, Any]],
+    assigned: Any,
+    table: dict[str, Any],
+    *,
+    local: Any = frozenset(),
+    universe: Any = None,
+    by: str = 'day',
+    tz: tzinfo | None = None,
+    max_turns: int = 200,
+    memo: dict[Any, Any] | None = None,
+) -> dict[str, Any]:
+    """Aggregate tool, plugin/MCP, skill, and observed edit LOC activity across sampled local turns.
+
+    Returns only numeric counts and sanitized tool/plugin/skill names — never prompt text, source code, or paths.
+    """
+    if by not in ('day', 'week'):
+        raise ValueError("by must be 'day' or 'week'")
+    if not _is_int(max_turns) or max_turns < 0:
+        raise ValueError('max_turns must be a non-negative integer')
+    local_set = local if isinstance(local, frozenset) else frozenset(local or ())
+    assigned = prompts.assign_prompts(records) if assigned is None else assigned
+    memo = {} if memo is None else memo
+    turns = _collect_activity_turns(records, assigned, insights.memo_cost(table, memo))
+    sources_by_turn = _activity_sources_by_turn(records, assigned, universe, local_set, memo)
+    turns_total = len(turns)
+    chosen = sorted(turns.items(), key=lambda kv: (-kv[1]['tokens'], kv[1]['first_dt'], kv[0]))[:max_turns]
+    turns_sampled = len(chosen)
+    read_order = sorted(chosen, key=lambda kv: (kv[0][0], kv[0][1], kv[1]['first_dt']))
+    state = {
+        'turns_read': 0, 'unreadable_turns': 0, 'total_tool_calls': 0, 'total_plugin_calls': 0,
+        'total_skill_calls': 0, 'total_added': 0, 'total_removed': 0, 'total_edits': 0,
+        'total_edits_with_lines': 0, 'any_lines_partial': False, 'attributed_tokens': 0,
+        'attributed_cost': 0.0, 'priced_turns': 0, 'edit_tokens': 0, 'edit_cost': 0.0,
+        'edit_priced_turns': 0, 'all_cost_complete': True,
+        'tools': {}, 'plugins': {}, 'skills': {}, 'harness_loc': {}, 'buckets': {},
+    }
+    _scan_activity_turns(read_order, sources_by_turn, memo, state, by, tz)
+    totals, cost_complete = _finalize_activity_totals(state)
     return {
-        'by': by,
-        'timezone': _tz_name(tz),
-        'coverage': {
-            'turns_read': turns_read,
-            'turns_sampled': turns_sampled,
-            'turns_total': turns_total,
-            'unreadable_turns': unreadable_turns,
-        },
-        'totals': {
-            'tool_calls': total_tool_calls,
-            'plugin_calls': total_plugin_calls,
-            'skill_calls': total_skill_calls,
-            'lines_added': total_added,
-            'lines_removed': total_removed,
-            'net_lines': total_added - total_removed,
-            'edits': total_edits,
-            'edits_with_lines': total_edits_with_lines,
-            'lines_partial': any_lines_partial,
-            'attributed_tokens': attributed_tokens,
-            'attributed_cost': final_cost,
-            'cost_complete': cost_complete,
-            'tokens_per_loc': (edit_tokens / total_loc) if total_loc > 0 else None,
-            'cost_per_loc': (final_edit_cost / total_loc) if (total_loc > 0 and final_edit_cost is not None) else None,
-        },
-        'tools': _finalize_entities(tools_store),
-        'plugins': _finalize_entities(plugins_store),
-        'skills': _finalize_entities(skills_store),
-        'loc_by_harness': loc_rows,
-        'buckets': bucket_rows,
-        'notes': notes,
+        'by': by, 'timezone': _tz_name(tz),
+        'coverage': {'turns_read': state['turns_read'], 'turns_sampled': turns_sampled,
+                     'turns_total': turns_total, 'unreadable_turns': state['unreadable_turns']},
+        'totals': totals,
+        'tools': _finalize_entities(state['tools']), 'plugins': _finalize_entities(state['plugins']),
+        'skills': _finalize_entities(state['skills']), 'loc_by_harness': _finalize_loc_rows(state['harness_loc']),
+        'buckets': _finalize_bucket_rows(state['buckets']),
+        'notes': _activity_notes(turns_sampled, turns_total, state['unreadable_turns'], state['any_lines_partial'], state['turns_read'], cost_complete),
     }
 
 
-def _fmt_tok(n):
+def _fmt_tok(n: int | float | None) -> str:
     if n is None:
         return '-'
     if n >= 1_000_000:
@@ -430,20 +385,20 @@ def _fmt_tok(n):
     return f'{n:,.0f}'
 
 
-def _fmt_usd(v, complete=True):
+def _fmt_usd(v: float | None, complete: bool = True) -> str:
     if v is None:
         return '-'
     prefix = '' if complete else '>='
     return f'{prefix}${v:,.2f}'
 
 
-def _fmt_usd_unit(v):
+def _fmt_usd_unit(v: float | None) -> str:
     if v is None:
         return '-'
     return f'${v:.4f}' if v < 0.01 else f'${v:.2f}'
 
 
-def _table(headers, rows, right_cols):
+def _table(headers: list[str], rows: list[list[str]], right_cols: set[int]) -> list[str]:
     widths = [len(h) for h in headers]
     for row in rows:
         for i, cell in enumerate(row):
@@ -456,7 +411,7 @@ def _table(headers, rows, right_cols):
     return [fmt_row(headers), fmt_row(['-' * w for w in widths]), *(fmt_row(r) for r in rows)]
 
 
-def _entity_section(title, items, limit=15):
+def _entity_section(title: str, items: list[dict[str, Any]], limit: int = 15) -> list[str]:
     if not items:
         return []
     rows = []
@@ -476,7 +431,7 @@ def _entity_section(title, items, limit=15):
     return out
 
 
-def render_activity_text(view):
+def render_activity_text(view: dict[str, Any]) -> list[str]:
     """Render `build_activity` output as concise, terminal-safe tables with honest coverage notes."""
     cov = view.get('coverage') or {}
     tot = view.get('totals') or {}

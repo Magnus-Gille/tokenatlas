@@ -165,15 +165,16 @@ def _extract_readings(records, quota_events, claude_sidecar, now: datetime):
     return readings
 
 
+def _antigravity_account_matches(r: dict, account: str) -> bool:
+    provider = r.get('provider')
+    return (provider == 'google') if account == 'gemini' else (provider != 'google')
+
+
 def _record_matches_window(r: dict, harness: str, account, plan_type) -> bool:
     if r.get('harness') != harness:
         return False
-    if harness == 'antigravity' and account in ('gemini', 'third_party'):
-        provider = r.get('provider')
-        if account == 'gemini' and provider != 'google':
-            return False
-        if account == 'third_party' and provider == 'google':
-            return False
+    if harness == 'antigravity' and account in ('gemini', 'third_party') and not _antigravity_account_matches(r, account):
+        return False
     if plan_type is not None:
         r_plan = plan_metadata.plan_of(r)
         if r_plan is not None and r_plan != plan_type:
@@ -181,7 +182,7 @@ def _record_matches_window(r: dict, harness: str, account, plan_type) -> bool:
     if account is not None and harness != 'antigravity':
         r_quota = r.get('quota') if isinstance(r.get('quota'), dict) else None
         r_limit = r_quota.get('limit_id') if r_quota else None
-        if isinstance(r_limit, str) and r_limit.strip() and r_limit != harness and r_limit != account:
+        if isinstance(r_limit, str) and r_limit.strip() and r_limit not in (harness, account):
             return False
     return True
 
@@ -300,6 +301,114 @@ def _cluster_readings(readings):
     return slots
 
 
+def _new_bucket() -> dict:
+    return dict(requests=0, total_tokens=0, cost=0.0, priced=0, unpriced=0, incomplete=0)
+
+
+def _accum_bucket(bucket: dict, n: int, cost: float | None, is_inc: bool) -> None:
+    bucket['requests'] += 1
+    bucket['total_tokens'] += n
+    bucket['incomplete'] += is_inc
+    if cost is None:
+        bucket['unpriced'] += 1
+    else:
+        bucket['cost'] += cost
+        bucket['priced'] += 1
+
+
+def _finalize_window_bucket(g: dict, total_tokens: int) -> dict:
+    has_cost = g['priced'] > 0
+    return dict(
+        requests=g['requests'],
+        total_tokens=g['total_tokens'],
+        token_share=_share(g['total_tokens'], total_tokens),
+        cost=g['cost'] if has_cost else (0.0 if g['requests'] == 0 else None),
+        cost_complete=g['unpriced'] == 0 and g['incomplete'] == 0,
+    )
+
+
+def _build_window_entry(end_dt, slot, parsed_records, record_times, cost_of, now_dt) -> dict:
+    minutes = slot['minutes']
+    start_dt = end_dt - timedelta(minutes=minutes)
+    if slot['rejected']:
+        status = 'rejected_hit'
+    elif slot['resets_dt'] is not None and slot['resets_dt'] > now_dt:
+        status = 'active'
+    else:
+        status = 'completed'
+
+    totals = _new_bucket()
+    cache_read = 0
+    features = {name: _new_bucket() for name in ('main', 'subagents', 'code_review')}
+    surfaces = {}
+    threads = {}
+
+    lo = bisect_left(record_times, start_dt)
+    hi = bisect_right(record_times, end_dt)
+    for _, r, a in parsed_records[lo:hi]:
+        if not _record_matches_window(r, slot['harness'], slot['account'], slot['plan_type']):
+            continue
+        toks = r.get('tokens') or {}
+        n = sum(toks.get(k) or 0 for k in KINDS)
+        cache_read += toks.get('cache_read') or 0
+        c = cost_of(r)
+        is_inc = r.get('complete') is False
+
+        _accum_bucket(totals, n, c, is_inc)
+        _accum_bucket(features[_feature_of(r)], n, c, is_inc)
+        surf_key = usage_profiles.client_key(r['harness'], r.get('origin'))
+        _accum_bucket(surfaces.setdefault(surf_key, _new_bucket()), n, c, is_inc)
+
+        t_key = (a[0], a[1]) if a is not None else (r['harness'], r.get('parent_session') or r.get('session') or 'unknown')
+        thr = threads.setdefault(t_key, dict(harness=t_key[0], session=t_key[1], project=None, project_id=None, **_new_bucket()))
+        _accum_bucket(thr, n, c, is_inc)
+        if thr['project'] is None and r.get('thread_kind') != 'subagent':
+            thr['project'] = r.get('project_label') or r.get('project_id')
+            thr['project_id'] = r.get('project_id')
+
+    total_tokens = totals['total_tokens']
+    by_feature = {name: _finalize_window_bucket(g, total_tokens) for name, g in features.items()}
+    by_surface = {
+        k: _finalize_window_bucket(g, total_tokens)
+        for k, g in sorted(surfaces.items(), key=lambda kv: (-kv[1]['total_tokens'], kv[0]))
+    }
+    top_threads = [
+        dict(
+            harness=thr['harness'],
+            session=thr['session'],
+            project=thr['project'],
+            project_id=thr['project_id'],
+            requests=thr['requests'],
+            total_tokens=thr['total_tokens'],
+            token_share=_share(thr['total_tokens'], total_tokens),
+            cost=thr['cost'] if thr['priced'] > 0 else None,
+            cost_complete=thr['unpriced'] == 0 and thr['incomplete'] == 0,
+        )
+        for thr in sorted(threads.values(), key=lambda g: (-g['total_tokens'], str(g['session'])))[:3]
+    ]
+    return dict(
+        harness=slot['harness'],
+        account=slot['account'],
+        plan_type=slot['plan_type'],
+        window=WINDOW_NAME[minutes],
+        minutes=minutes,
+        window_start=start_dt.isoformat(),
+        resets_at=slot['resets_at'],
+        observed_at=slot['observed_dt'].isoformat(),
+        peak_used_percent=slot['peak_used_percent'],
+        status=status,
+        requests=totals['requests'],
+        total_tokens=total_tokens,
+        tokens_complete=totals['incomplete'] == 0,
+        cache_read_share=_share(cache_read, total_tokens),
+        cost=totals['cost'] if totals['priced'] > 0 else None,
+        cost_complete=totals['unpriced'] == 0 and totals['incomplete'] == 0,
+        by_feature=by_feature,
+        by_surface=by_surface,
+        top_threads=top_threads,
+    )
+
+
 def build_window_history(
     records,
     quota_events=(),
@@ -315,192 +424,37 @@ def build_window_history(
     since=None,
 ) -> dict:
     """Reconstruct distinct historical 5-hour and weekly quota windows with observed activity."""
-    now_dt = _time(now) if now is not None else datetime.now(timezone.utc)
-    if now_dt is None:
-        now_dt = datetime.now(timezone.utc)
+    now_dt = (_time(now) if now is not None else None) or datetime.now(timezone.utc)
     since_dt = _time(since) if since is not None else None
     records_list = list(records or ())
-    if assigned is None:
-        assigned_list = prompts.assign_prompts(records_list) if records_list else []
-    else:
-        assigned_list = list(assigned)
+    assigned_list = (prompts.assign_prompts(records_list) if records_list else []) if assigned is None else list(assigned)
     cost_of = insights.memo_cost(table, memo if memo is not None else {})
 
-    readings = _extract_readings(records_list, quota_events, claude_sidecar, now_dt)
-    slots = _cluster_readings(readings)
-
-    five_candidates = []
-    week_candidates = []
+    slots = _cluster_readings(_extract_readings(records_list, quota_events, claude_sidecar, now_dt))
+    five_candidates, week_candidates = [], []
     for slot in slots:
         end_dt = slot['resets_dt'] if slot['resets_dt'] is not None else slot['observed_dt']
         if since_dt is not None and max(end_dt, slot['observed_dt']) < since_dt:
             continue
-        pair = (end_dt, slot)
-        if slot['minutes'] == FIVE_HOURS:
-            five_candidates.append(pair)
-        else:
-            week_candidates.append(pair)
+        (five_candidates if slot['minutes'] == FIVE_HOURS else week_candidates).append((end_dt, slot))
 
-    def cand_sort_key(pair):
-        end_dt, s = pair
-        return (-end_dt.timestamp(), s['harness'], s['account'] or '', s['plan_type'] or '')
-
+    cand_sort_key = lambda pair: (-pair[0].timestamp(), pair[1]['harness'], pair[1]['account'] or '', pair[1]['plan_type'] or '')
     kept_five = sorted(five_candidates, key=cand_sort_key)[:limit_5h]
     kept_week = sorted(week_candidates, key=cand_sort_key)[:limit_7d]
-    kept_all = [*kept_five, *kept_week]
 
     parsed_records = []
-    if kept_all:
+    if kept_five or kept_week:
         for r, a in zip(records_list, assigned_list):
             if not isinstance(r, dict) or r.get('id_synthetic'):
                 continue
             ts = _time(r.get('ts'))
-            if ts is None:
-                continue
-            parsed_records.append((ts, r, a))
+            if ts is not None:
+                parsed_records.append((ts, r, a))
         parsed_records.sort(key=lambda item: item[0])
     record_times = [item[0] for item in parsed_records]
 
-    def build_entry(end_dt, slot):
-        minutes = slot['minutes']
-        start_dt = end_dt - timedelta(minutes=minutes)
-        if slot['rejected']:
-            status = 'rejected_hit'
-        elif slot['resets_dt'] is not None and slot['resets_dt'] > now_dt:
-            status = 'active'
-        else:
-            status = 'completed'
-
-        requests_n = 0
-        total_tokens = 0
-        cache_read = 0
-        incomplete = 0
-        cost_sum = 0.0
-        priced = 0
-        unpriced = 0
-
-        features = {
-            name: dict(requests=0, total_tokens=0, cost=0.0, priced=0, unpriced=0, incomplete=0)
-            for name in ('main', 'subagents', 'code_review')
-        }
-        surfaces = {}
-        threads = {}
-
-        lo = bisect_left(record_times, start_dt)
-        hi = bisect_right(record_times, end_dt)
-        for ts, r, a in parsed_records[lo:hi]:
-            if not _record_matches_window(r, slot['harness'], slot['account'], slot['plan_type']):
-                continue
-            toks = r.get('tokens') or {}
-            n = sum(toks.get(k) or 0 for k in KINDS)
-            cr = toks.get('cache_read') or 0
-            c = cost_of(r)
-            is_inc = r.get('complete') is False
-
-            requests_n += 1
-            total_tokens += n
-            cache_read += cr
-            incomplete += is_inc
-            if c is None:
-                unpriced += 1
-            else:
-                cost_sum += c
-                priced += 1
-
-            feat = features[_feature_of(r)]
-            feat['requests'] += 1
-            feat['total_tokens'] += n
-            feat['incomplete'] += is_inc
-            if c is None:
-                feat['unpriced'] += 1
-            else:
-                feat['cost'] += c
-                feat['priced'] += 1
-
-            surf_key = usage_profiles.client_key(r['harness'], r.get('origin'))
-            surf = surfaces.setdefault(surf_key, dict(requests=0, total_tokens=0, cost=0.0, priced=0, unpriced=0, incomplete=0))
-            surf['requests'] += 1
-            surf['total_tokens'] += n
-            surf['incomplete'] += is_inc
-            if c is None:
-                surf['unpriced'] += 1
-            else:
-                surf['cost'] += c
-                surf['priced'] += 1
-
-            if a is not None:
-                t_key = (a[0], a[1])
-            else:
-                t_key = (r['harness'], r.get('parent_session') or r.get('session') or 'unknown')
-            thr = threads.setdefault(t_key, dict(
-                harness=t_key[0], session=t_key[1], project=None, project_id=None,
-                requests=0, total_tokens=0, cost=0.0, priced=0, unpriced=0, incomplete=0,
-            ))
-            thr['requests'] += 1
-            thr['total_tokens'] += n
-            thr['incomplete'] += is_inc
-            if c is None:
-                thr['unpriced'] += 1
-            else:
-                thr['cost'] += c
-                thr['priced'] += 1
-            if thr['project'] is None and r.get('thread_kind') != 'subagent':
-                thr['project'] = r.get('project_label') or r.get('project_id')
-                thr['project_id'] = r.get('project_id')
-
-        def finalize_bucket(g):
-            has_cost = g['priced'] > 0
-            return dict(
-                requests=g['requests'],
-                total_tokens=g['total_tokens'],
-                token_share=_share(g['total_tokens'], total_tokens),
-                cost=g['cost'] if has_cost else (0.0 if g['requests'] == 0 else None),
-                cost_complete=g['unpriced'] == 0 and g['incomplete'] == 0,
-            )
-
-        by_feature = {name: finalize_bucket(g) for name, g in features.items()}
-        by_surface = {
-            k: finalize_bucket(g)
-            for k, g in sorted(surfaces.items(), key=lambda kv: (-kv[1]['total_tokens'], kv[0]))
-        }
-        top_threads = []
-        for thr in sorted(threads.values(), key=lambda g: (-g['total_tokens'], str(g['session'])))[:3]:
-            top_threads.append(dict(
-                harness=thr['harness'],
-                session=thr['session'],
-                project=thr['project'],
-                project_id=thr['project_id'],
-                requests=thr['requests'],
-                total_tokens=thr['total_tokens'],
-                token_share=_share(thr['total_tokens'], total_tokens),
-                cost=thr['cost'] if thr['priced'] > 0 else None,
-                cost_complete=thr['unpriced'] == 0 and thr['incomplete'] == 0,
-            ))
-
-        return dict(
-            harness=slot['harness'],
-            account=slot['account'],
-            plan_type=slot['plan_type'],
-            window=WINDOW_NAME[minutes],
-            minutes=minutes,
-            window_start=start_dt.isoformat(),
-            resets_at=slot['resets_at'],
-            observed_at=slot['observed_dt'].isoformat(),
-            peak_used_percent=slot['peak_used_percent'],
-            status=status,
-            requests=requests_n,
-            total_tokens=total_tokens,
-            tokens_complete=incomplete == 0,
-            cache_read_share=_share(cache_read, total_tokens),
-            cost=cost_sum if priced > 0 else None,
-            cost_complete=unpriced == 0 and incomplete == 0,
-            by_feature=by_feature,
-            by_surface=by_surface,
-            top_threads=top_threads,
-        )
-
-    five_hour_rows = [build_entry(end_dt, slot) for end_dt, slot in kept_five]
-    weekly_rows = [build_entry(end_dt, slot) for end_dt, slot in kept_week]
+    five_hour_rows = [_build_window_entry(end_dt, slot, parsed_records, record_times, cost_of, now_dt) for end_dt, slot in kept_five]
+    weekly_rows = [_build_window_entry(end_dt, slot, parsed_records, record_times, cost_of, now_dt) for end_dt, slot in kept_week]
     _annotate_unlogged_gaps(five_hour_rows)
     _annotate_unlogged_gaps(weekly_rows)
 
@@ -545,22 +499,25 @@ def _annotate_unlogged_gaps(rows):
             )
 
 
+def _session_local_sources(records_list, assigned_list, local_set, provenance):
+    ss: dict[tuple[str, str], set[str]] = {}
+    for r, a in zip(records_list, assigned_list):
+        if a and a[3] == 'own' and not r.get('id_synthetic'):
+            locs = [x for x in provenance.local_sources(r.get('sources')) if x in local_set]
+            if locs:
+                ss.setdefault((a[0], a[1]), set()).update(locs)
+    return ss
+
+
 def enrich_titles(view, records, assigned=None, local=frozenset(), memo=None):
     """Opt-in (`quota history --titles`): attach live-read thread titles to each window's top_threads.
     Read-only from local logs in `local`; never persisted. Cloud/remote sessions stay None."""
     from tokenatlas import provenance, turn_context
     records_list = list(records or ())
     assigned_list = prompts.assign_prompts(records_list) if assigned is None else list(assigned)
-    local_set = frozenset(local or ())
     memo = {} if memo is None else memo
     if 'session_sources' not in memo:
-        ss: dict[tuple[str, str], set[str]] = {}
-        for r, a in zip(records_list, assigned_list):
-            if a and a[3] == 'own' and not r.get('id_synthetic'):
-                locs = [x for x in provenance.local_sources(r.get('sources')) if x in local_set]
-                if locs:
-                    ss.setdefault((a[0], a[1]), set()).update(locs)
-        memo['session_sources'] = ss
+        memo['session_sources'] = _session_local_sources(records_list, assigned_list, frozenset(local or ()), provenance)
     ss = memo['session_sources']
     with turn_context.reading_once():
         for section in ('five_hour', 'weekly'):
@@ -569,8 +526,7 @@ def enrich_titles(view, records, assigned=None, local=frozenset(), memo=None):
                     key = (t.get('harness'), t.get('session'))
                     sources = ss.get(key)
                     if not sources:
-                        t['title'] = None
-                        t['title_source'] = None
+                        t['title'] = t['title_source'] = None
                         continue
                     tkey = ('__session_title__', key[0], key[1], tuple(sorted(sources)))
                     if tkey not in memo:
@@ -580,6 +536,25 @@ def enrich_titles(view, records, assigned=None, local=frozenset(), memo=None):
 
 
 _PUBLIC_ACCOUNTS = frozenset(('gemini', 'third_party'))
+
+
+def _redact_window_row(w: dict, account_alias, plan_alias, project_alias, session_alias) -> dict:
+    row = dict(w)
+    if row.get('account') is not None and row['account'] not in _PUBLIC_ACCOUNTS:
+        row['account'] = account_alias(row['account'])
+    if row.get('plan_type') is not None:
+        row['plan_type'] = plan_alias(row['plan_type'])
+    clean_threads = []
+    for t in row.get('top_threads') or ():
+        ct = dict(t)
+        ct.pop('title', None)
+        ct.pop('title_source', None)
+        proj_key = ct.pop('project_id', None) or ct.get('project')
+        ct['session'] = session_alias(ct['harness'], ct['session']) if session_alias is not None and ct.get('session') is not None else None
+        ct['project'] = project_alias(proj_key) if project_alias is not None and proj_key is not None else None
+        clean_threads.append(ct)
+    row['top_threads'] = clean_threads
+    return row
 
 
 def redact(view, *, shared=False, account_alias=None, plan_alias=None, project_alias=None, session_alias=None):
@@ -594,28 +569,9 @@ def redact(view, *, shared=False, account_alias=None, plan_alias=None, project_a
         )
     if account_alias is None or plan_alias is None:
         raise ValueError('shared quota history requires account and plan alias callbacks')
-
-    def clean_row(w):
-        row = dict(w)
-        if row.get('account') is not None and row['account'] not in _PUBLIC_ACCOUNTS:
-            row['account'] = account_alias(row['account'])
-        if row.get('plan_type') is not None:
-            row['plan_type'] = plan_alias(row['plan_type'])
-        clean_threads = []
-        for t in row.get('top_threads') or ():
-            ct = dict(t)
-            ct.pop('title', None)
-            ct.pop('title_source', None)
-            proj_key = ct.pop('project_id', None) or ct.get('project')
-            ct['session'] = session_alias(ct['harness'], ct['session']) if session_alias is not None and ct.get('session') is not None else None
-            ct['project'] = project_alias(proj_key) if project_alias is not None and proj_key is not None else None
-            clean_threads.append(ct)
-        row['top_threads'] = clean_threads
-        return row
-
     return dict(
-        five_hour=[clean_row(w) for w in view.get('five_hour') or ()],
-        weekly=[clean_row(w) for w in view.get('weekly') or ()],
+        five_hour=[_redact_window_row(w, account_alias, plan_alias, project_alias, session_alias) for w in view.get('five_hour') or ()],
+        weekly=[_redact_window_row(w, account_alias, plan_alias, project_alias, session_alias) for w in view.get('weekly') or ()],
         notes=list(view.get('notes') or ()),
     )
 

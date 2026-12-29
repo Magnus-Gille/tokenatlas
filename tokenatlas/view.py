@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import sys
 import tempfile
+from typing import Any
 
 from tokenatlas import harnesses
 
@@ -35,21 +36,21 @@ PRESETS = {
 }
 
 
-def defaults():
+def defaults() -> dict[str, Any]:
     return dict(version=1, sections=list(SECTIONS), defaults={}, top=10, lang='auto', money_first=False, cache_spend_known=True, activity_known=True, outcomes_known=True, actions_known=True)
 
 
-def path_for(db=None):
+def path_for(db: str | Path | None = None) -> Path:
     return (Path(db).expanduser().parent if db is not None else
             Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'tokenatlas') / 'view.json'
 
 
-def warn(message):
+def warn(message: str) -> None:
     from tokenatlas.terminal import terminal_safe
     print('warning: ' + terminal_safe(message), file=sys.stderr)
 
 
-def sections(values):
+def sections(values: Any) -> list[str]:
     if not isinstance(values, list) or any(not isinstance(x, str) or x not in SECTIONS for x in values):
         raise ValueError(f'Unknown section id in {values!r}. Valid sections: ' + ', '.join(SECTIONS))
     if len(set(values)) != len(values):
@@ -57,7 +58,7 @@ def sections(values):
     return list(values)
 
 
-def clean(data):
+def clean(data: Any) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ValueError('view must be a JSON object')
     result = defaults()
@@ -112,7 +113,7 @@ def clean(data):
     return result
 
 
-def load(db=None):
+def load(db: str | Path | None = None) -> dict[str, Any]:
     path = path_for(db)
     try:
         return clean(json.loads(path.read_text(encoding='utf-8')))
@@ -123,7 +124,7 @@ def load(db=None):
         return defaults()
 
 
-def save(db, data):
+def save(db: str | Path, data: dict[str, Any]) -> dict[str, Any]:
     data = clean(data)
     path = path_for(db)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -142,7 +143,7 @@ def save(db, data):
     return data
 
 
-def for_report(data=None, *, redact=True):
+def for_report(data: dict[str, Any] | None = None, *, redact: bool = True) -> dict[str, Any]:
     """Shared payload and cache identity use the same privacy-safe configuration."""
     result = clean(load() if data is None else data)
     if redact:
@@ -166,7 +167,7 @@ def for_report(data=None, *, redact=True):
     return result
 
 
-def add_parser(commands):
+def add_parser(commands: Any) -> Any:
     parser = commands.add_parser('view', help='Choose report sections, their order and opening filters.')
     subs = parser.add_subparsers(dest='view_action')
     setter = subs.add_parser('set', help='Set display options; --sections "" selects no sections.')
@@ -189,7 +190,7 @@ def add_parser(commands):
     importer.add_argument('file', type=Path)
 
 
-def run(args):
+def run(args: Any) -> int:
     from tokenatlas.cli_contract import emit
     action = args.view_action
     data = load(args.db) if action not in ('reset', 'import') else defaults()

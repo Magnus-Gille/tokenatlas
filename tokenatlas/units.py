@@ -37,6 +37,15 @@ def _usd_of(cost: object, node: dict[str, Any]) -> tuple[bool, int | float | Non
 NOT_MONEY_PARENTS = frozenset({'excluded'})
 
 
+def _apply_unit_renames(data: dict[str, Any], out: dict[str, Any]) -> None:
+    for key, value in data.items():
+        if (key == 'mwh' or key.endswith('_mwh')) and (_num(value) or value is None):
+            out.setdefault(key[:-3] + 'wh', None if value is None else value / 1000)
+        if key in RENAMES:
+            new, factor = RENAMES[key]
+            out.setdefault(new, None if value is None else value * factor)
+
+
 def add_aliases(data: Any, parent: str | None = None) -> Any:
     """A copy of `data` with the convention's new keys next to the old ones. Never alters or removes an existing key."""
     if isinstance(data, list):
@@ -48,10 +57,5 @@ def add_aliases(data: Any, parent: str | None = None) -> Any:
         found, value = _usd_of(data['cost'], data)
         if found:
             out['cost_usd'] = value
-    for key, value in data.items():
-        if (key == 'mwh' or key.endswith('_mwh')) and (_num(value) or value is None):
-            out.setdefault(key[:-3] + 'wh', None if value is None else value / 1000)
-        if key in RENAMES:
-            new, factor = RENAMES[key]
-            out.setdefault(new, None if value is None else value * factor)
+    _apply_unit_renames(data, out)
     return out

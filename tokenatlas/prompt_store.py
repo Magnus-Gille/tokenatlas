@@ -1,4 +1,6 @@
 """Opt-in prompt text for the current top prompts: a 0600 side file next to the history, never in SQLite or snapshots."""
+from __future__ import annotations
+
 import hashlib
 import json
 import os
@@ -8,6 +10,7 @@ import time
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from tokenatlas import __version__, prompt_text, prompts, provenance, shared, turn_context
 
@@ -15,20 +18,20 @@ FILE = 'top-prompts.json'
 SELECTION_VERSION = 1
 
 
-def store_path(db_path):
+def store_path(db_path: str | os.PathLike[str]) -> Path:
     return Path(db_path).expanduser().with_name(FILE)
 
 
-def _str(v):return v if isinstance(v,str) else None
+def _str(v: Any) -> str | None:return v if isinstance(v,str) else None
 
 
-def _count(v):return v if isinstance(v,int) and not isinstance(v,bool) and v>=0 else None
+def _count(v: Any) -> int | None:return v if isinstance(v,int) and not isinstance(v,bool) and v>=0 else None
 
 
-def _strs(v,n):return [x for x in v if isinstance(x,str)][:n] if isinstance(v,list) else []
+def _strs(v: Any, n: int) -> list[str]:return [x for x in v if isinstance(x,str)][:n] if isinstance(v,list) else []
 
 
-def _norm_context(c):
+def _norm_context(c: Any) -> dict[str, Any] | None:
     """The full turn-context shape with every invalid part dropped to None or empty; a non-dict is no context (None)."""
     if not isinstance(c,dict):return None
     g=lambda k:c.get(k) if isinstance(c.get(k),dict) else {}
@@ -49,7 +52,7 @@ def _norm_context(c):
     return out
 
 
-def _entries(raw):
+def _entries(raw: bytes | str) -> list[dict[str, Any]]:
     """Validated entry dicts from file bytes, contexts normalized; ValueError when the file is not a well-formed store."""
     try:
         entries=json.loads(raw)['entries']
@@ -60,11 +63,11 @@ def _entries(raw):
     except (ValueError,KeyError,TypeError) as exc:raise ValueError(f'{type(exc).__name__}: {exc}') from exc
 
 
-def _warn(message):
+def _warn(message: str) -> None:
     print(f'usage: warning: {message}',file=sys.stderr)
 
 
-def _unsafe(st):
+def _unsafe(st: os.stat_result) -> str | None:
     """Why a store file must not be trusted (POSIX: symlink, non-regular, extra hard links, foreign owner, group/other access), else None.
     Windows has no such checks: the file there relies on the user profile's ACLs."""
     if os.name=='nt':return None
@@ -76,7 +79,7 @@ def _unsafe(st):
     return None
 
 
-def _read(path):
+def _read(path: str | os.PathLike[str]) -> tuple[bytes | None, str | None]:
     """(raw bytes or None, refused reason or None). A missing file is (None, None); an unsafe or unreadable one is never read."""
     path=str(path)
     try:st=os.lstat(path)
@@ -95,17 +98,17 @@ def _read(path):
     except OSError as exc:return None,f'cannot read: {exc}'
 
 
-def _blank(v):
+def _blank(v: Any) -> bool:
     """True for a context with nothing known: None, empty containers, or only blank parts (a 0 count is known)."""
     if isinstance(v,dict):return all(_blank(x) for x in v.values())
     if isinstance(v,list):return all(_blank(x) for x in v)
     return v is None or v==''
 
 
-def valid_choice(k,by):return isinstance(k,int) and not isinstance(k,bool) and k>=1 and by in ('cost','tokens')
+def valid_choice(k: Any, by: Any) -> bool:return isinstance(k,int) and not isinstance(k,bool) and k>=1 and by in ('cost','tokens')
 
 
-def load_meta(path):
+def load_meta(path: str | os.PathLike[str]) -> tuple[dict[tuple[str, str, str], dict[str, Any]], int | None, str | None]:
     """({key: entry}, k, by) with key (harness, session, turn_id); a missing file is empty, a corrupt or unsafe one is empty plus a stderr warning.
     Version 1 files (no context) read as entries without one."""
     raw,bad=_read(path)
@@ -118,7 +121,7 @@ def load_meta(path):
         _warn(f'ignoring corrupt {path} ({exc})');return {},None,None
 
 
-def store_token(path):
+def store_token(path: str | os.PathLike[str]) -> str | None:
     """A cheap, content-sensitive identity for the side store.
 
     Report cache checks use this before loading history.  Unsafe and malformed files
@@ -132,7 +135,7 @@ def store_token(path):
     return hashlib.sha256(raw).hexdigest()[:32]
 
 
-def _state(path):
+def _state(path: str | os.PathLike[str]) -> dict[str, Any] | None:
     """The trusted cache identity written by ``update``, or ``None`` for old/invalid stores."""
     raw, bad = _read(path)
     if bad or raw is None:
@@ -145,14 +148,14 @@ def _state(path):
     return {key:value.get(key) for key in ('history_revision','history_token','machine','prices','selection_version','app_version')}
 
 
-def _selection_token(entries, k, by):
+def _selection_token(entries: Any, k: int | None, by: str | None) -> str:
     values = entries.values() if isinstance(entries, dict) else entries
     entries = sorted(values, key=lambda entry: (entry.get('harness'), entry.get('session'), entry.get('turn_id')))
     body = json.dumps({'k': k, 'by': by, 'entries': entries}, sort_keys=True, separators=(',', ':'), ensure_ascii=True)
     return hashlib.sha256(body.encode()).hexdigest()[:32]
 
 
-def up_to_date(path, revision, history_token=None, machine=None, prices=None):
+def up_to_date(path: str | os.PathLike[str], revision: Any, history_token: Any = None, machine: str | None = None, prices: Any = None) -> bool:
     """Whether a valid store records this history identity and still has its choice."""
     entries, k, by = load_meta(path)
     state = _state(path)
@@ -165,17 +168,17 @@ def up_to_date(path, revision, history_token=None, machine=None, prices=None):
         and state.get('app_version') == __version__ and state.get('selection_version') == SELECTION_VERSION and stored_semantics == _selection_token(entries, k, by)
 
 
-def load(path):
+def load(path: str | os.PathLike[str]) -> dict[tuple[str, str, str], str | None]:
     """{key: text or None}."""
     return {k:e['text'] for k,e in load_meta(path)[0].items()}
 
 
-def load_context(path):
+def load_context(path: str | os.PathLike[str]) -> dict[tuple[str, str, str], dict[str, Any] | None]:
     """{key: context dict or None}."""
     return {k:e.get('context') for k,e in load_meta(path)[0].items()}
 
 
-def visible_all(path,records,table,ranked=None,assigned=None,ranked_choice=None):
+def visible_all(path: str | os.PathLike[str], records: list[dict[str, Any]], table: Any, ranked: dict[str, Any] | None = None, assigned: Any = None, ranked_choice: tuple[int, str] | None = None) -> tuple[dict[tuple[str, str, str], str | None], dict[tuple[str, str, str], dict[str, Any]]]:
     """(texts, contexts) of the stored prompts in the current global top k (the store's recorded k and by): all a private report may embed.
     Contexts that are blank are left out."""
     entries,k,by=load_meta(path)
@@ -186,17 +189,17 @@ def visible_all(path,records,table,ranked=None,assigned=None,ranked_choice=None)
             {key:e['context'] for key,e in entries.items() if key in top and not _blank(e.get('context'))})
 
 
-def visible(path,records,table):
+def visible(path: str | os.PathLike[str], records: list[dict[str, Any]], table: Any) -> dict[tuple[str, str, str], str | None]:
     """The stored texts whose prompt is in the current global top k."""
     return visible_all(path,records,table)[0]
 
 
-def visible_context(path,records,table):
+def visible_context(path: str | os.PathLike[str], records: list[dict[str, Any]], table: Any) -> dict[tuple[str, str, str], dict[str, Any]]:
     """The stored non-blank contexts whose prompt is in the current global top k."""
     return visible_all(path,records,table)[1]
 
 
-def texts_hash(texts,context=None):
+def texts_hash(texts: dict[Any, Any] | None, context: dict[Any, Any] | None = None) -> str | None:
     """Stable digest of loaded texts and contexts for the report state; None when there are none."""
     if not texts and not context:return None
     listed=sorted([*k,v] for k,v in (texts or {}).items())
@@ -204,7 +207,7 @@ def texts_hash(texts,context=None):
     return hashlib.sha256(body.encode()).hexdigest()[:32]
 
 
-def _clean_temps(directory):
+def _clean_temps(directory: str | os.PathLike[str]) -> None:
     """Drop stale temp files of an interrupted write: ours, owned by this user, older than an hour."""
     cutoff=time.time()-3600
     for entry in Path(directory).glob('.top-prompts-*'):
@@ -214,7 +217,7 @@ def _clean_temps(directory):
         except OSError:pass
 
 
-def _write(path,data):
+def _write(path: str | os.PathLike[str], data: bytes) -> None:
     path=Path(path)
     fd,tmp=tempfile.mkstemp(prefix='.top-prompts-',dir=path.parent)  # replace swaps the path itself, so a symlink there is replaced, never followed
     try:
@@ -229,7 +232,7 @@ def _write(path,data):
 LIVE_LIMIT = 50  # live reads cost a transcript parse each: only the first rows of a ranking get one
 
 
-def live_contexts(top,records,machine,local,assigned=None,context=turn_context.turn_context,limit=LIVE_LIMIT):
+def live_contexts(top: list[dict[str, Any]], records: list[dict[str, Any]], machine: str | None, local: Any, assigned: Any = None, context: Any = turn_context.turn_context, limit: int = LIVE_LIMIT) -> dict[tuple[str, str, str], dict[str, Any]]:
     """{key: context} read now from this machine's own local logs for the first `limit` ranked prompts, never stored: what `top` shows
     without `--keep-text`. Remote prompts, rows past the limit and logs the history did not record as collected here get nothing. The final
     message is dropped: it is text, and text is only ever shown from the store. Reads are memoised per (harness, sources, turn) and ordered
@@ -260,7 +263,7 @@ def live_contexts(top,records,machine,local,assigned=None,context=turn_context.t
     return out
 
 
-def update(path,records,table,machine,k=5,by='cost',extract=prompt_text.extract_prompt,context=turn_context.turn_context,local=None,ranked=None,assigned=None,revision=None,history_token=None,prices=None):
+def update(path: str | os.PathLike[str], records: list[dict[str, Any]], table: Any, machine: str | None, k: int = 5, by: str = 'cost', extract: Any = prompt_text.extract_prompt, context: Any = turn_context.turn_context, local: Any = None, ranked: dict[str, Any] | None = None, assigned: Any = None, revision: Any = None, history_token: Any = None, prices: Any = None) -> dict[str, Any]:
     """Keep text and turn context for the global top k prompts only: keep known entries, add local new ones, retry unreadable or
     blank ones (also upgrading version 1 entries), evict the rest. Remote prompts get neither. `local` is the set of
     source paths the history recorded as collected locally (History.local_source_paths()); without it nothing is readable."""
@@ -312,7 +315,7 @@ def update(path,records,table,machine,k=5,by='cost',extract=prompt_text.extract_
     return {'kept':kept,'added':added,'evicted':evicted,'path':str(path)}
 
 
-def forget(path):
+def forget(path: str | os.PathLike[str]) -> None:
     """Delete the store; a symlink is unlinked, never followed. Warns when other hard links still hold the text."""
     _clean_temps(Path(path).parent)
     try:

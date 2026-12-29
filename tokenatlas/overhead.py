@@ -154,24 +154,24 @@ def _dict(value):
 def _claude_attachment(row, a):
     kind = a.get('type')
     names = [str(n) for n in a.get('addedNames') or ()]
-    if kind == 'skill_listing':
-        _item(row, 'skill_listing', f"{_int(a.get('skillCount'))} skills", _text_len(a.get('content')))
-    elif kind == 'instructions':
+    if kind == 'instructions':
         for f in a.get('files') or ():
             if isinstance(f, dict):
                 _item(row, 'instructions', _named(f.get('path')), _text_len(f.get('content')))
-    elif kind == 'nested_memory':
-        _item(row, 'nested_memory', _named(a.get('path')), _text_len(a.get('content')))
-    elif kind == 'mcp_instructions_delta':
-        _item(row, 'mcp_instructions', ','.join(names), _text_len(a.get('addedBlocks')))
-    elif kind in ('deferred_tools_delta', 'deferred_tools_record'):
-        _item(row, 'deferred_tools', ','.join(names), _text_len(a.get('addedLines')))
-    elif kind == 'agent_listing_delta':
-        _item(row, 'agent_listing', ','.join(str(n) for n in a.get('addedTypes') or ()), _text_len(a.get('addedLines')))
-    elif kind == 'prompt_snapshot':
-        _item(row, 'system_prompt', 'system_prompt', _text_len(a.get('systemPrompt')))
-    elif kind == 'session_context':
-        _item(row, 'session_context', 'session_context', _text_len(a.get('context')))
+        return
+    mapping = {
+        'skill_listing': ('skill_listing', f"{_int(a.get('skillCount'))} skills", a.get('content')),
+        'nested_memory': ('nested_memory', _named(a.get('path')), a.get('content')),
+        'mcp_instructions_delta': ('mcp_instructions', ','.join(names), a.get('addedBlocks')),
+        'deferred_tools_delta': ('deferred_tools', ','.join(names), a.get('addedLines')),
+        'deferred_tools_record': ('deferred_tools', ','.join(names), a.get('addedLines')),
+        'agent_listing_delta': ('agent_listing', ','.join(str(n) for n in a.get('addedTypes') or ()), a.get('addedLines')),
+        'prompt_snapshot': ('system_prompt', 'system_prompt', a.get('systemPrompt')),
+        'session_context': ('session_context', 'session_context', a.get('context')),
+    }
+    spec = mapping.get(kind)
+    if spec:
+        _item(row, spec[0], spec[1], _text_len(spec[2]))
 
 
 def _scan_claude(root):
@@ -297,6 +297,19 @@ def _ms(value):
         return None
 
 
+def _scan_opencode_parts(con, rows, parents):
+    for sid, created, data in con.execute('SELECT session_id, time_created, data FROM part ORDER BY time_created, id'):
+        try:
+            d = json.loads(data)
+        except (TypeError, ValueError):
+            continue
+        if _dict(d).get('type') == 'tool' and d.get('tool') == 'skill':
+            state = _dict(d.get('state'))
+            row = rows.setdefault(sid, _session('opencode', sid, parents.get(sid) is not None))
+            row['skill_uses'].append({'name': str(_dict(state.get('input')).get('name') or 'unknown'),
+                                      'chars': _text_len(state.get('output')), 'ts': _ms(created), 'source': 'exact'})
+
+
 def _scan_opencode(root):
     try:
         con = sqlite3.connect(Path(root).expanduser().resolve().as_uri() + '?mode=ro', uri=True)
@@ -323,16 +336,7 @@ def _scan_opencode(root):
                     row['calls'] += 1
                     _floor(row, inp, write, read)
         if 'part' in tables:
-            for sid, created, data in con.execute('SELECT session_id, time_created, data FROM part ORDER BY time_created, id'):
-                try:
-                    d = json.loads(data)
-                except (TypeError, ValueError):
-                    continue
-                if _dict(d).get('type') == 'tool' and d.get('tool') == 'skill':
-                    state = _dict(d.get('state'))
-                    row = rows.setdefault(sid, _session('opencode', sid, parents.get(sid) is not None))
-                    row['skill_uses'].append({'name': str(_dict(state.get('input')).get('name') or 'unknown'),
-                                              'chars': _text_len(state.get('output')), 'ts': _ms(created), 'source': 'exact'})
+            _scan_opencode_parts(con, rows, parents)
     finally:
         con.close()
     return [r for r in rows.values() if r['floor_tokens'] is not None or r['skill_uses']]

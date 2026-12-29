@@ -30,45 +30,52 @@ def _thread(r):
     return (r['harness'], r['session'], agent)
 
 
+def _bind_subagent_thread(r, parents, turns, first):
+    session, seen = r['session'], {r['session']}
+    for _ in range(MAX_DEPTH):
+        parent = parents.get((r['harness'], session))
+        if parent is None or parent == session:
+            break
+        if parent in seen:
+            return None
+        seen.add(parent)
+        session = parent
+    found = turns.get((r['harness'], session))
+    n = bisect_right(found, (first[_thread(r)], chr(0x10FFFF))) - 1 if found else -1
+    return (session, found[n][1]) if n >= 0 else None
+
+
 def assign_prompts(records):
     """Parallel to records: (harness, root_session, turn_id, 'own' | 'rolled_up' | 'own_subagent') or None when unattributable.
     Positional, so duplicate ids never collide. A subagent thread binds to the parent turn running at its first observation,
     and all its observations follow it; only the orphan fallback (no parent turn found) is per observation."""
     at = [_t(r['ts']) for r in records]
-    starts, parents = {}, {}  # (harness, session, turn) -> min ts; (harness, session) -> parent session of a subagent thread
+    starts, parents, first = {}, {}, {}
     for r, ts in zip(records, at):
         if r['thread_kind'] == 'subagent':
-            if r.get('parent_session'):parents.setdefault((r['harness'], r['session']), r['parent_session'])
+            if r.get('parent_session'):
+                parents.setdefault((r['harness'], r['session']), r['parent_session'])
+            first[_thread(r)] = min(first.get(_thread(r), ts), ts)
         elif r.get('turn_id'):
             key = (r['harness'], r['session'], r['turn_id'])
             starts[key] = min(starts.get(key, ts), ts)
-    turns = {}  # (harness, session) -> [(start, turn)] sorted by start
+    turns = {}
     for (harness, session, turn), start in starts.items():
         turns.setdefault((harness, session), []).append((start, turn))
-    for found in turns.values():found.sort()
-    first = {}  # thread -> earliest observation
-    for r, ts in zip(records, at):
-        if r['thread_kind'] == 'subagent':first[_thread(r)] = min(first.get(_thread(r), ts), ts)
-    bound = {}  # thread -> (root session, turn) or None
-    def bind(r):
-        session, seen = r['session'], {r['session']}
-        for _ in range(MAX_DEPTH):
-            parent = parents.get((r['harness'], session))
-            if parent is None or parent == session:break  # Claude subagents share their parent's session
-            if parent in seen:return None  # cycle
-            seen.add(parent);session = parent
-        found = turns.get((r['harness'], session))
-        n = bisect_right(found, (first[_thread(r)], chr(0x10FFFF))) - 1 if found else -1
-        return (session, found[n][1]) if n >= 0 else None
-    result = []
+    for found in turns.values():
+        found.sort()
+    bound, result = {}, []
     for r in records:
         if r['thread_kind'] != 'subagent':
             result.append((r['harness'], r['session'], r['turn_id'], 'own') if r.get('turn_id') else None)
             continue
         t = _thread(r)
-        if t not in bound:bound[t] = bind(r)
-        if bound[t]:result.append((r['harness'], *bound[t], 'rolled_up'))
-        else:result.append((r['harness'], r['session'], r['turn_id'], 'own_subagent') if r.get('turn_id') else None)
+        if t not in bound:
+            bound[t] = _bind_subagent_thread(r, parents, turns, first)
+        if bound[t]:
+            result.append((r['harness'], *bound[t], 'rolled_up'))
+        else:
+            result.append((r['harness'], r['session'], r['turn_id'], 'own_subagent') if r.get('turn_id') else None)
     return result
 
 

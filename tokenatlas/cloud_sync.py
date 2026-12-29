@@ -296,6 +296,19 @@ def _retry_delay(headers):
     return RETRY_DELAY
 
 
+def _read_bounded_response(resp):
+    body = bytearray()
+    while len(body) <= MAX_PAGE_BYTES:
+        chunk = resp.read(min(64 * 1024, MAX_PAGE_BYTES + 1 - len(body)))
+        if not chunk:
+            break
+        body += chunk
+    length = resp.headers.get("Content-Length")
+    if len(body) <= MAX_PAGE_BYTES and length is not None and length.strip().isdigit() and int(length) != len(body):
+        raise CloudSyncError("the cloud service's page was cut short (the connection closed early); nothing was stored, try again")
+    return bytes(body)
+
+
 def _get(url, token):
     """(status, headers, body); the service's answer, or CloudSyncError when none arrived.
 
@@ -307,16 +320,7 @@ def _get(url, token):
     for attempt in range(2):
         try:
             with opener.open(req, timeout=TIMEOUT) as resp:
-                body = bytearray()
-                while len(body) <= MAX_PAGE_BYTES:  # one bounded read() may return less than the body without raising
-                    chunk = resp.read(min(64 * 1024, MAX_PAGE_BYTES + 1 - len(body)))
-                    if not chunk:
-                        break
-                    body += chunk
-                length = resp.headers.get("Content-Length")
-                if len(body) <= MAX_PAGE_BYTES and length is not None and length.strip().isdigit() and int(length) != len(body):
-                    raise CloudSyncError("the cloud service's page was cut short (the connection closed early); nothing was stored, try again")
-                return resp.status, resp.headers, bytes(body)
+                return resp.status, resp.headers, _read_bounded_response(resp)
         except urllib.error.HTTPError as exc:
             try:
                 body = exc.read(64 * 1024)
@@ -333,7 +337,7 @@ def _get(url, token):
         except http.client.IncompleteRead:
             raise CloudSyncError("the cloud service's page was cut short (the connection closed early); nothing was stored, try again") from None
         except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
-            raise CloudSyncError(f"the cloud service did not answer ({type(exc).__name__})") from None  # the text can echo request headers
+            raise CloudSyncError(f"the cloud service did not answer ({type(exc).__name__})") from None
 
 
 # --- local store -------------------------------------------------------------------------------------------------------

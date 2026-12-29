@@ -13,6 +13,12 @@ Rules (documented in docs/sessions.md):
     all spend.
   * Malformed lines, and ratings whose session is not in the window, are counted and reported, never fatal.
 """
+from __future__ import annotations
+
+from collections.abc import Callable
+from datetime import datetime
+from typing import Any
+
 from tokenatlas import sessions
 
 SCHEMA = 1
@@ -22,19 +28,19 @@ THRESHOLD = 0.05  # rated share of list-price cost from which `insights` and the
 MIN_UNITS = 3
 
 
-def _usd(cost):
+def _usd(cost: dict[str, Any] | None) -> float | None:
     return float(cost['USD']) if cost and cost.get('USD') is not None else None
 
 
-def _slot():
+def _slot() -> dict[str, Any]:
     return {'units': 0, 'priced_units': 0, 'cost_usd': 0.0}
 
 
-def _group():
+def _group() -> dict[str, Any]:
     return {'by_outcome': {o: _slot() for o in OUTCOMES}, 'units': 0, 'priced_units': 0, 'cost_usd': 0.0}
 
 
-def _add(group, outcome, cost):
+def _add(group: dict[str, Any], outcome: str, cost: float | None) -> None:
     slot = group['by_outcome'][outcome]
     slot['units'] += 1
     group['units'] += 1
@@ -45,7 +51,7 @@ def _add(group, outcome, cost):
         group['cost_usd'] += cost
 
 
-def _finish(group):
+def _finish(group: dict[str, Any]) -> dict[str, Any]:
     by = group['by_outcome']
     cost = group['cost_usd']
     bad = sum(by[o]['cost_usd'] for o in BAD)
@@ -56,7 +62,7 @@ def _finish(group):
     return group
 
 
-def _windowed(records, start, end):
+def _windowed(records: list[dict[str, Any]], start: datetime | None, end: datetime | None) -> list[dict[str, Any]]:
     out = []
     for r in records:
         t = sessions._t(r['ts'])
@@ -65,14 +71,30 @@ def _windowed(records, start, end):
     return out
 
 
-def _collect(inside, price, items):
+def _index_root_trees(inside: list[dict[str, Any]], price: Callable[[dict[str, Any]], Any],
+                      by_root: dict[Any, list[Any]]) -> tuple[dict[str, Any], dict[Any, Any], dict[Any, set[str]]]:
+    nodes, units, scope = {}, {}, {}
+    for root in sorted(by_root):
+        tree = sessions.build_tree(inside, f'{root[0]}:{root[1]}', price=price)
+        index = {sessions.thread_key(n): n for n in sessions.iter_nodes(tree['root']) if n is not tree['root']}
+        for n in sessions.iter_nodes(tree['root']):
+            nodes.setdefault(sessions.thread_key(n), n)
+        latest = {rank[2]['unit']: rank for rank in sorted(by_root[root], key=lambda x: (x[0], x[1]))}
+        sess = {n['id'] for n in sessions.iter_nodes(tree['root']) if n['kind'] in ('main', 'child')}
+        for name, (ts, n, item) in latest.items():
+            units[(root, name)] = (ts, n, item, tree['root_key'], index)
+            scope[(root, name)] = sess
+    return nodes, units, scope
+
+
+def _collect(inside: list[dict[str, Any]], price: Callable[[dict[str, Any]], Any], items: list[dict[str, Any]]) -> dict[str, Any]:
     """Resolve every rating against the trees of `inside`: the unit that owns each thread (latest rating wins, across roots)."""
     by_root, order = {}, 0
     outside = unresolved = 0
     for item in items:
         order += 1
         ts = item.get('ts') if isinstance(item.get('ts'), str) else ''
-        try:  # `S` and `claude:S` name one root: group by the resolved (harness, session)
+        try:
             root = sessions._resolve(inside, item['root_session'])
         except sessions.NotFound:
             outside += 1
@@ -81,22 +103,9 @@ def _collect(inside, price, items):
             unresolved += 1
             continue
         by_root.setdefault(root, []).append((ts, order, item))
-    warnings, nodes, owner, units, scope = [], {}, {}, {}, {}
-    for root in sorted(by_root):
-        tree = sessions.build_tree(inside, f'{root[0]}:{root[1]}', price=price)
-        index = {sessions.thread_key(n): n for n in sessions.iter_nodes(tree['root']) if n is not tree['root']}
-        for n in sessions.iter_nodes(tree['root']):
-            nodes.setdefault(sessions.thread_key(n), n)
-        latest = {}
-        for rank in sorted(by_root[root], key=lambda x: (x[0], x[1])):  # by unit name the latest rating wins
-            latest[rank[2]['unit']] = rank
-        for name, (ts, n, item) in latest.items():
-            units[(root, name)] = (ts, n, item, tree['root_key'], index)
-        sess = {n['id'] for n in sessions.iter_nodes(tree['root']) if n['kind'] in ('main', 'child')}
-        for name in latest:
-            scope[(root, name)] = sess
-    # by thread, across every root, the unit with the latest rating owns it: a thread is never counted twice
-    for uid, (ts, n, item, root_key, index) in sorted(units.items(), key=lambda kv: (kv[1][0], kv[1][1])):
+    nodes, units, scope = _index_root_trees(inside, price, by_root)
+    warnings, owner = [], {}
+    for uid, (_, _, item, root_key, index) in sorted(units.items(), key=lambda kv: (kv[1][0], kv[1][1])):
         for t in item['threads']:
             key = sessions._thread_key_of(t)
             if key == root_key or key not in index:
@@ -110,11 +119,11 @@ def _collect(inside, price, items):
     return dict(units=units, owner=owner, scope=scope, mine=mine, warnings=warnings, outside=outside, unresolved=unresolved)
 
 
-def _worst(a, b):
+def _worst(a: str, b: str) -> str:
     return a if OUTCOMES.index(a) >= OUTCOMES.index(b) else b  # wrong > redo > partial > pass
 
 
-def thread_key_of_record(r):
+def thread_key_of_record(r: dict[str, Any]) -> str:
     """The key of the thread a request belongs to, as `sessions.build_tree` names its nodes."""
     if r['harness'] == 'claude' and r.get('thread_kind') == 'subagent':
         found = next((m.group(1) for m in map(sessions._AGENT_FILE.search, map(sessions._slashed, r.get('sources') or ())) if m), None)
@@ -122,7 +131,8 @@ def thread_key_of_record(r):
     return f"{r['harness']}:{r['session']}"
 
 
-def turn_outcomes(records, price, items, pairs):
+def turn_outcomes(records: list[dict[str, Any]], price: Callable[[dict[str, Any]], Any],
+                  items: list[dict[str, Any]], pairs: list[tuple[dict[str, Any], Any]]) -> dict[Any, str]:
     """{turn: worst outcome} for the turns whose requests ran in rated threads. Ownership is resolved over `records` (the whole history);
     `pairs` are (record, turn or None) for the requests that carry a turn card."""
     if not items:
@@ -141,7 +151,25 @@ def turn_outcomes(records, price, items, pairs):
     return out
 
 
-def summarize(records, price, items, start=None, end=None):
+def _unit_costs(owned_nodes: list[dict[str, Any]]) -> tuple[dict[str, float | None], dict[str, float | None], float | None]:
+    by_model: dict[str, float | None] = {}
+    by_harness: dict[str, float | None] = {}
+    unit_cost, priced = 0.0, False
+    for node in owned_nodes:
+        for m, agg in node['own']['by_model'].items():
+            c = _usd(agg['cost'])
+            by_model.setdefault(m, None)
+            by_harness.setdefault(node['harness'], None)
+            if c is not None:
+                priced = True
+                unit_cost += c
+                by_model[m] = (by_model[m] or 0.0) + c
+                by_harness[node['harness']] = (by_harness[node['harness']] or 0.0) + c
+    return by_model, by_harness, (unit_cost if priced else None)
+
+
+def summarize(records: list[dict[str, Any]], price: Callable[[dict[str, Any]], Any],
+              items: list[dict[str, Any]], start: datetime | None = None, end: datetime | None = None) -> dict[str, Any]:
     """Aggregate rated units across root sessions. `items` is a sessions.Outcomes list (v0/v1 lines of every root)."""
     inside = _windowed(records, start, end)
     total_cost, priced_requests = 0.0, 0
@@ -154,22 +182,12 @@ def summarize(records, price, items, start=None, end=None):
     units, mine, warnings, outside, unresolved = got['units'], got['mine'], got['warnings'], got['outside'], got['unresolved']
     total, models, harnesses = _group(), {}, {}
     units_n = 0
-    for uid, (ts, n, item, root_key, index) in units.items():
+    for uid, (_, _, item, _, _) in units.items():
         if uid not in mine:
             continue
         units_n += 1
-        by_model, by_harness, unit_cost, priced = {}, {}, 0.0, False
-        for node in mine[uid]:
-            for m, agg in node['own']['by_model'].items():
-                c = _usd(agg['cost'])
-                by_model.setdefault(m, None)
-                by_harness.setdefault(node['harness'], None)
-                if c is not None:
-                    priced = True
-                    unit_cost += c
-                    by_model[m] = (by_model[m] or 0.0) + c
-                    by_harness[node['harness']] = (by_harness[node['harness']] or 0.0) + c
-        _add(total, item['outcome'], unit_cost if priced else None)
+        by_model, by_harness, unit_cost = _unit_costs(mine[uid])
+        _add(total, item['outcome'], unit_cost)
         for key, c in by_model.items():
             _add(models.setdefault(key, _group()), item['outcome'], c)
         for key, c in by_harness.items():
@@ -190,20 +208,20 @@ def summarize(records, price, items, start=None, end=None):
     return out
 
 
-def shown(result):
+def shown(result: dict[str, Any]) -> bool:
     """Whether the report and `insights` show the summary: enough rated units covering enough of the cost in the window."""
     return bool(result['units'] >= MIN_UNITS and result['coverage'] is not None and result['coverage'] >= THRESHOLD)
 
 
-def _money(x):
+def _money(x: float | None) -> str:
     return 'n/a' if x is None else f'${x:,.2f}'
 
 
-def _pct(x):
+def _pct(x: float | None) -> str:
     return 'n/a' if x is None else f'{x:.1%}'
 
 
-def render_text(result):
+def render_text(result: dict[str, Any]) -> str:
     w = result['window']
     span = f"{w['start'] or 'first request'} to {w['end'] or 'last request'}" if w['start'] or w['end'] else 'all history'
     lines = ['Cost per outcome (rated units, API-equivalent list price, not what was paid)', f'Window: {span}']

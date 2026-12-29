@@ -54,26 +54,32 @@ def cause_label(cause):
 CACHE_MODEL_LABEL = {'explicit_ttl': 'explicit 5m/1h cache', 'implicit': 'implicit cache', 'none': 'no cache counters'}
 
 
+def _harness_cache_entry(name, records, inside, causes_by_harness):
+    model = harnesses.HARNESSES[name]['cache_model']
+    mine, excluded = [], 0
+    for r in records:
+        if r['harness'] == name and inside(r):
+            if r.get('id_synthetic'):
+                excluded += 1
+            else:
+                mine.append(r)
+    analysed = model in ('explicit_ttl', 'implicit')
+    entry = dict(harness=name, label=harnesses.HARNESSES[name]['label'], cache_model=model,
+                 status='analysed' if analysed else 'not_applicable',
+                 reason=None if analysed else NOT_APPLICABLE_REASON['none'],
+                 requests=len(mine), excluded_ambiguous_requests=excluded,
+                 cache_read_tokens=sum(_int((r.get('tokens') or {}).get('cache_read')) for r in mine),
+                 cache_write_tokens=sum(_int((r.get('tokens') or {}).get('cache_write')) for r in mine))
+    if analysed:
+        entry['recache_requests'] = causes_by_harness.get(name, 0)
+        entry['analysis'] = 'ttl_what_if' if model == 'explicit_ttl' else 'implicit_cache'
+    return entry
+
+
 def _by_harness(records, inside, causes_by_harness):
     """One entry per harness: its cache model (from the capability registry), whether `cache` analysed it and why not, and what it logged
     in the window. `analysed` harnesses carry the requests and re-caches counted; the others only their request and cache counters."""
-    out = []
-    for name in harnesses.NAMES:
-        model = harnesses.HARNESSES[name]['cache_model']
-        mine = [r for r in records if r['harness'] == name and inside(r) and not r.get('id_synthetic')]  # as in `applicable`: ambiguous identities are left out
-        excluded = sum(1 for r in records if r['harness'] == name and inside(r) and r.get('id_synthetic'))
-        analysed = model in ('explicit_ttl', 'implicit')
-        entry = dict(harness=name, label=harnesses.HARNESSES[name]['label'], cache_model=model,
-                     status='analysed' if analysed else 'not_applicable',
-                     reason=None if analysed else NOT_APPLICABLE_REASON['none'],
-                     requests=len(mine), excluded_ambiguous_requests=excluded,
-                     cache_read_tokens=sum(_int((r.get('tokens') or {}).get('cache_read')) for r in mine),
-                     cache_write_tokens=sum(_int((r.get('tokens') or {}).get('cache_write')) for r in mine))
-        if analysed:
-            entry['recache_requests'] = causes_by_harness.get(name, 0)
-            entry['analysis'] = 'ttl_what_if' if model == 'explicit_ttl' else 'implicit_cache'
-        out.append(entry)
-    return out
+    return [_harness_cache_entry(name, records, inside, causes_by_harness) for name in harnesses.NAMES]
 
 
 def _int(value):

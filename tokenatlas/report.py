@@ -493,53 +493,9 @@ def _public_environment(value, redact):
     return out or None
 
 
-def build_report(records, source_status, timezone_name='Europe/Stockholm', redact=True, prompt_texts=None, table=None, lang='auto',
-                 prompt_context=None, prompt_inputs=None, now=None, credit_table=None, demo=False, limit_hits=None, universe=None, quota=True, all_hits=None, quota_events=None, claude_quota=None, quota_snapshots=None, budgets=None, assigned=None, whole_assigned=None, profile=None, view=None, local_sources=None, include_activity=True, activity_max_turns=120, outcome_items=None):
-    """prompt_texts ({(harness, session, turn_id): text or None} from prompt_store) and prompt_context ({key: turn_context dict}) are for
-    prompt_inputs ({key: input count or None}) are for private reports only (any of them with redact=True raises);
-    credit_table is the ChatGPT credit rate card behind `credit_classes` and the credits fact (None = packaged credits.json); table is the price table behind the `price_classes` unit prices (None = packaged prices). `insights` holds the cost facts (insights.py) for the
-    last 30 days before `now` (default: the current time) and for all given records, computed here and never following the page filters; model names
-    go through the same redaction as the rows. A private report with texts or contexts also carries `prompt_resume` ({id: {command, codex_link}}, resume.py),
-    and demo=True marks it as a fictional demo (the page then explains instead of opening or copying).
-    view=None loads the saved display defaults; callers with a custom state directory pass its view explicitly.
-    lang=auto (including omission) uses the saved language before browser detection; explicit sv/en wins."""
-    from tokenatlas import view as report_view
-    view = report_view.for_report(view, redact=redact)
-    # Automatic/omitted uses the saved preference; an explicit language wins.
-    lang = view['lang'] if lang == 'auto' else lang
-    if lang not in LANGS:
-        raise ValueError(f'unknown report language {lang!r}; use one of {", ".join(LANGS)}')
-    if redact and (prompt_texts is not None or prompt_context is not None or prompt_inputs is not None):
-        raise ValueError('prompt text, turn context and input counts cannot be included in a redacted report')
-    table = table or pricing.load_prices()
-    credit_table = credit_table or credit_rates.packaged()
-    zone = ZoneInfo(timezone_name)
-    given, given_assigned = records, assigned
-    original_records = list(records or ())
-    original_assigned = None if assigned is None else {_record_key(record): value for record, value in zip(original_records, assigned)}
-    records, annotated_universe, quota_events = _annotate_records(original_records, universe, quota_events or ())
-    if universe is not None:
-        universe = annotated_universe
-    assignment_by_row = original_assigned
-    records = sorted(records, key=lambda r: (r['ts'], r['harness'], r['id']))
-    if assignment_by_row is not None:assigned = [assignment_by_row[_record_key(r)] for r in records]
-    del assignment_by_row
-    if isinstance(given, list) and len(given) == len(records) and all(a is b for a, b in zip(records, given)):
-        records = given  # the caller's own list, already annotated and in order: results shared with collect's top step stay reusable (TOKEN-189)
-        if given_assigned is not None:
-            assigned = given_assigned
-    is_public_model = public_model_checker(pricing.load_prices(), credit_rates.packaged()) if redact else None  # the packaged tables, never a caller-supplied one: they decide what is public
-    aliases = {}
-    def alias(kind, value):
-        if value in (None, '', 'unknown'):
-            return None
-        table = aliases.setdefault(kind, {})
-        if value not in table:
-            table[value] = (f'\x01{CODES[kind]}{len(table) + 1:03d}' if kind in CODES
-                            else f'{kind} {len(table) + 1:03d}')
-        return table[value]
+def _resolve_project_labels(records):
     named = {}
-    for r in records:  # the resolved project's label (projects.py) when the records carry one, else the directory's name
+    for r in records:
         if r.get('project_id') and r['project_id'] not in named:
             named[r['project_id']] = r.get('project_label') if 'project_path' in r and r.get('project_label') else None
     projects = sorted(named)
@@ -550,6 +506,22 @@ def build_report(records, source_status, timezone_name='Europe/Stockholm', redac
         if counts[label] > 1:
             seen[label] += 1
             labels[key] = f'{label} · {seen[label]}'
+    return labels
+
+
+def _make_report_redactor(redact):
+    is_public_model = public_model_checker(pricing.load_prices(), credit_rates.packaged()) if redact else None
+    aliases = {}
+
+    def alias(kind, value):
+        if value in (None, '', 'unknown'):
+            return None
+        tbl = aliases.setdefault(kind, {})
+        if value not in tbl:
+            tbl[value] = (f'\x01{CODES[kind]}{len(tbl) + 1:03d}' if kind in CODES
+                          else f'{kind} {len(tbl) + 1:03d}')
+        return tbl[value]
+
     def metadata(kind, value, record=None):
         if value is None or not redact:
             return value
@@ -562,270 +534,222 @@ def build_report(records, source_status, timezone_name='Europe/Stockholm', redac
         else:
             public = isinstance(value, str) and value in PUBLIC_NAMES[kind]
         return value if public else alias(kind, str(value))
-    assigned = prompts.assign_prompts(records) if assigned is None else assigned
-    whole_assigned_arg = whole_assigned
-    whole, whole_assigned = records, assigned  # the history quota shares are computed over: account-wide counters need every request
-    if universe is not None:  # a filtered report: the cards use the whole history's assignment, as the limit hits do
-        whole, whole_assigned = universe, whole_assigned_arg if whole_assigned_arg is not None else prompts.assign_prompts(universe)
-        full = {prompts.ident(r): a for r, a in zip(universe, whole_assigned)}
-        assigned = [full.get(prompts.ident(r), a) for r, a in zip(records, assigned)]
-    with progress.step('Build report rows'):
-        shown = {}  # prompt key -> ordinal, numbered by first appearance in row order
-        rows = []
-        for index, record in enumerate(records):
-            dt = datetime.fromisoformat(record['ts']).astimezone(zone)
-            row = {key: metadata(key, record.get(key), record) for key in
-                   ('harness', 'provider', 'model', 'effort', 'thread_kind', 'origin', 'turn_confidence', 'plan')}
-            oid = alias('Observation', record.get('id')) if redact else record.get('id')
-            row['id'] = None if oid is None else int(oid.rsplit(' ', 1)[1]) if redact else oid
-            for key, kind in (('session', 'Session'),
-                               ('parent_session', 'Session'), ('turn_id', 'Tur'), ('agent', 'Agent')):
-                value = record.get(key)
-                if key in ('session', 'parent_session') and value not in (None, '', 'unknown'):
-                    value = f"{record['harness']}:{value}"
-                row[key] = alias(kind, value) if redact else value
-            unit, cw1h = pricing.price_vector(record, table)
-            found = assigned[index]
-            key = found and tuple(found[:3])  # a tuple, never joined: ids may contain ':' and must not collide
-            if key and key not in shown:
-                shown[key] = len(shown)
-            row.update(prompt=key and shown[key], unit_prices=unit, credit_rates=credit_rates.credit_vector(record, credit_table), cw1h=cw1h, ts=record['ts'], ms=(dt - EPOCH) // timedelta(milliseconds=1),
-                       off=int(dt.utcoffset().total_seconds() // 60),
-                       project_id=alias('Projekt', record.get('project_id')),
-                       project_label=(alias('Projekt', record.get('project_id')) if redact else
-                                      labels.get(record.get('project_id'), UNKNOWN_PROJECT)),
-                       tokens={key: record['tokens'].get(key) for key in ALL_FIELDS},
-                       complete=bool(record['complete']), id_synthetic=bool(record['id_synthetic']),
-                       interrupted='interrupted' in (record.get('flags') or ()),
-                       warnings=[metadata('Varning', x) for x in record.get('warnings', [])],
-                       environment=_public_environment(record.get('environment'), redact)
-                       if isinstance(record.get('provider'), str) and record['provider'].casefold() == 'berget' else None)
-            rows.append(row)
-    turn_outcome = {}
-    if outcome_items:  # the outcome badge of a turn card: the worst rating among the threads that ran its requests (ordinal -> outcome; no ids)
-        with progress.step('Turn outcomes'):
-            turn_outcome = outcomes_mod.turn_outcomes(whole, lambda obs: pricing.price_observation(obs, table), outcome_items,
-                                                      [(r, row['prompt']) for r, row in zip(records, rows) if row['prompt'] is not None])
+
+    return alias, metadata
+
+
+def _row_id_and_refs(record, redact, alias):
+    oid = alias('Observation', record.get('id')) if redact else record.get('id')
+    out = {'id': None if oid is None else int(oid.rsplit(' ', 1)[1]) if redact else oid}
+    for key, kind in (('session', 'Session'), ('parent_session', 'Session'), ('turn_id', 'Tur'), ('agent', 'Agent')):
+        value = record.get(key)
+        if key in ('session', 'parent_session') and value not in (None, '', 'unknown'):
+            value = f"{record['harness']}:{value}"
+        out[key] = alias(kind, value) if redact else value
+    return out
+
+
+def _build_one_report_row(record, found, shown, zone, table, credit_table, redact, alias, metadata, labels):
+    dt = datetime.fromisoformat(record['ts']).astimezone(zone)
+    row = {key: metadata(key, record.get(key), record) for key in
+           ('harness', 'provider', 'model', 'effort', 'thread_kind', 'origin', 'turn_confidence', 'plan')}
+    row.update(_row_id_and_refs(record, redact, alias))
+    unit, cw1h = pricing.price_vector(record, table)
+    key = found and tuple(found[:3])
+    if key and key not in shown:
+        shown[key] = len(shown)
+    is_berget = isinstance(record.get('provider'), str) and record['provider'].casefold() == 'berget'
+    row.update(
+        prompt=key and shown[key], unit_prices=unit, credit_rates=credit_rates.credit_vector(record, credit_table),
+        cw1h=cw1h, ts=record['ts'], ms=(dt - EPOCH) // timedelta(milliseconds=1),
+        off=int(dt.utcoffset().total_seconds() // 60),
+        project_id=alias('Projekt', record.get('project_id')),
+        project_label=(alias('Projekt', record.get('project_id')) if redact else labels.get(record.get('project_id'), UNKNOWN_PROJECT)),
+        tokens={k: record['tokens'].get(k) for k in ALL_FIELDS},
+        complete=bool(record['complete']), id_synthetic=bool(record['id_synthetic']),
+        interrupted='interrupted' in (record.get('flags') or ()),
+        warnings=[metadata('Varning', x) for x in record.get('warnings', [])],
+        environment=_public_environment(record.get('environment'), redact) if is_berget else None,
+    )
+    return row
+
+
+def _build_coverage_payload(source_status, rows, redact):
     coverage = {key: source_status.get(key) for key in COVERAGE_FIELDS}
     coverage.update(coverage_complete=False, billing_verified=False)
     coverage['imports'] = [{key: imp.get(key) for key in IMPORT_FIELDS} for imp in source_status.get('imports', [])]
-    coverage['remote_sync'] = [] if redact else remote_state.failing(source_status.get('remote_sync'))  # failing hosts (TOKEN-198); host tags stay out of shared reports
-    coverage['cloud'] = {k: v for k, v in source_status['cloud'].items() if k != 'incomplete_sessions'} if source_status.get('cloud') else None  # cloud freshness (TOKEN-210) and gaps (TOKEN-212): counts and times, never ids
-    coverage['files_by_harness'] = source_status.get('files_by_harness') or {}  # counts only, never paths (#151)
+    coverage['remote_sync'] = [] if redact else remote_state.failing(source_status.get('remote_sync'))
+    coverage['cloud'] = {k: v for k, v in source_status['cloud'].items() if k != 'incomplete_sessions'} if source_status.get('cloud') else None
+    coverage['files_by_harness'] = source_status.get('files_by_harness') or {}
     coverage['ranges'] = []
     for harness in sorted({r['harness'] for r in rows}):
         group = [r for r in rows if r['harness'] == harness]
         coverage['ranges'].append(dict(harness=harness, observations=len(group),
                                        first_event=group[0]['ts'], last_event=group[-1]['ts']))
-    now = now or datetime.now(timezone.utc)
-    display = lambda provider, model: metadata('model', model, {'provider': provider})
-    memo = {'assigned': {id(r): a for r, a in zip(whole, whole_assigned)}}
-    cost_of = insights.memo_cost(table, memo)
-    plan_facts = subscription_plans.plan_facts(records, table, assigned=assigned)
-    if redact:
-        for fact in plan_facts.get('plans', []):
-            raw = fact.get('plan')
-            if raw not in _plan_public_names() and raw != 'unknown':
-                safe = alias('plan', raw)
-                fact['plan'] = safe
-                fact['label'] = safe
-    outcome_summaries = {}
-    if outcome_items and universe is None:  # a filtered report would show the whole history's ratings
-        with progress.step('Cost per outcome'):
-            price_of = lambda obs: pricing.price_observation(obs, table)
-            for wid, start, end in (('30d', now - timedelta(days=INSIGHT_DAYS), now), ('all', None, None)):
-                outcome_summaries[wid] = outcomes_mod.summarize(whole, price_of, outcome_items, start, end)
-    # one captured `now` is the exclusive end of the 30-day window: later-dated observations are not 'the last 30 days'
-    with progress.step('Quota shares and cost insights'):
-        snapshots = shared.call(quota_share.snapshots_from_records, whole, whole_assigned, quota_events or (), claude=claude_quota) if quota else []  # one per window per request that carries a quota
-        if quota:
-            status_rows = quota_status.collect(whole, quota_events or (), claude=claude_quota, now=now, snapshots=snapshots, extra_snapshots=quota_snapshots)
-        else:
-            status_rows = None
-        shares = quota_share.turn_shares(whole, snapshots, table, cost_of) if snapshots else None
-        windows = []
-        for wid, start, end in (('30d', now - timedelta(days=INSIGHT_DAYS), now), ('all', None, None)):
-            found = insights.cost_facts(records, table, start, end, name=display, memo=memo, credit_table=credit_table, hits=limit_hits, universe=universe, quota=shares)
-            next_actions = actions_mod.build(found)  # keys and numbers only: the page renders the texts in its own languages (TOKEN-106)
-            windows.append(dict(id=wid, **insights.public(insights.add_outcomes(found, outcome_summaries.get(wid))), actions=next_actions))
-    with progress.step('Cache spend'):
-        cache_windows = []
-        in_scope = {prompts.ident(r) for r in records} if universe is not None else None  # a filtered report counts only its own rows, with the whole history as thread context
-        for wid, start, end in (('30d', now - timedelta(days=INSIGHT_DAYS), now), ('all', None, None)):
-            found = cache_spend.analyze(whole, table, start, end, top=5, memo=memo, counted=in_scope, keep_ids=True)
-            implicit = found.get('implicit_cache')
-            found = {k: found[k] for k in ('schema', 'provenance', 'window', 'applicable', 'cache_write_cost_usd', 'total_cost_usd', 'cache_write_share', 'recache_cost_usd', 'causes', 'resume_tax', 'ttl_what_if')}  # prose (assumptions, notes) lives in the page's i18n, not the payload  # no per-model table: model names would need the redaction the cost facts apply
-            found['idle_recache_sessions'] = [dict({k: v for k, v in x.items() if k not in ('session', 'session_id')}, session=alias('Session', f"{x['harness']}:{x['session_id']}") if redact else f"{x['harness']}:{x['session_id']}") for x in found.pop('resume_tax')]
-            found['ttl_what_if'] = {k: v for k, v in found['ttl_what_if'].items() if k != 'note'}
-            if isinstance(implicit, dict):
-                found['implicit_cache'] = {
-                    'applicable': implicit['applicable'],
-                    'total_cost_usd': implicit['total_cost_usd'],
-                    'recache_requests': implicit['recache_requests'],
-                    'lost_tokens': implicit['lost_tokens'],
-                    'penalty_cost_usd': implicit['penalty_cost_usd'],
-                    'causes': implicit['causes'],
-                    'sessions': [
-                        dict(
-                            {k: v for k, v in x.items() if k not in ('session', 'session_id', 'project')},
-                            session=alias('Session', f"{x['harness']}:{x['session_id']}") if redact else f"{x['harness']}:{x['session_id']}",
-                        )
-                        for x in implicit.get('sessions') or ()
-                    ],
-                }
-            cache_windows.append(dict(id=wid, **found))
-    outcome_windows = []
-    for wid, found in outcome_summaries.items():
-        keep = ['schema', 'window', 'units', 'unpriced_units', 'rated_cost_usd', 'total_cost_usd', 'coverage', 'total', 'by_harness',
-                'malformed_lines', 'units_outside_window', 'units_unresolved', 'threshold', 'min_units', 'shown']
-        if not redact:
-            keep.append('by_model')  # model names stay out of shared reports
-        outcome_windows.append(dict(id=wid, **{k: found[k] for k in keep}))
-    if not any(w['units'] for w in outcome_windows):
-        outcome_windows = []
-    # the page's energy card (filter-following) sums tokens x per-class constant x a multiplier per (provider, model); Claude tiers and models with a published
-    # vendor figure have one (the rest is the fallback, multiplier 1), keyed by the provider and model names as the rows carry them (after redaction)
-    weights, factor_sources = {}, {}
-    for record, row in zip(records, rows):
-        mult, src = energy.factor(record.get('provider'), record.get('model'))
-        if src != 'fallback':
-            weights.setdefault(row['provider'], {})[row['model']] = mult
-            factor_sources.setdefault(row['provider'], {})[row['model']] = src
-    usage = _usage_payload(records, rows, assigned, shown, prompt_texts, prompt_context, redact, profile, table)
-    # Shared reports deliberately omit work context; the client summary uses
-    # fixed labels and aggregate row associations only.
-    if redact:
-        usage['groups'] = []
-    request_meta_dict, request_meta_idx = {'speed': [], 'service_tier': []}, {'speed': [], 'service_tier': []}
-    request_meta_lookup = {'speed': {}, 'service_tier': {}}
+    return coverage
+
+
+def _format_cache_session(x, redact, alias, drop_keys):
+    raw_sid = f"{x['harness']}:{x['session_id']}"
+    return dict({k: v for k, v in x.items() if k not in drop_keys}, session=alias('Session', raw_sid) if redact else raw_sid)
+
+
+def _build_cache_windows(whole, records, universe, table, now, memo, redact, alias):
+    cache_windows = []
+    in_scope = {prompts.ident(r) for r in records} if universe is not None else None
+    keep_keys = ('schema', 'provenance', 'window', 'applicable', 'cache_write_cost_usd', 'total_cost_usd',
+                 'cache_write_share', 'recache_cost_usd', 'causes', 'resume_tax', 'ttl_what_if')
+    for wid, start, end in (('30d', now - timedelta(days=INSIGHT_DAYS), now), ('all', None, None)):
+        found = cache_spend.analyze(whole, table, start, end, top=5, memo=memo, counted=in_scope, keep_ids=True)
+        implicit = found.get('implicit_cache')
+        found = {k: found[k] for k in keep_keys}
+        found['idle_recache_sessions'] = [_format_cache_session(x, redact, alias, ('session', 'session_id')) for x in found.pop('resume_tax')]
+        found['ttl_what_if'] = {k: v for k, v in found['ttl_what_if'].items() if k != 'note'}
+        if isinstance(implicit, dict):
+            found['implicit_cache'] = {
+                'applicable': implicit['applicable'], 'total_cost_usd': implicit['total_cost_usd'],
+                'recache_requests': implicit['recache_requests'], 'lost_tokens': implicit['lost_tokens'],
+                'penalty_cost_usd': implicit['penalty_cost_usd'], 'causes': implicit['causes'],
+                'sessions': [_format_cache_session(x, redact, alias, ('session', 'session_id', 'project')) for x in implicit.get('sessions') or ()],
+            }
+        cache_windows.append(dict(id=wid, **found))
+    return cache_windows
+
+
+def _build_outcome_windows(outcome_summaries, redact):
+    keep = ['schema', 'window', 'units', 'unpriced_units', 'rated_cost_usd', 'total_cost_usd', 'coverage', 'total', 'by_harness',
+            'malformed_lines', 'units_outside_window', 'units_unresolved', 'threshold', 'min_units', 'shown']
+    if not redact:
+        keep.append('by_model')
+    windows = [dict(id=wid, **{k: found[k] for k in keep}) for wid, found in outcome_summaries.items()]
+    return windows if any(w['units'] for w in windows) else []
+
+
+def _build_request_meta(records, redact):
+    meta_dict, meta_idx = {'speed': [], 'service_tier': []}, {'speed': [], 'service_tier': []}
+    meta_lookup = {'speed': {}, 'service_tier': {}}
     for record in records:
         tariff = record.get('tariff') if isinstance(record.get('tariff'), dict) else {}
         for field in ('speed', 'service_tier'):
             value = tariff.get(field)
-            if not isinstance(value, str) or not value:
-                request_meta_idx[field].append(None)
+            if not isinstance(value, str) or not value or (redact and value not in PUBLIC_NAMES[field]):
+                meta_idx[field].append(None)
                 continue
-            if redact and value not in PUBLIC_NAMES[field]:
-                value = None
-            if value is None:
-                request_meta_idx[field].append(None)
-                continue
-            index = request_meta_lookup[field].get(value)
+            index = meta_lookup[field].get(value)
             if index is None:
-                request_meta_dict[field].append(value)
-                index = len(request_meta_dict[field]) - 1
-                request_meta_lookup[field][value] = index
-            request_meta_idx[field].append(index)
+                meta_dict[field].append(value)
+                index = len(meta_dict[field]) - 1
+                meta_lookup[field][value] = index
+            meta_idx[field].append(index)
+    return dict(dict=meta_dict, idx=meta_idx)
 
-    # This is the earliest retained usage observation assigned to a prompt, not necessarily user-input time.
-    observed_starts = {}
-    observed_start_instants = {}
+
+def _build_observed_starts(records, assigned, shown, zone):
+    observed_starts, instants = {}, {}
     for record, found in zip(records, assigned):
-        key = tuple(found[:3]) if found else None
-        ordinal = shown.get(key) if key else None
+        ordinal = shown.get(tuple(found[:3])) if found else None
         if ordinal is None:
             continue
         instant = datetime.fromisoformat(record['ts'])
-        if ordinal not in observed_start_instants or instant < observed_start_instants[ordinal]:
-            observed_start_instants[ordinal] = instant
+        if ordinal not in instants or instant < instants[ordinal]:
+            instants[ordinal] = instant
             observed_starts[str(ordinal)] = instant.astimezone(zone).date().isoformat()
+    return observed_starts
 
+
+def _build_analytics_metadata(records, assigned, shown, zone, prompt_context, redact):
     activity_dimensions = ('shell', 'edits', 'web', 'subagents')
-    retained_contexts = [
-        context for key, context in (prompt_context or {}).items()
-        if not redact and context and tuple(key) in shown
-    ]
+    retained_contexts = [c for k, c in (prompt_context or {}).items() if not redact and c and tuple(k) in shown]
     turns_with_activity = sum(
-        1 for context in retained_contexts
-        if isinstance(context.get('activity'), dict)
-        and any(isinstance(context['activity'].get(field), int)
-                and not isinstance(context['activity'].get(field), bool)
-                for field in activity_dimensions)
+        1 for c in retained_contexts
+        if isinstance(c.get('activity'), dict)
+        and any(isinstance(c['activity'].get(f), int) and not isinstance(c['activity'].get(f), bool) for f in activity_dimensions)
     )
-    analytics_metadata = dict(
-        request_meta=dict(dict=request_meta_dict, idx=request_meta_idx),
+    return dict(
+        request_meta=_build_request_meta(records, redact),
         efficiency=dict(
             auto_review=[r.get('model') == 'codex-auto-review' for r in records],
             rolled_up=[bool(a and a[3] == 'rolled_up') for a in assigned],
         ),
-        observed_turn_start_dates=observed_starts,
+        observed_turn_start_dates=_build_observed_starts(records, assigned, shown, zone),
         activity_coverage=dict(
             source='opt_in_top_k_turn_context', retained_context_turns=len(retained_contexts),
             turns_with_activity=turns_with_activity, dimensions=list(activity_dimensions),
             full_tool_events=False, skills=False,
         ),
     )
-    report = dict(version=2, generated_at=now.isoformat(), view=view, capabilities=harnesses.capabilities(resume=False),
-                  timezone=timezone_name, lang=lang, privacy='redacted' if redact else 'local',
-                  prices_retrieved=table.get('retrieved_on'),
-                  columns=encode_columns(rows), coverage=coverage, analytics_metadata=analytics_metadata,
-                  energy=dict(per_1k=energy.PER_1K, uncertainty=energy.UNCERTAINTY, tier_multipliers=energy.TIERS, multipliers=weights, factor_sources=factor_sources,
-                              vendor_factors=energy.VENDOR_FACTORS, reference_mwh=energy.REFERENCE_MWH,
-                              environmental_reference=dict(
-                                  water_direct_l_per_kwh=list(energy.WATER_DIRECT_L_PER_KWH),
-                                  water_indirect_l_per_kwh=list(energy.WATER_INDIRECT_L_PER_KWH),
-                                  co2e_kg_per_kwh=list(energy.CO2E_KG_PER_KWH),
-                                  scope='us_grid_only',
-                                  sum_water=False,
-                              )),
-                  insights=dict(days=INSIGHT_DAYS, big_turn=insights.BIG_TURN, windows=windows,
-                                plans=plan_facts.get('plans', []), plan_note=plan_facts.get('note')),
-                  cache_spend=dict(days=INSIGHT_DAYS, windows=cache_windows),
-                  outcomes=dict(days=INSIGHT_DAYS, windows=outcome_windows, turns={str(k): v for k, v in sorted(turn_outcome.items())}) if outcome_windows or turn_outcome else None,
-                  usage=usage)
+
+
+def _redact_messages_trend(mt, metadata, display):
+    def _clean_models(items):
+        out = []
+        for item in items or ():
+            row = dict(item)
+            raw_p, raw_m, raw_h = row.get('provider'), row.get('model'), row.get('harness')
+            row['harness'] = metadata('harness', raw_h, {'harness': raw_h})
+            row['provider'] = metadata('provider', raw_p, {'provider': raw_p})
+            row['model'] = display(raw_p, raw_m)
+            out.append(row)
+        return out
+
+    def _clean_harnesses(items):
+        return [dict(item, harness=metadata('harness', item.get('harness'), {'harness': item.get('harness')})) for item in (items or ())]
+
+    return dict(
+        mt,
+        totals=dict(mt['totals'], by_model=_clean_models(mt['totals'].get('by_model')), by_harness=_clean_harnesses(mt['totals'].get('by_harness'))),
+        buckets=[dict(b, by_model=_clean_models(b.get('by_model')), by_harness=_clean_harnesses(b.get('by_harness'))) for b in mt['buckets']],
+    )
+
+
+def _align_report_assignments(records, universe, assigned, whole_assigned):
+    assigned = prompts.assign_prompts(records) if assigned is None else assigned
+    if universe is None:
+        return assigned, records, assigned
+    whole_assn = whole_assigned if whole_assigned is not None else prompts.assign_prompts(universe)
+    full = {prompts.ident(r): a for r, a in zip(universe, whole_assn)}
+    return [full.get(prompts.ident(r), a) for r, a in zip(records, assigned)], universe, whole_assn
+
+
+def _prepare_report_records(records, universe, quota_events, assigned, whole_assigned):
+    given, given_assigned = records, assigned
+    original_records = list(records or ())
+    original_assigned = None if assigned is None else {_record_key(r): v for r, v in zip(original_records, assigned)}
+    records, annotated_universe, quota_events = _annotate_records(original_records, universe, quota_events or ())
+    if universe is not None:
+        universe = annotated_universe
+    records = sorted(records, key=lambda r: (r['ts'], r['harness'], r['id']))
+    if original_assigned is not None:
+        assigned = [original_assigned[_record_key(r)] for r in records]
+    if isinstance(given, list) and len(given) == len(records) and all(a is b for a, b in zip(records, given)):
+        records = given
+        if given_assigned is not None:
+            assigned = given_assigned
+    assigned, whole, whole_assn = _align_report_assignments(records, universe, assigned, whole_assigned)
+    return records, universe, quota_events, assigned, whole, whole_assn
+
+
+def _attach_quota_and_trends(report, records, assigned, whole, whole_assigned, quota_events, claude_quota,
+                             status_rows, table, zone, memo, now, redact, alias, metadata, display, quota):
     if quota:
-        report['quota_status'] = quota_status.redact(
-            status_rows, shared=redact,
-            account_alias=lambda value: alias('limit', value),
-            plan_alias=lambda value: value if value in _plan_public_names() else alias('plan', value),
-        )
-        qh_raw = quota_history.build_window_history(
-            whole, quota_events or (), table=table, assigned=whole_assigned,
-            claude_sidecar=claude_quota, tz=zone, memo=memo, now=now,
-        )
+        plan_alias = lambda value: value if value in _plan_public_names() else alias('plan', value)
+        report['quota_status'] = quota_status.redact(status_rows, shared=redact, account_alias=lambda v: alias('limit', v), plan_alias=plan_alias)
+        qh_raw = quota_history.build_window_history(whole, quota_events or (), table=table, assigned=whole_assigned, claude_sidecar=claude_quota, tz=zone, memo=memo, now=now)
         if qh_raw.get('five_hour') or qh_raw.get('weekly'):
             report['quota_history'] = quota_history.redact(
-                qh_raw, shared=redact,
-                account_alias=lambda value: alias('limit', value),
-                plan_alias=lambda value: value if value in _plan_public_names() else alias('plan', value),
-                project_alias=lambda value: alias('Projekt', value),
-                session_alias=lambda h, s: alias('Session', f'{h}:{s}'),
+                qh_raw, shared=redact, account_alias=lambda v: alias('limit', v), plan_alias=plan_alias,
+                project_alias=lambda v: alias('Projekt', v), session_alias=lambda h, s: alias('Session', f'{h}:{s}'),
             )
     if records:
         mt = usage_mod.messages_trend(records, assigned, table, by='day', tz=zone, memo=memo, now=now)
         if mt.get('buckets'):
-            if redact:
-                def _clean_mt_models(items):
-                    out = []
-                    for item in items or ():
-                        row = dict(item)
-                        raw_p, raw_m, raw_h = row.get('provider'), row.get('model'), row.get('harness')
-                        row['harness'] = metadata('harness', raw_h, {'harness': raw_h})
-                        row['provider'] = metadata('provider', raw_p, {'provider': raw_p})
-                        row['model'] = display(raw_p, raw_m)
-                        out.append(row)
-                    return out
-                def _clean_mt_harnesses(items):
-                    return [dict(item, harness=metadata('harness', item.get('harness'), {'harness': item.get('harness')})) for item in (items or ())]
-                mt = dict(
-                    mt,
-                    totals=dict(mt['totals'], by_model=_clean_mt_models(mt['totals'].get('by_model')), by_harness=_clean_mt_harnesses(mt['totals'].get('by_harness'))),
-                    buckets=[dict(b, by_model=_clean_mt_models(b.get('by_model')), by_harness=_clean_mt_harnesses(b.get('by_harness'))) for b in mt['buckets']],
-                )
-            report['messages_trend'] = mt
+            report['messages_trend'] = _redact_messages_trend(mt, metadata, display) if redact else mt
     ag_buckets = usage_mod.antigravity_buckets(whole, table, now=now, quota_events=quota_events or (), memo=memo)
     if ag_buckets:
         report['antigravity_buckets'] = ag_buckets
-    if not redact and include_activity and local_sources:
-        with progress.step('Tool, skill and LOC activity'):
-            act = activity_mod.build_activity(
-                records, assigned, table, local=local_sources,
-                universe=(whole, whole_assigned) if universe is not None else None,
-                by='day', tz=zone, max_turns=activity_max_turns, memo=memo,
-            )
-            totals_act = act.get('totals') or {}
-            if (act.get('coverage') or {}).get('turns_read') or totals_act.get('tool_calls') or totals_act.get('edits'):
-                report['activity'] = act
+
+
+def _attach_prompt_maps(report, shown, prompt_texts, prompt_context, prompt_inputs, whole_assigned):
     if prompt_texts is not None:
         report['prompt_texts'] = {shown[tuple(k)]: t for k, t in prompt_texts.items() if t and tuple(k) in shown}
     if prompt_context is not None:
@@ -838,33 +762,143 @@ def build_report(records, source_status, timezone_name='Europe/Stockholm', redac
                 found[shown[tuple(k)]] = info
         if found:
             report['prompt_resume'] = found
+    if shown:
+        sizes = {}
+        for f in whole_assigned:
+            if f and tuple(f[:3]) in shown:
+                sizes[shown[tuple(f[:3])]] = sizes.get(shown[tuple(f[:3])], 0) + 1
+        report['prompt_requests'] = sizes
+    if prompt_inputs is not None:
+        report['prompt_inputs'] = {shown[tuple(k)]: n for k, n in prompt_inputs.items() if isinstance(n, int) and tuple(k) in shown}
+
+
+def _attach_prompt_and_limit_extras(report, shown, whole, whole_assigned, snapshots, shares, cost_of, table,
+                                    limit_hits, all_hits, budgets, prompt_texts, prompt_context, prompt_inputs,
+                                    redact, alias, metadata, zone, demo):
+    _attach_prompt_maps(report, shown, prompt_texts, prompt_context, prompt_inputs, whole_assigned)
+
     def hit_scope(hit):
-        # private reports only: the hit's own origin row, in the same encoding as the rows' filter values (so the page can match its filters without the hit's turn)
         scope = hit.get('scope') or {}
         session = scope.get('session')
         return dict(project_id=alias('Projekt', scope.get('project_id')), session=None if session in (None, '', 'unknown') else f"{hit['harness']}:{session}",
                     provider=scope.get('provider'), model=scope.get('model'), effort=scope.get('effort'), agent=scope.get('agent'))
+
     if limit_hits:
         report['limit_hits'] = [_hit_payload(h, shown, metadata, prompt_texts, redact, zone, None if redact else hit_scope) for h in limit_hits]
     with progress.step('Limit hits and quota windows'):
         if snapshots or getattr(snapshots, 'events', ()):
-            report.update(_quota_payload(shares or {}, quota_share.windows(snapshots, last=4, records=whole, cost_of=cost_of, hits=limit_hits if all_hits is None else all_hits), shown, metadata, lambda name: alias('limit', name) if redact else name))  # a limit id is pseudonymized whatever it looks like
+            report.update(_quota_payload(shares or {}, quota_share.windows(snapshots, last=4, records=whole, cost_of=cost_of, hits=limit_hits if all_hits is None else all_hits), shown, metadata, lambda name: alias('limit', name) if redact else name))
     with progress.step('Automatic budgets and calibration'):
-        if not redact:  # a shared report has no calibrated share, manual or automatic: with the turn costs it would give the budget (the plan size) away
-            auto, _ = shared.call(budget.auto_budgets, whole, all_hits if all_hits is not None else limit_hits, snapshots, table)  # computed here from the history, never stored (#116)
+        if not redact:
+            auto, _ = shared.call(budget.auto_budgets, whole, all_hits if all_hits is not None else limit_hits, snapshots, table)
             merged = budget.combine({(b['harness'], b['minutes'], b.get('plan')): b for b in budgets or ()}, auto)
             if merged:
                 report.update(_calibration_payload(budget.public(merged), whole, whole_assigned, cost_of, report.get('quota_shares', {}), shown, table))
     if demo:
         report['demo'] = True
-    if shown:  # every request of a card's turn, in the whole history: the page labels a share as a whole-turn figure when the selection holds fewer
-        sizes = {}
-        for found in whole_assigned:
-            if found and tuple(found[:3]) in shown:
-                sizes[shown[tuple(found[:3])]] = sizes.get(shown[tuple(found[:3])], 0) + 1
-        report['prompt_requests'] = sizes
-    if prompt_inputs is not None:
-        report['prompt_inputs'] = {shown[tuple(k)]: n for k, n in prompt_inputs.items() if isinstance(n, int) and tuple(k) in shown}
+
+
+def _build_insights_and_outcomes(records, whole, whole_assigned, universe, table, credit_table, limit_hits,
+                                 quota, quota_events, claude_quota, quota_snapshots, outcome_items,
+                                 now, memo, cost_of, display, assigned, redact, alias):
+    plan_facts = subscription_plans.plan_facts(records, table, assigned=assigned)
+    if redact:
+        for fact in plan_facts.get('plans', []):
+            raw = fact.get('plan')
+            if raw not in _plan_public_names() and raw != 'unknown':
+                fact['plan'] = fact['label'] = alias('plan', raw)
+    outcome_summaries = {}
+    if outcome_items and universe is None:
+        with progress.step('Cost per outcome'):
+            price_of = lambda obs: pricing.price_observation(obs, table)
+            for wid, start, end in (('30d', now - timedelta(days=INSIGHT_DAYS), now), ('all', None, None)):
+                outcome_summaries[wid] = outcomes_mod.summarize(whole, price_of, outcome_items, start, end)
+    with progress.step('Quota shares and cost insights'):
+        snapshots = shared.call(quota_share.snapshots_from_records, whole, whole_assigned, quota_events or (), claude=claude_quota) if quota else []
+        status_rows = quota_status.collect(whole, quota_events or (), claude=claude_quota, now=now, snapshots=snapshots, extra_snapshots=quota_snapshots) if quota else None
+        shares = quota_share.turn_shares(whole, snapshots, table, cost_of) if snapshots else None
+        windows = []
+        for wid, start, end in (('30d', now - timedelta(days=INSIGHT_DAYS), now), ('all', None, None)):
+            found = insights.cost_facts(records, table, start, end, name=display, memo=memo, credit_table=credit_table, hits=limit_hits, universe=universe, quota=shares)
+            windows.append(dict(id=wid, **insights.public(insights.add_outcomes(found, outcome_summaries.get(wid))), actions=actions_mod.build(found)))
+    return plan_facts, outcome_summaries, snapshots, status_rows, shares, windows
+
+
+def _build_energy_payload(records, rows):
+    weights, factor_sources = {}, {}
+    for record, row in zip(records, rows):
+        mult, src = energy.factor(record.get('provider'), record.get('model'))
+        if src != 'fallback':
+            weights.setdefault(row['provider'], {})[row['model']] = mult
+            factor_sources.setdefault(row['provider'], {})[row['model']] = src
+    return dict(
+        per_1k=energy.PER_1K, uncertainty=energy.UNCERTAINTY, tier_multipliers=energy.TIERS,
+        multipliers=weights, factor_sources=factor_sources, vendor_factors=energy.VENDOR_FACTORS,
+        reference_mwh=energy.REFERENCE_MWH,
+        environmental_reference=dict(
+            water_direct_l_per_kwh=list(energy.WATER_DIRECT_L_PER_KWH),
+            water_indirect_l_per_kwh=list(energy.WATER_INDIRECT_L_PER_KWH),
+            co2e_kg_per_kwh=list(energy.CO2E_KG_PER_KWH),
+            scope='us_grid_only', sum_water=False,
+        ),
+    )
+
+
+def build_report(records, source_status, timezone_name='Europe/Stockholm', redact=True, prompt_texts=None, table=None, lang='auto',
+                 prompt_context=None, prompt_inputs=None, now=None, credit_table=None, demo=False, limit_hits=None, universe=None, quota=True, all_hits=None, quota_events=None, claude_quota=None, quota_snapshots=None, budgets=None, assigned=None, whole_assigned=None, profile=None, view=None, local_sources=None, include_activity=True, activity_max_turns=120, outcome_items=None):
+    """Build the interactive offline HTML report payload."""
+    from tokenatlas import view as report_view
+    view = report_view.for_report(view, redact=redact)
+    lang = view['lang'] if lang == 'auto' else lang
+    if lang not in LANGS:
+        raise ValueError(f'unknown report language {lang!r}; use one of {", ".join(LANGS)}')
+    if redact and (prompt_texts is not None or prompt_context is not None or prompt_inputs is not None):
+        raise ValueError('prompt text, turn context and input counts cannot be included in a redacted report')
+    table, credit_table, zone = table or pricing.load_prices(), credit_table or credit_rates.packaged(), ZoneInfo(timezone_name)
+    records, universe, quota_events, assigned, whole, whole_assigned = _prepare_report_records(records, universe, quota_events, assigned, whole_assigned)
+    alias, metadata = _make_report_redactor(redact)
+    labels = _resolve_project_labels(records)
+    with progress.step('Build report rows'):
+        shown = {}
+        rows = [_build_one_report_row(r, a, shown, zone, table, credit_table, redact, alias, metadata, labels) for r, a in zip(records, assigned)]
+    turn_outcome = {}
+    if outcome_items:
+        with progress.step('Turn outcomes'):
+            turn_outcome = outcomes_mod.turn_outcomes(whole, lambda obs: pricing.price_observation(obs, table), outcome_items,
+                                                      [(r, row['prompt']) for r, row in zip(records, rows) if row['prompt'] is not None])
+    now = now or datetime.now(timezone.utc)
+    display = lambda provider, model: metadata('model', model, {'provider': provider})
+    memo = {'assigned': {id(r): a for r, a in zip(whole, whole_assigned)}}
+    cost_of = insights.memo_cost(table, memo)
+    plan_facts, outcome_summaries, snapshots, status_rows, shares, windows = _build_insights_and_outcomes(
+        records, whole, whole_assigned, universe, table, credit_table, limit_hits, quota, quota_events,
+        claude_quota, quota_snapshots, outcome_items, now, memo, cost_of, display, assigned, redact, alias)
+    with progress.step('Cache spend'):
+        cache_windows = _build_cache_windows(whole, records, universe, table, now, memo, redact, alias)
+    outcome_windows = _build_outcome_windows(outcome_summaries, redact)
+    usage = _usage_payload(records, rows, assigned, shown, prompt_texts, prompt_context, redact, profile, table)
+    if redact:
+        usage['groups'] = []
+    report = dict(
+        version=2, generated_at=now.isoformat(), view=view, capabilities=harnesses.capabilities(resume=False),
+        timezone=timezone_name, lang=lang, privacy='redacted' if redact else 'local',
+        prices_retrieved=table.get('retrieved_on'), columns=encode_columns(rows),
+        coverage=_build_coverage_payload(source_status, rows, redact),
+        analytics_metadata=_build_analytics_metadata(records, assigned, shown, zone, prompt_context, redact),
+        energy=_build_energy_payload(records, rows),
+        insights=dict(days=INSIGHT_DAYS, big_turn=insights.BIG_TURN, windows=windows, plans=plan_facts.get('plans', []), plan_note=plan_facts.get('note')),
+        cache_spend=dict(days=INSIGHT_DAYS, windows=cache_windows),
+        outcomes=dict(days=INSIGHT_DAYS, windows=outcome_windows, turns={str(k): v for k, v in sorted(turn_outcome.items())}) if outcome_windows or turn_outcome else None,
+        usage=usage,
+    )
+    _attach_quota_and_trends(report, records, assigned, whole, whole_assigned, quota_events, claude_quota, status_rows, table, zone, memo, now, redact, alias, metadata, display, quota)
+    if not redact and include_activity and local_sources:
+        with progress.step('Tool, skill and LOC activity'):
+            act = activity_mod.build_activity(records, assigned, table, local=local_sources, universe=(whole, whole_assigned) if universe is not None else None, by='day', tz=zone, max_turns=activity_max_turns, memo=memo)
+            totals_act = act.get('totals') or {}
+            if (act.get('coverage') or {}).get('turns_read') or totals_act.get('tool_calls') or totals_act.get('edits'):
+                report['activity'] = act
+    _attach_prompt_and_limit_extras(report, shown, whole, whole_assigned, snapshots, shares, cost_of, table, limit_hits, all_hits, budgets, prompt_texts, prompt_context, prompt_inputs, redact, alias, metadata, zone, demo)
     return report
 
 

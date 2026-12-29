@@ -90,6 +90,22 @@ def _limit_hits(hits, start, end):
     return [_fact('limit_hits', dict(count=sum(counts.values()), limits=by), 'ins_limit_hits_c', ('ins_a_limit_logs',), 'measured')]
 
 
+def _quota_share_turn_row(cost, share, harness):
+    return dict(cost=cost, percent=quota_share.value(share), lower=share['lower'], upper=share['upper'],
+                label=share['label'], harness=harness if harness in PUBLIC_HARNESS else 'other')
+
+
+def _quota_share_costs(inside, assigned_map, memo, shares):
+    costs = {}
+    for r in inside:
+        found = assigned_map.get(id(r))
+        cost = memo[id(r)][2]
+        if found and cost is not None and tuple(found[:3]) in shares:
+            key = tuple(found[:3])
+            costs[key] = costs.get(key, 0.0) + cost
+    return costs
+
+
 def _quota_share(records, inside, memo, shares):
     """The three costliest turns with a quota snapshot in the window (turn cost as in _turns) and their combined observed or estimated share of
     their weekly limit window. A turn without a known weekly share is left out; none known, no fact. 'estimate' when any share is an estimate."""
@@ -97,18 +113,15 @@ def _quota_share(records, inside, memo, shares):
         return []
     if 'assigned' not in memo:
         memo['assigned'] = {id(r): a for r, a in zip(records, prompts.assign_prompts(records))}
-    costs = {}
-    for r in inside:
-        found = memo['assigned'].get(id(r))
-        cost = memo[id(r)][2]
-        if found and cost is not None and tuple(found[:3]) in shares:
-            costs[tuple(found[:3])] = costs.get(tuple(found[:3]), 0.0) + cost
+    costs = _quota_share_costs(inside, memo['assigned'], memo, shares)
     top = sorted(((c, k) for k, c in costs.items() if c > 0), key=lambda x: (-x[0], x[1]))[:3]
-    known = [(c, shares[k][quota_share.WEEK], k[0]) for c, k in top if quota_share.WEEK in shares[k] and shares[k][quota_share.WEEK]['label'] in ('observed', 'estimate', 'range')]
+    known = [(c, shares[k][quota_share.WEEK], k[0]) for c, k in top
+             if quota_share.WEEK in shares[k] and shares[k][quota_share.WEEK]['label'] in ('observed', 'estimate', 'range')]
     if not known:
         return []
     estimated = sum(1 for _, x, _h in known if x['label'] != 'observed')
-    values = dict(window_minutes=quota_share.WEEK, considered=len(top), turns=[dict(cost=c, percent=quota_share.value(x), lower=x['lower'], upper=x['upper'], label=x['label'], harness=h if h in PUBLIC_HARNESS else 'other') for c, x, h in known],
+    values = dict(window_minutes=quota_share.WEEK, considered=len(top),
+                  turns=[_quota_share_turn_row(c, x, h) for c, x, h in known],
                   observed_turns=len(known) - estimated, estimated_turns=estimated)
     return [_fact('quota_share', values, 'ins_quota_share_c', ('ins_a_quota_account', 'ins_a_quota_whole'), 'estimate' if estimated else 'computed')]
 

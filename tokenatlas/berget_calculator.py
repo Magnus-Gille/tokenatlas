@@ -132,30 +132,7 @@ def _fraction(name: str, value: Any, *, allow_zero: bool = True) -> float:
     return result
 
 
-def _validate(model: ModelInputs, hardware: HardwareInputs, grid: GridInputs, request: RequestInputs) -> None:
-    _number("model.parameters", model.parameters, minimum=1)
-    _number("model.model_size_bytes", model.model_size_bytes, minimum=1)
-    _number("model.default_input_tokens", model.default_input_tokens, minimum=0)
-    _number("model.default_output_tokens", model.default_output_tokens, minimum=0)
-    if model.default_input_tokens + model.default_output_tokens <= 0:
-        raise ValueError("model default token count must be > 0")
-    _number("model.min_gpus", model.min_gpus, minimum=0)
-
-    if isinstance(hardware.gpu_count, bool) or not isinstance(hardware.gpu_count, int):
-        raise ValueError("hardware.gpu_count must be an integer >= 1")
-    if hardware.gpu_count < 1:
-        raise ValueError("hardware.gpu_count must be an integer >= 1")
-    _number("hardware.gpu_memory_gb", hardware.gpu_memory_gb, minimum=0.000001)
-    _number("hardware.node_idle_watts", hardware.node_idle_watts, minimum=0)
-    peak = _number("hardware.node_peak_watts", hardware.node_peak_watts, minimum=0)
-    if peak < hardware.node_idle_watts:
-        raise ValueError("hardware.node_peak_watts must be >= node_idle_watts")
-    _number("hardware.embodied_per_gpu_kg", hardware.embodied_per_gpu_kg, minimum=0)
-    _number("hardware.other_compute_embodied_kg", hardware.other_compute_embodied_kg, minimum=0)
-    _number("hardware.chassis_watts", hardware.chassis_watts, minimum=0)
-    _number("hardware.lifetime_years", hardware.lifetime_years, minimum=0.000001)
-    _fraction("hardware.projected_lifetime_utilization", hardware.projected_lifetime_utilization, allow_zero=False)
-
+def _validate_grid(grid: GridInputs) -> None:
     if not isinstance(grid.region, str) or not grid.region.strip():
         raise ValueError("grid.region must be a non-empty string")
     _number("grid.intensity_gco2e_per_kwh", grid.intensity_gco2e_per_kwh, minimum=0)
@@ -168,6 +145,31 @@ def _validate(model: ModelInputs, hardware: HardwareInputs, grid: GridInputs, re
     _number("grid.low_period_threshold", grid.low_period_threshold, minimum=0)
     _number("grid.pue", grid.pue, minimum=1)
     _number("grid.water_liters_per_kwh", grid.water_liters_per_kwh, minimum=0)
+
+
+def _validate(model: ModelInputs, hardware: HardwareInputs, grid: GridInputs, request: RequestInputs) -> None:
+    _number("model.parameters", model.parameters, minimum=1)
+    _number("model.model_size_bytes", model.model_size_bytes, minimum=1)
+    _number("model.default_input_tokens", model.default_input_tokens, minimum=0)
+    _number("model.default_output_tokens", model.default_output_tokens, minimum=0)
+    if model.default_input_tokens + model.default_output_tokens <= 0:
+        raise ValueError("model default token count must be > 0")
+    _number("model.min_gpus", model.min_gpus, minimum=0)
+
+    if isinstance(hardware.gpu_count, bool) or not isinstance(hardware.gpu_count, int) or hardware.gpu_count < 1:
+        raise ValueError("hardware.gpu_count must be an integer >= 1")
+    _number("hardware.gpu_memory_gb", hardware.gpu_memory_gb, minimum=0.000001)
+    _number("hardware.node_idle_watts", hardware.node_idle_watts, minimum=0)
+    peak = _number("hardware.node_peak_watts", hardware.node_peak_watts, minimum=0)
+    if peak < hardware.node_idle_watts:
+        raise ValueError("hardware.node_peak_watts must be >= node_idle_watts")
+    _number("hardware.embodied_per_gpu_kg", hardware.embodied_per_gpu_kg, minimum=0)
+    _number("hardware.other_compute_embodied_kg", hardware.other_compute_embodied_kg, minimum=0)
+    _number("hardware.chassis_watts", hardware.chassis_watts, minimum=0)
+    _number("hardware.lifetime_years", hardware.lifetime_years, minimum=0.000001)
+    _fraction("hardware.projected_lifetime_utilization", hardware.projected_lifetime_utilization, allow_zero=False)
+
+    _validate_grid(grid)
 
     _number("request.measured_response_time_seconds", request.measured_response_time_seconds, minimum=0)
     _number("request.input_tokens", request.input_tokens, minimum=0)

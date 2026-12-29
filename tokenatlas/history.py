@@ -60,6 +60,22 @@ def counter(value):
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
 
+def _clean_iterations(value):
+    if not isinstance(value, list):
+        return None
+    cleaned_list = []
+    for entry in value:
+        if not isinstance(entry, dict):
+            cleaned_list.append({})
+            continue
+        cleaned = clean_usage({k: v for k, v in entry.items() if k not in ('iterations', 'iteration_snapshots')})
+        for key in ('type', 'model'):
+            if (text := why._meta_text(entry.get(key))) is not None:
+                cleaned[key] = text
+        cleaned_list.append(cleaned)
+    return cleaned_list
+
+
 def clean_usage(raw):
     """A second allowlist at the persistence boundary (no content or tool input)."""
     if not isinstance(raw, dict):
@@ -77,21 +93,9 @@ def clean_usage(raw):
         if isinstance(raw.get(name), dict):
             result[name] = {k: counter(raw[name][k]) for k in keys if k in raw[name]}
     if 'iterations' in raw:
-        value = raw['iterations']
-        result['iterations'] = None
-        if isinstance(value, list):
-            result['iterations'] = []
-            for entry in value:
-                if not isinstance(entry, dict):
-                    result['iterations'].append({})
-                    continue
-                cleaned = clean_usage({k: v for k, v in entry.items() if k not in ('iterations', 'iteration_snapshots')})
-                for key in ('type', 'model'):
-                    if (text := why._meta_text(entry.get(key))) is not None:
-                        cleaned[key] = text
-                result['iterations'].append(cleaned)
+        result['iterations'] = _clean_iterations(raw['iterations'])
     if isinstance(raw.get('iteration_snapshots'), list):
-        result['iteration_snapshots'] = [clean_usage({'iterations': snapshot})['iterations']
+        result['iteration_snapshots'] = [_clean_iterations(snapshot)
             for snapshot in raw['iteration_snapshots'] if isinstance(snapshot, list)]
     return result
 
@@ -102,38 +106,43 @@ def clean_usage(raw):
 clean_environment = why.clean_environment
 
 
+def _clean_iso_utc(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value).astimezone(timezone.utc).isoformat()
+    except ValueError:
+        return None
+
+
+def _clean_quota_windows(raw_windows):
+    windows = []
+    for w in raw_windows if isinstance(raw_windows, list) else ():
+        if not isinstance(w, dict) or w.get('slot') not in ('primary', 'secondary', 'five_hour', 'seven_day'):
+            continue
+        used, minutes = why._number(w.get('used_percent')), w.get('minutes')
+        if used is None or used < 0 or isinstance(minutes, bool) or not isinstance(minutes, int) or not 0 < minutes <= why.MAX_WINDOW_MINUTES:
+            continue
+        windows.append({'slot': w['slot'], 'minutes': minutes, 'used_percent': used, 'resets_at': _clean_iso_utc(w.get('resets_at'))})
+    return windows
+
+
 def _clean_quota(value):
     """Re-validate a quota snapshot (never trust input): bounded text, known slots, sane windows; anything else is dropped."""
     if not isinstance(value, dict):
         return None
-    windows = []
-    for w in value.get('windows') if isinstance(value.get('windows'), list) else []:
-        if not isinstance(w, dict) or w.get('slot') not in ('primary', 'secondary', 'five_hour', 'seven_day'):
-            continue
-        used, minutes, resets = why._number(w.get('used_percent')), w.get('minutes'), w.get('resets_at')
-        if used is None or used < 0 or isinstance(minutes, bool) or not isinstance(minutes, int) or not 0 < minutes <= why.MAX_WINDOW_MINUTES:
-            continue
-        try:
-            resets = datetime.fromisoformat(resets).astimezone(timezone.utc).isoformat() if isinstance(resets, str) else None
-        except ValueError:
-            resets = None
-        windows.append({'slot': w['slot'], 'minutes': minutes, 'used_percent': used, 'resets_at': resets})
+    windows = _clean_quota_windows(value.get('windows'))
     text = why._meta_text
     reached = text(value.get('reached'), limit=64)
     status = value.get('status') if value.get('status') in ('rejected', 'event') else None
-    rejected = status == 'rejected'
     limit_id, plan_type = text(value.get('limit_id'), limit=64), text(value.get('plan_type'), limit=64)
     if not windows and reached is None and status is None and limit_id is None and plan_type is None:
         return None
     result = {'limit_id': limit_id, 'plan_type': plan_type, 'reached': reached, 'windows': windows}
     if status:
         result['status'] = status
-    if rejected:
-        resets = value.get('resets_at')
-        try:
-            result['resets_at'] = datetime.fromisoformat(resets).astimezone(timezone.utc).isoformat() if isinstance(resets, str) else None
-        except ValueError:
-            result['resets_at'] = None
+    if status == 'rejected':
+        result['resets_at'] = _clean_iso_utc(value.get('resets_at'))
     return result
 
 
@@ -833,6 +842,150 @@ class History:
             newest = max(newest or 0, s.st_mtime_ns)
         return newest is not None and newest > cls._now_ns() - RACY_FINGERPRINT_NS
 
+    @staticmethod
+    def _discover_refresh_paths(harness, root, result, walk_error):
+        expects_file = harness == 'opencode'
+        if harness == 'antigravity':
+            valid_root = root.is_dir() or (root.is_file() and (root.suffix == '.db' or root.name == 'transcript.jsonl'))
+        elif harness == 'gemini':
+            valid_root = root.is_dir() or (root.is_file() and root.suffix == '.json')
+        else:
+            valid_root = root.is_file() if expects_file else root.is_dir()
+        if not valid_root:
+            result['status'] = 'missing'
+            result['errors'].append('source database is not a readable file' if expects_file else
+                                    'source root is not a readable directory')
+            return []
+        if expects_file:
+            return [root]
+        if harness == 'antigravity':
+            return why.antigravity_sources(root, onerror=walk_error)
+        if harness == 'gemini':
+            return why.gemini_sources(root, onerror=walk_error)
+        pattern = {'claude': '*.jsonl', 'codex': 'rollout-*.jsonl', 'pi': '*.jsonl'}[harness]
+        listed = [Path(directory) / name for directory, _, names in os.walk(root, onerror=walk_error) for name in names]
+        paths = sorted(p for p in listed if p.match(pattern) or (harness == 'codex' and p.match('rollout-*.jsonl.zst')))
+        if harness == 'codex':
+            odd = sorted(p for p in listed if p.match('rollout-*.jsonl.*') and not p.match('rollout-*.jsonl.zst'))
+            if odd:
+                result['read_errors'] += len(odd)
+                result['files_seen'] += len(odd)
+                result['errors'].append(f'{len(odd)} Codex rollout file(s) have an unrecognised suffix and were not read (first: {odd[0]})')
+        return paths
+
+    @staticmethod
+    def _scan_jsonl_diagnostics(path, harness, diagnostics):
+        with path.open('rb') as handle:
+            for raw in handle:
+                try:
+                    row = json.loads(raw)
+                except (ValueError, UnicodeError):
+                    diagnostics['malformed_lines' if raw.endswith(b'\n') else 'partial_lines'] += 1
+                    continue
+                if not isinstance(row, dict):
+                    diagnostics['malformed_lines'] += 1
+                    continue
+                if harness == 'antigravity':
+                    has_usage = row.get('type') == 'PLANNER_RESPONSE' and any(
+                        k in row for k in ('input_tokens', 'cache_read_tokens', 'output_tokens', 'cache_write_tokens'))
+                    if has_usage and why.parse_iso_timestamp(row.get('created_at') or row.get('timestamp')) is None:
+                        diagnostics['unparsed_usage_lines'] += 1
+                elif harness in ('claude', 'pi'):
+                    message = why._mapping(row.get('message'))
+                    raw_usage = message.get('usage')
+                    ts = why.parse_iso_timestamp(row.get('timestamp') or message.get('timestamp'))
+                    if raw_usage is not None and (not isinstance(raw_usage, dict) or ts is None):
+                        diagnostics['unparsed_usage_lines'] += 1
+                else:
+                    payload = why._mapping(row.get('payload'))
+                    raw_usage = why._mapping(payload.get('info')).get('last_token_usage') if payload.get('type') == 'token_count' else None
+                    ts = why.parse_iso_timestamp(row.get('timestamp'))
+                    if raw_usage is not None and (not isinstance(raw_usage, dict) or ts is None):
+                        diagnostics['unparsed_usage_lines'] += 1
+
+    @classmethod
+    def _collect_refresh_path(cls, harness, root, path, is_sqlite, collect, zstd_state, diagnostics, extra, result):
+        lo, hi = datetime(1970, 1, 1, tzinfo=timezone.utc), datetime(9999, 1, 1, tzinfo=timezone.utc)
+        if harness == 'codex' and path.name.endswith('.zst'):
+            if zstd_state['error']:
+                zstd_state['skipped'] += 1
+                result['read_errors'] += 1
+                return None
+            if zstd_state['decoder'] is None:
+                try:
+                    zstd_state['decoder'] = why.resolve_zstd_decoder()
+                except why.ZstdUnavailableError as exc:
+                    zstd_state['error'] = str(exc)
+                    zstd_state['skipped'] += 1
+                    result['read_errors'] += 1
+                    return None
+            return collect(root, lo, hi, paths=[path], strict=True, decoder=zstd_state['decoder'], diagnostics=diagnostics, **extra)
+        if harness == 'gemini':
+            collect_diag = dict.fromkeys(DIAGNOSTIC_KEYS, 0)
+            records = collect(root, lo, hi, paths=[path], strict=True, diagnostics=collect_diag)
+            for k in DIAGNOSTIC_KEYS:
+                diagnostics[k] += collect_diag.get(k, 0)
+            return records
+        if not is_sqlite:
+            cls._scan_jsonl_diagnostics(path, harness, diagnostics)
+            if harness != 'antigravity':
+                return collect(root, lo, hi, paths=[path], strict=True, **extra)
+            collect_diag = dict.fromkeys(DIAGNOSTIC_KEYS, 0)
+            records = collect(root, lo, hi, paths=[path], strict=True, diagnostics=collect_diag)
+            diagnostics['unparsed_usage_lines'] = max(diagnostics['unparsed_usage_lines'], collect_diag['unparsed_usage_lines'])
+            for k in ('schema_errors', 'stale_parser', 'orphan_rows', 'checks_skipped'):
+                diagnostics[k] += collect_diag.get(k, 0)
+            if collect_diag.get('notes'):
+                diagnostics.setdefault('notes', []).extend(collect_diag['notes'])
+            return records
+        try:
+            if harness == 'opencode':
+                return collect(path, lo, hi, diagnostics=diagnostics)
+            return collect(root, lo, hi, paths=[path], diagnostics=diagnostics)
+        except sqlite3.Error as exc:
+            result['read_errors'] += 1
+            result['errors'].append(f'{path}: {type(exc).__name__}: {exc}')
+            return None
+
+    def _persist_refresh_path(self, c, harness, root, path, is_sqlite, before, previous, records, diagnostics, result):
+        source_newest_ms = diagnostics.pop('source_newest_ms', None)
+        notes = list(diagnostics.pop('notes', ()))
+        changed = before != self.fingerprint(path, is_sqlite, harness)
+        if changed:
+            result['changed_during_read'] += 1
+            if not is_sqlite:
+                return False, True
+        known = c.execute('SELECT 1 FROM files WHERE harness=? AND path=?', (harness, str(path))).fetchone()
+        file_id = self._file_id(c, harness, str(path))
+        dirty = not known
+        for record in records:
+            item = normalize(record, self.machine)
+            key = _key(item)
+            old = self._existing(c, key)
+            if old:
+                item = merge_observations(old, item, authoritative_turns=True)
+            dirty = dirty or item != old
+            dirty |= c.execute('INSERT OR IGNORE INTO sources VALUES (?,?)',
+                               (self._insert(c, _encode(item, key)), file_id)).rowcount > 0
+            result['observations_seen'] += 1
+        if harness == 'opencode' and source_newest_ms is not None:
+            stored_newest = c.execute('SELECT max(o.ts_us) FROM observations o JOIN sources s ON s.observation=o.id WHERE s.file=?',
+                                      (file_id,)).fetchone()[0]
+            if stored_newest is None or source_newest_ms * 1000 - stored_newest > STALE_PARSER_GRACE_US:
+                diagnostics['stale_parser'] = 1
+                notes.append('stale parser: newest source usage row is ' + _ts_text(source_newest_ms * 1000) + ', newest stored observation is '
+                             + ('none' if stored_newest is None else _ts_text(stored_newest)))
+        for k in diagnostics:
+            result[k] += diagnostics.get(k, 0)
+        checkpoint = before if not diagnostics['partial_lines'] and not changed else None
+        if checkpoint and self._racily_clean(path, is_sqlite):
+            checkpoint = None
+        result['errors'] += [f'{path}: {n}' for n in notes]
+        stored = (str(root), checkpoint, json.dumps({**diagnostics, **({'notes': notes} if notes else {})}))
+        c.execute("UPDATE files SET root=?,fingerprint=?,diagnostics=?,origin='local' WHERE id=?", (*stored, file_id))
+        dirty = dirty or not previous or (previous['fingerprint'], previous['diagnostics']) != stored[1:]
+        return dirty, False
+
     def refresh(self, harness, root):
         if harness not in harnesses.NAMES:
             raise ValueError('unsupported harness')
@@ -848,48 +1001,16 @@ class History:
                           files_parsed=0, files_skipped=0, observations_seen=0,
                           malformed_lines=0, partial_lines=0, unparsed_usage_lines=0, schema_errors=0, stale_parser=0, orphan_rows=0, checks_skipped=0, read_errors=0, changed_during_read=0,
                           coverage_complete=False, errors=[])
-            expects_file = harness == 'opencode'
-            dirty = False
-            skipped_on_change = False
+            dirty = skipped_on_change = False
             zstd_state = dict(decoder=None, error=None, skipped=0)
             def walk_error(exc):
                 result['read_errors'] += 1
                 result['errors'].append(f'{type(exc).__name__}: {exc}')
-            if harness == 'antigravity':
-                valid_root = root.is_dir() or (root.is_file() and (root.suffix == '.db' or root.name == 'transcript.jsonl'))
-            elif harness == 'gemini':
-                valid_root = root.is_dir() or (root.is_file() and root.suffix == '.json')
-            else:
-                valid_root = root.is_file() if expects_file else root.is_dir()
-            if not valid_root:
-                result['status'] = 'missing'
-                result['errors'].append('source database is not a readable file' if expects_file else
-                                        'source root is not a readable directory')
-                paths = []
-            elif expects_file:
-                paths = [root]
-            elif harness == 'antigravity':
-                paths = why.antigravity_sources(root, onerror=walk_error)
-            elif harness == 'gemini':
-                paths = why.gemini_sources(root, onerror=walk_error)
-            else:
-                pattern = {'claude':'*.jsonl', 'codex':'rollout-*.jsonl', 'pi':'*.jsonl'}[harness]
-                listed = [Path(directory) / name
-                          for directory, _, names in os.walk(root, onerror=walk_error) for name in names]
-                paths = sorted(p for p in listed if p.match(pattern) or
-                               (harness == 'codex' and p.match('rollout-*.jsonl.zst')))
-                if harness == 'codex':
-                    # A rollout under a suffix this version cannot read is still a source file: count it, never hide it.
-                    odd = sorted(p for p in listed if p.match('rollout-*.jsonl.*') and not p.match('rollout-*.jsonl.zst'))
-                    if odd:
-                        result['read_errors'] += len(odd)
-                        result['files_seen'] += len(odd)
-                        result['errors'].append(f'{len(odd)} Codex rollout file(s) have an unrecognised suffix and were not read (first: {odd[0]})')
+            paths = self._discover_refresh_paths(harness, root, result, walk_error)
             result['files_seen'] += len(paths)
-            collect = {'claude':why.collect_claude, 'codex':why.collect_codex,
-                       'pi':why.collect_pi, 'opencode':why.collect_opencode,
-                       'antigravity':why.collect_antigravity,
-                       'gemini':why.collect_gemini}[harness]
+            collect = {'claude': why.collect_claude, 'codex': why.collect_codex,
+                       'pi': why.collect_pi, 'opencode': why.collect_opencode,
+                       'antigravity': why.collect_antigravity, 'gemini': why.collect_gemini}[harness]
             for number, path in enumerate(paths, 1):
                 progress.count(number - 1, len(paths))
                 try:
@@ -905,144 +1026,31 @@ class History:
                         result['errors'] += [f'{path}: {n}' for n in diagnostics.get('notes', ())]
                         continue
                     diagnostics = dict.fromkeys(DIAGNOSTIC_KEYS, 0)
-                    renames = []  # keys of a forked Codex rollout that differ from the ones given before TOKEN-221
+                    renames = []
                     extra = {'renames': renames} if harness == 'codex' else {}
-                    if harness == 'codex' and path.name.endswith('.zst'):
-                        if zstd_state['error']:
-                            # No decoder: skip without retrying; one summary diagnostic is added after the loop.
-                            zstd_state['skipped'] += 1
-                            result['read_errors'] += 1
-                            continue
-                        if zstd_state['decoder'] is None:
-                            try:
-                                zstd_state['decoder'] = why.resolve_zstd_decoder()
-                            except why.ZstdUnavailableError as exc:
-                                zstd_state['error'] = str(exc)
-                                zstd_state['skipped'] += 1
-                                result['read_errors'] += 1
-                                continue
-                        # One decode feeds both the collector and the line diagnostics.
-                        records = collect(root, datetime(1970,1,1,tzinfo=timezone.utc),
-                                          datetime(9999,1,1,tzinfo=timezone.utc), paths=[path], strict=True,
-                                          decoder=zstd_state['decoder'], diagnostics=diagnostics, **extra)
-                    elif harness == 'gemini':
-                        collect_diag = dict.fromkeys(DIAGNOSTIC_KEYS, 0)
-                        records = collect(root, datetime(1970,1,1,tzinfo=timezone.utc),
-                                          datetime(9999,1,1,tzinfo=timezone.utc), paths=[path], strict=True,
-                                          diagnostics=collect_diag)
-                        for k in DIAGNOSTIC_KEYS:
-                            diagnostics[k] += collect_diag.get(k, 0)
-                    elif not is_sqlite:
-                        with path.open('rb') as handle:
-                            for raw in handle:
-                                try:
-                                    row = json.loads(raw)
-                                    if not isinstance(row, dict):
-                                        diagnostics['malformed_lines'] += 1
-                                    else:
-                                        if harness == 'antigravity':
-                                            has_usage = row.get('type') == 'PLANNER_RESPONSE' and any(
-                                                k in row for k in ('input_tokens', 'cache_read_tokens', 'output_tokens', 'cache_write_tokens'))
-                                            timestamp = why.parse_iso_timestamp(row.get('created_at') or row.get('timestamp'))
-                                            if has_usage and timestamp is None:
-                                                diagnostics['unparsed_usage_lines'] += 1
-                                        else:
-                                            message = why._mapping(row.get('message'))
-                                            if harness in ('claude', 'pi'):
-                                                raw_usage = message.get('usage')
-                                                timestamp = why.parse_iso_timestamp(row.get('timestamp') or message.get('timestamp'))
-                                            else:
-                                                payload = why._mapping(row.get('payload'))
-                                                raw_usage = why._mapping(payload.get('info')).get('last_token_usage') if payload.get('type') == 'token_count' else None
-                                                timestamp = why.parse_iso_timestamp(row.get('timestamp'))
-                                            if raw_usage is not None and (not isinstance(raw_usage, dict) or timestamp is None):
-                                                diagnostics['unparsed_usage_lines'] += 1
-                                except (ValueError, UnicodeError):
-                                    diagnostics['malformed_lines' if raw.endswith(b'\n') else 'partial_lines'] += 1
-                        if harness == 'antigravity':
-                            collect_diag = dict.fromkeys(DIAGNOSTIC_KEYS, 0)
-                            records = collect(root, datetime(1970,1,1,tzinfo=timezone.utc),
-                                              datetime(9999,1,1,tzinfo=timezone.utc), paths=[path], strict=True,
-                                              diagnostics=collect_diag)
-                            diagnostics['unparsed_usage_lines'] = max(diagnostics['unparsed_usage_lines'], collect_diag['unparsed_usage_lines'])
-                            for k in ('schema_errors', 'stale_parser', 'orphan_rows', 'checks_skipped'):
-                                diagnostics[k] += collect_diag.get(k, 0)
-                            if collect_diag.get('notes'):
-                                diagnostics.setdefault('notes', []).extend(collect_diag['notes'])
-                        else:
-                            records = collect(root, datetime(1970,1,1,tzinfo=timezone.utc),
-                                              datetime(9999,1,1,tzinfo=timezone.utc), paths=[path], strict=True, **extra)
-                    else:
-                        try:
-                            if harness == 'opencode':
-                                records = collect(path, datetime(1970,1,1,tzinfo=timezone.utc),
-                                                  datetime(9999,1,1,tzinfo=timezone.utc),
-                                                  diagnostics=diagnostics)
-                            else:
-                                records = collect(root, datetime(1970,1,1,tzinfo=timezone.utc),
-                                                  datetime(9999,1,1,tzinfo=timezone.utc), paths=[path],
-                                                  diagnostics=diagnostics)
-                        except sqlite3.Error as exc:
-                            result['read_errors'] += 1
-                            result['errors'].append(f'{path}: {type(exc).__name__}: {exc}')
-                            continue
+                    records = self._collect_refresh_path(harness, root, path, is_sqlite, collect, zstd_state, diagnostics, extra, result)
+                    if records is None:
+                        continue
                     if renames and self._booked_as_legacy(c, path, renames):
-                        # Forward only: a fork already recorded keeps its booking, or it would be counted twice.
-                        records = collect(root, datetime(1970,1,1,tzinfo=timezone.utc), datetime(9999,1,1,tzinfo=timezone.utc),
+                        records = collect(root, datetime(1970, 1, 1, tzinfo=timezone.utc), datetime(9999, 1, 1, tzinfo=timezone.utc),
                                           paths=[path], strict=True, decoder=zstd_state['decoder'], legacy_identity=True)
                     result['files_parsed'] += 1
-                    source_newest_ms = diagnostics.pop('source_newest_ms', None)
-                    notes = list(diagnostics.pop('notes', ()))
-                    changed = before != self.fingerprint(path, is_sqlite, harness)
-                    if changed:
-                        result['changed_during_read'] += 1
-                        if not is_sqlite:
-                            skipped_on_change = True
-                            continue
-                    known = c.execute('SELECT 1 FROM files WHERE harness=? AND path=?', (harness, str(path))).fetchone()
-                    file_id = self._file_id(c, harness, str(path))
-                    dirty = dirty or not known
-                    for record in records:
-                        item = normalize(record, self.machine)
-                        # Synthetic IDs are machine scoped; provider IDs can merge copies.
-                        key = _key(item)
-                        old = self._existing(c, key)
-                        if old:
-                            item = merge_observations(old, item, authoritative_turns=True)
-                        dirty = dirty or item != old
-                        dirty |= c.execute('INSERT OR IGNORE INTO sources VALUES (?,?)',
-                                           (self._insert(c, _encode(item, key)), file_id)).rowcount > 0
-                        result['observations_seen'] += 1
-                    if harness == 'opencode' and source_newest_ms is not None:
-                        # The source's own newest usage row (found without the parser) must not be newer than what this file has stored.
-                        stored_newest = c.execute('SELECT max(o.ts_us) FROM observations o JOIN sources s ON s.observation=o.id WHERE s.file=?',
-                                                  (file_id,)).fetchone()[0]
-                        if stored_newest is None or source_newest_ms * 1000 - stored_newest > STALE_PARSER_GRACE_US:
-                            diagnostics['stale_parser'] = 1
-                            notes.append('stale parser: newest source usage row is ' + _ts_text(source_newest_ms * 1000) + ', newest stored observation is '
-                                         + ('none' if stored_newest is None else _ts_text(stored_newest)))
-                    for k in diagnostics:
-                        result[k] += diagnostics.get(k, 0)
-                    # Never checkpoint an incomplete tail; try it again next refresh. Schema errors and stale parsers are checkpointed: they cannot self-heal without a source or code change, and either changes the fingerprint.
-                    checkpoint = before if not diagnostics['partial_lines'] and not changed else None
-                    if checkpoint and self._racily_clean(path, is_sqlite):
-                        checkpoint = None  # reread next refresh: a same-size rewrite in this tick would keep the fingerprint (TOKEN-173)
-                    result['errors'] += [f'{path}: {n}' for n in notes]
-                    stored = (str(root),checkpoint,json.dumps({**diagnostics, **({'notes': notes} if notes else {})}))
-                    c.execute("UPDATE files SET root=?,fingerprint=?,diagnostics=?,origin='local' WHERE id=?", (*stored,file_id))
-                    dirty = dirty or not previous or (previous['fingerprint'],previous['diagnostics']) != stored[1:]
+                    path_dirty, path_skipped = self._persist_refresh_path(c, harness, root, path, is_sqlite, before, previous, records, diagnostics, result)
+                    dirty = dirty or path_dirty
+                    skipped_on_change = skipped_on_change or path_skipped
                 except (OSError, UnicodeError) as exc:
                     result['read_errors'] += 1
                     result['errors'].append(f'{path}: {type(exc).__name__}: {exc}')
             if zstd_state['error']:
                 result['errors'].append(f"{zstd_state['skipped']} compressed Codex rollout(s) could not be read: {zstd_state['error']}")
             if result['status'] == 'ok':
-                if skipped_on_change or any(result[k] for k in ('malformed_lines','partial_lines','unparsed_usage_lines','schema_errors','stale_parser','read_errors')):
+                if skipped_on_change or any(result[k] for k in ('malformed_lines', 'partial_lines', 'unparsed_usage_lines', 'schema_errors', 'stale_parser', 'read_errors')):
                     result['status'] = 'partial'
                 else:
                     result['last_success'] = utcnow()
-            c.execute('INSERT OR REPLACE INTO imports VALUES (?,?,?)', (harness,str(root),json.dumps(result)))
-            if dirty:self._bump(c)
+            c.execute('INSERT OR REPLACE INTO imports VALUES (?,?,?)', (harness, str(root), json.dumps(result)))
+            if dirty:
+                self._bump(c)
             c.commit()
             return result
         except Exception:
@@ -1395,6 +1403,32 @@ class History:
                            'Request observations are not verified billable inference passes.'])
 
 
+def _summarize_group(records, key, provider_aliases, aggregate):
+    entries = {}
+    for record in records:
+        name = record[key] or 'unknown'
+        if key == 'provider':
+            name = provider_aliases.get(name, name)
+        elif key == 'session' and name != 'unknown':
+            name = f"{record['harness']}:{name}"
+        entries.setdefault(name, []).append(record)
+    rows_out = []
+    for name, rows in sorted(entries.items(), key=lambda pair: (-aggregate(pair[1])['known_tokens'], pair[0])):
+        item = dict(name=name, **aggregate(rows))
+        if key == 'provider':
+            item['raw_providers'] = sorted({r.get('provider') or 'unknown' for r in rows})
+        rows_out.append(item)
+    return rows_out
+
+
+def _bucket_label(dt, granularity):
+    if granularity == 'day':
+        return dt.date().isoformat()
+    if granularity == 'hour':
+        return dt.replace(minute=0, second=0, microsecond=0).isoformat()
+    return dt.replace(second=0, microsecond=0).isoformat()
+
+
 def summarize(records, granularity='day', timezone_name='UTC', provider_aliases=None):
     zone = ZoneInfo(timezone_name)
     if granularity not in ('day','hour','minute'):
@@ -1433,36 +1467,21 @@ def summarize(records, granularity='day', timezone_name='UTC', provider_aliases=
                     missing_fields=missing, complete=complete, environment=environment)
     buckets = {}
     for record in records:
-        dt = datetime.fromisoformat(record['ts']).astimezone(zone)
-        if granularity == 'day':
-            label = dt.date().isoformat()
-        elif granularity == 'hour':
-            label = dt.replace(minute=0, second=0, microsecond=0).isoformat()
-        else:
-            label = dt.replace(second=0, microsecond=0).isoformat()
-        buckets.setdefault(label,[]).append(record)
+        buckets.setdefault(_bucket_label(datetime.fromisoformat(record['ts']).astimezone(zone), granularity), []).append(record)
     def instant(label):
         return label if granularity == 'day' else datetime.fromisoformat(label).astimezone(timezone.utc).isoformat()
-    groups = {}
     if provider_aliases is None:
         from tokenatlas import pricing as _pricing
         provider_aliases = _pricing.load_prices().get('provider_aliases') or {}
-    for key in ('harness','provider','origin','project_id','session','turn_id','model','effort','thread_kind'):
-        entries = {}
-        for record in records:
-            name = record[key] or 'unknown'
-            if key == 'provider':
-                name = provider_aliases.get(name, name)
-            elif key == 'session' and name != 'unknown':
-                name = f"{record['harness']}:{name}"
-            entries.setdefault(name, []).append(record)
-        rows_out = []
-        for name, rows in sorted(entries.items(), key=lambda pair: (-aggregate(pair[1])['known_tokens'], pair[0])):
-            item = dict(name=name, **aggregate(rows))
-            if key == 'provider':
-                item['raw_providers'] = sorted({r.get('provider') or 'unknown' for r in rows})
-            rows_out.append(item)
-        groups[key] = rows_out
+    groups = {key: _summarize_group(records, key, provider_aliases, aggregate)
+              for key in ('harness','provider','origin','project_id','session','turn_id','model','effort','thread_kind')}
     return dict(timezone=timezone_name, granularity=granularity, totals=aggregate(records),
                 buckets=[dict(time=label,**aggregate(rows)) for label,rows in sorted(buckets.items(),key=lambda pair:instant(pair[0]))],
                 groups=groups, coverage_complete=False, billing_verified=False)
+
+
+# Shared persistence/permission helpers exported for sibling modules (berget_import, sessions).
+encode_record = _encode
+record_key = _key
+has_private_permissions = _has_private_permissions
+owned_by_current_user = _owned_by_current_user

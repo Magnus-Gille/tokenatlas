@@ -1,13 +1,16 @@
 """Versioned CLI output and errors. No history/report imports (also used by help)."""
+from __future__ import annotations
+
 import argparse
 import json
 import sys
 from datetime import datetime
+from typing import Any
 from zoneinfo import ZoneInfo
 
 
 class CLIError(ValueError):
-    def __init__(self, message, status=2, hint=None, command=None):
+    def __init__(self, message: str, status: int = 2, hint: str | None = None, command: str | None = None) -> None:
         super().__init__(message)
         self.status = status
         self.hint = hint
@@ -15,30 +18,30 @@ class CLIError(ValueError):
 
 
 class NotFound(CLIError):
-    def __init__(self, message, hint=None):
+    def __init__(self, message: str, hint: str | None = None) -> None:
         super().__init__(message, 3, hint)
 
 
 class NoData(CLIError):
-    def __init__(self, message=None, hint=None, details=None):
+    def __init__(self, message: str | None = None, hint: str | None = None, details: dict[str, Any] | None = None) -> None:
         super().__init__(message or 'No observations match the selected range or filters.', 4,
                          hint or 'Run refresh --all, widen --start/--end, or remove filters.')
         if details:
             self.details = details  # JSON error.details, e.g. first_event/last_event of the whole history
 
 
-def payload(command, data):
+def payload(command: str, data: Any) -> dict[str, Any]:
     from tokenatlas import harnesses
     extra = {'capabilities': harnesses.capabilities()} if command in harnesses.CAPABILITY_COMMANDS and isinstance(data, dict) and data.get('ok') is not False and 'capabilities' not in data and 'forgotten' not in data else {}
     return dict(data, **extra, schema=f'tokenatlas.{command}/1')
 
 
-def emit(command, data):
+def emit(command: str, data: Any) -> None:
     from tokenatlas import labels, units
     print(json.dumps(payload(command, labels.annotate(command, units.add_aliases(data))), indent=2, sort_keys=True))
 
 
-def error(command, exc, json_mode):
+def error(command: str | None, exc: Exception, json_mode: bool) -> int:
     status = exc.status if isinstance(exc, CLIError) else (3 if isinstance(exc, FileNotFoundError) else 2 if isinstance(exc, ValueError) else 1)
     code = {1: 'internal', 2: 'usage', 3: 'not_found', 4: 'no_data', 75: 'locked'}.get(status, 'internal')
     hint = getattr(exc, 'hint', None) or ('See tokenatlas' + ('' if command=='cli' else ' '+command) + ' --help.' if status not in (1, 75) else 'Run tokenatlas doctor --json; report this failure with the command and diagnostics.')
@@ -55,7 +58,7 @@ def error(command, exc, json_mode):
 LOCAL = object()  # sentinel: naive dates take the platform's local UTC offset for that very date (DST-correct without an IANA key)
 
 
-def iso_date(text, name, timezone='UTC'):
+def iso_date(text: str, name: str, timezone: Any = 'UTC') -> datetime:
     try:
         value = datetime.fromisoformat(text.replace('Z', '+00:00'))
         return value if value.tzinfo else (value.replace(tzinfo=ZoneInfo(timezone)) if isinstance(timezone, str) else value.astimezone() if timezone is LOCAL else value.replace(tzinfo=timezone))
@@ -150,7 +153,7 @@ class HelpFormatter(argparse.ArgumentDefaultsHelpFormatter, argparse.RawDescript
 
 class Parser(argparse.ArgumentParser):
     """Examples and explicit defaults for every command, including nested ones."""
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
         kwargs.setdefault('formatter_class', HelpFormatter)
         super().__init__(*args, **kwargs)
         command = self.prog.removeprefix('tokenatlas').strip()
@@ -158,22 +161,22 @@ class Parser(argparse.ArgumentParser):
         if not command:
             self.epilog += '\n\nAgent guide: docs/agents.md (task → command → JSON fields). Exit codes: 0 ok, 1 internal, 2 usage, 3 not found, 4 no data, 75 database locked. TOKENATLAS_NO_BROWSER=1 disables browser launch.'
 
-    def format_help(self):
+    def format_help(self) -> str:
         for action in self._actions:
             if action.help is None and not isinstance(action, argparse._SubParsersAction):
                 action.help = DESCRIPTIONS.get(action.dest, action.dest.replace('_', ' ').capitalize() + '.')
         return super().format_help()
 
-    def error(self, message):
+    def error(self, message: str) -> None:
         raise CLIError(message, command=self.prog.split()[1] if len(self.prog.split()) > 1 else None)
 
-    def exit(self, status=0, message=None):
+    def exit(self, status: int = 0, message: str | None = None) -> None:
         if status:
             raise CLIError((message or 'Invalid arguments.').removeprefix('usage: ').strip(), status)
         return super().exit(status, message)
 
 
-def configure_json(parser):
+def configure_json(parser: argparse.ArgumentParser) -> None:
     """Opt in at command level (not on the statusline stream)."""
     for action in parser._actions:
         if action.dest == 'json':action.default=argparse.SUPPRESS
