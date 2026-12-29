@@ -13,7 +13,11 @@ UUID = re.compile(r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-
 CONTROL = re.compile(r'[\x00-\x1f\x7f]')
 # Each tool's own resume invocation (from its --help); Claude Code sessions are stored per project, so it needs the directory.
 from tokenatlas import harnesses
-COMMANDS: dict[str, list[str]] = {h: [str(x) for x in v['resume']] for h, v in harnesses.HARNESSES.items() if isinstance(v.get('resume'), (list, tuple))}
+COMMANDS: dict[str, list[str]] = {}
+for _h, _v in harnesses.HARNESSES.items():
+    _res = _v.get('resume')
+    if isinstance(_res, (list, tuple)):
+        COMMANDS[_h] = [str(x) for x in _res]
 
 
 def _windows() -> bool:
