@@ -1059,7 +1059,7 @@ STATE_NOTE = {'last_known': ' (last known)', 'awaiting': ' (awaiting a new readi
 def local_zone():
     """This machine's zone as an IANA ZoneInfo where it can be found (TZ, /etc/localtime), else today's fixed offset (no DST rules)."""
     import os
-    from zoneinfo import ZoneInfo
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
     names = [os.environ.get('TZ', '').lstrip(':')]
     try:
         names.append(os.path.realpath('/etc/localtime').partition('zoneinfo/')[2])
@@ -1069,7 +1069,7 @@ def local_zone():
         if name:
             try:
                 return ZoneInfo(name)
-            except Exception:
+            except (ZoneInfoNotFoundError, ValueError, KeyError, OSError):
                 continue
     return None  # no IANA zone found: callers convert with the platform's local time for each date (astimezone())
 

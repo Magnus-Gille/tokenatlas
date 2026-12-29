@@ -14,27 +14,6 @@ from pathlib import Path
 
 
 KNOWN_LOCAL_PROVIDERS = frozenset({"ollama", "llama-swap", "lmstudio", "vllm", "local"})
-KNOWN_PLAN_NAMES = frozenset({"free", "plus", "pro", "prolite", "team", "enterprise", "max", "max-5x", "max-20x"})
-CLIENTS = {
-    "claude_cli": "Claude CLI",
-    "claude_desktop": "Claude Desktop",
-    "claude_sdk": "Claude SDK",
-    "local_agent": "Local agent",
-    "codex_cli": "Codex CLI",
-    "codex_app": "Codex App",
-    "codex_exec": "Codex exec",
-    "codex_work": "Codex Work",
-    "pi": "Pi",
-    "opencode": "OpenCode",
-    "antigravity_app": "Antigravity App",
-    "antigravity_cli": "Antigravity CLI",
-    "antigravity_ide": "Antigravity IDE",
-    "antigravity_web": "Antigravity Web",
-    "antigravity_sdk": "Antigravity SDK",
-    "antigravity": "Antigravity",
-    "local": "Local provider",
-    "unknown": "Unknown client",
-}
 
 
 def path_for(db_path: str | os.PathLike[str]) -> Path:

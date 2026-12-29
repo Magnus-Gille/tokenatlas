@@ -363,12 +363,6 @@ def _antigravity_db_turn_info(db_path: Path, turn_id: str) -> dict:
         return empty
 
 
-def _antigravity_db_step_for_turn(db_path: Path, turn_id: str) -> tuple[int | None, bool, bool]:
-    """Compatibility wrapper returning ``(step_index, db_has_user_exec_ids, turn_seen_in_db)``."""
-    info = _antigravity_db_turn_info(db_path, turn_id)
-    return info["target_step"], info["has_user_exec"], info["seen_in_db"]
-
-
 def _ag_is_user_row(row: dict) -> bool:
     return row.get("type") == "USER_INPUT" and row.get("source") in ("USER_EXPLICIT", "USER", None)
 

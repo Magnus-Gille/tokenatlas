@@ -6,6 +6,62 @@
     { "slot_ref": "ref:slot-unused-candidates", "metric": "unused_candidates", "language": "python", "platform": "linux-x64", "freshness_days": 10, "scope_version": "py-vulture-unqualified-v1" },
     { "slot_ref": "ref:slot-coverage", "metric": "coverage", "language": "python", "platform": "linux-x64", "freshness_days": 10, "scope_version": "py-package-lines-v1" },
     { "slot_ref": "ref:slot-ci-first-attempt", "metric": "ci_first_attempt", "language": "python", "platform": "linux-x64", "freshness_days": 10, "scope_version": "ci-first-attempt-unsupported-v1" },
-    { "slot_ref": "ref:slot-confirmed-regressions", "metric": "confirmed_regressions", "language": "python", "platform": "linux-x64", "freshness_days": 10, "scope_version": "reviewed-release-survey-v1" }
+    { "slot_ref": "ref:slot-confirmed-regressions", "metric": "confirmed_regressions", "language": "python", "platform": "linux-x64", "freshness_days": 10, "scope_version": "reviewed-release-survey-v1" },
+    {
+      "slot_ref": "ref:slot-silent-except-count",
+      "metric": "silent_except_count",
+      "custom": true,
+      "label": "Silent & broad excepts",
+      "short_label": "Silent excepts",
+      "help": "Silent pass/continue except blocks plus non-reraising broad except Exception handlers in tokenatlas/.",
+      "unit": "handlers",
+      "direction": "lower_is_better",
+      "language": "python",
+      "platform": "linux-x64",
+      "freshness_days": 10,
+      "scope_version": "py-package-excepts-v1"
+    },
+    {
+      "slot_ref": "ref:slot-type-annotation-coverage",
+      "metric": "type_annotation_coverage",
+      "custom": true,
+      "label": "Type annotation coverage",
+      "short_label": "Type coverage",
+      "help": "Python functions in tokenatlas/ with at least one parameter or return type annotation.",
+      "unit": "functions",
+      "direction": "higher_is_better",
+      "language": "python",
+      "platform": "linux-x64",
+      "freshness_days": 10,
+      "scope_version": "py-package-annotations-v1"
+    },
+    {
+      "slot_ref": "ref:slot-module-boundary-debt",
+      "metric": "module_boundary_debt",
+      "custom": true,
+      "label": "Private cross-imports & oversized funcs",
+      "short_label": "Boundary debt",
+      "help": "Cross-module imports of private _ symbols plus functions >= 150 LOC in tokenatlas/.",
+      "unit": "findings",
+      "direction": "lower_is_better",
+      "language": "python",
+      "platform": "linux-x64",
+      "freshness_days": 10,
+      "scope_version": "py-package-boundaries-v1"
+    },
+    {
+      "slot_ref": "ref:slot-non-python-surface-health",
+      "metric": "non_python_surface_health",
+      "custom": true,
+      "label": "Report JS & Worker TS complex funcs",
+      "short_label": "JS/TS complex",
+      "help": "Functions above cyclomatic complexity 15 in report_template.html inline JS, efficiency.js, and cloud-ingest/src/*.ts.",
+      "unit": "functions",
+      "direction": "lower_is_better",
+      "language": "javascript",
+      "platform": "linux-x64",
+      "freshness_days": 10,
+      "scope_version": "js-ts-surface-functions-v1"
+    }
   ]
 }

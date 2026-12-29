@@ -1913,7 +1913,6 @@ def reconcile_codex_rollout(path: Path) -> dict:
 # Antigravity collector (App, CLI, IDE, Web, SDK)
 # ---------------------------------------------------------------------------
 
-_AG_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _AG_DISPLAY_EFFORT_RE = re.compile(r"^(?P<name>.+?)\s*\((?P<effort>none|minimal|low|medium|high|xhigh|max|ultra|auto)\)\s*$", re.I)
 _AG_SUFFIX_EFFORT_RE = re.compile(r"^(?P<name>.+?)(?:-tiered)?-(?P<effort>minimal|low|medium|high|xhigh|max|ultra)$", re.I)
 _AG_RESET_ISO_RE = re.compile(r"\b(20\d\d-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d))\b")

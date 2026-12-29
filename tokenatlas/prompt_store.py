@@ -152,13 +152,6 @@ def _selection_token(entries, k, by):
     return hashlib.sha256(body.encode()).hexdigest()[:32]
 
 
-def load_revision(path):
-    """The history revision recorded by ``update``, or ``None`` for old/invalid stores."""
-    state = _state(path)
-    value = state and state.get('history_revision')
-    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
-
-
 def up_to_date(path, revision, history_token=None, machine=None, prices=None):
     """Whether a valid store records this history identity and still has its choice."""
     entries, k, by = load_meta(path)

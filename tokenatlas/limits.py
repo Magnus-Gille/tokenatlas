@@ -66,12 +66,6 @@ def _scope(row):
                 origin=dict(limit_id=quota.get('limit_id'), plan_type=plan_metadata.plan_of(row), session=row.get('parent_session') or row.get('session')))
 
 
-def _hit_window(quota):
-    """The window a Codex hit names: the only window at 100 % or more, else None (an unknown type with no single full window names none)."""
-    full = [w for w in _windows(quota) if w['used_percent'] >= 100]
-    return full[0] if len(full) == 1 else None
-
-
 def label(minutes, reached=None):
     """('five_hour' | 'weekly' | raw text, minutes): a window is named by its length, never by its slot."""
     return 'five_hour' if minutes == 300 else 'weekly' if minutes == 10080 else (reached or None)

@@ -33,6 +33,12 @@ METRIC_VERSION = 'objective-metrics-v1'
 SCOPE_VERSION = 'py-package-functions-v1'
 COVERAGE_SCOPE_VERSION = 'py-package-lines-v1'
 UNUSED_SCOPE_VERSION = 'py-vulture-unqualified-v1'
+EXCEPTS_SCOPE_VERSION = 'py-package-excepts-v1'
+ANNOTATIONS_SCOPE_VERSION = 'py-package-annotations-v1'
+BOUNDARIES_SCOPE_VERSION = 'py-package-boundaries-v1'
+JS_TS_SCOPE_VERSION = 'js-ts-surface-functions-v1'
+OVERSIZED_FUNC_LOC = 150
+OVERSIZED_MODULE_LOC = 1000
 LANGUAGE = 'python'
 PLATFORM = 'linux-x64'
 OWNER, NAME = 'Magnus-Gille', 'tokenatlas'
@@ -120,11 +126,199 @@ def _slot(slot_ref, status, unit, reason, observed_at):
             'population': None, 'payload': None}
 
 
-def _source(run_ref, attempt, tool, version, scope_version, metric_version, config, scope):
+def scan_excepts(root, source_dir=SOURCE_DIR):
+    """Count silent pass/continue and non-reraising broad except handlers in package source."""
+    silent = broad_swallow = total = 0
+    for path in sorted((root / source_dir).rglob('*.py')):
+        if _is_test_path(path.relative_to(root / source_dir)):
+            continue
+        tree = ast.parse(path.read_bytes(), filename=str(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ExceptHandler):
+                continue
+            total += 1
+            is_silent = len(node.body) == 1 and isinstance(node.body[0], (ast.Pass, ast.Continue))
+            is_broad = node.type is None or (isinstance(node.type, ast.Name) and node.type.id in ('Exception', 'BaseException'))
+            has_raise = any(isinstance(n, ast.Raise) for n in ast.walk(node))
+            if is_silent:
+                silent += 1
+            elif is_broad and not has_raise:
+                broad_swallow += 1
+    return {
+        'value': silent + broad_swallow,
+        'silent_pass_continue': silent,
+        'broad_swallowing': broad_swallow,
+        'total_except_handlers': total,
+    }
+
+
+def scan_annotations(root, source_dir=SOURCE_DIR):
+    """Count Python functions in package source with parameter or return type annotations."""
+    eligible = annotated = ret_ann = param_ann = 0
+    for path in sorted((root / source_dir).rglob('*.py')):
+        if _is_test_path(path.relative_to(root / source_dir)):
+            continue
+        tree = ast.parse(path.read_bytes(), filename=str(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            eligible += 1
+            has_ret = node.returns is not None
+            all_args = (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)
+            has_param = any(a.annotation is not None for a in all_args) or (
+                node.args.vararg is not None and node.args.vararg.annotation is not None
+            ) or (
+                node.args.kwarg is not None and node.args.kwarg.annotation is not None
+            )
+            if has_ret:
+                ret_ann += 1
+            if has_param:
+                param_ann += 1
+            if has_ret or has_param:
+                annotated += 1
+    pct = round(100.0 * annotated / eligible, 1) if eligible else 0.0
+    return {
+        'annotated': annotated,
+        'eligible': eligible,
+        'return_annotated': ret_ann,
+        'param_annotated': param_ann,
+        'pct': pct,
+    }
+
+
+def scan_boundaries(root, source_dir=SOURCE_DIR):
+    """Count cross-module private _ imports and oversized functions/modules in package source."""
+    private_imports = funcs_over = max_func_loc = mods_over = 0
+    for path in sorted((root / source_dir).rglob('*.py')):
+        if _is_test_path(path.relative_to(root / source_dir)):
+            continue
+        raw = path.read_text(encoding='utf-8')
+        if len(raw.splitlines()) >= OVERSIZED_MODULE_LOC:
+            mods_over += 1
+        tree = ast.parse(raw, filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                loc = (node.end_lineno or node.lineno) - node.lineno + 1
+                if loc > max_func_loc:
+                    max_func_loc = loc
+                if loc >= OVERSIZED_FUNC_LOC:
+                    funcs_over += 1
+            elif isinstance(node, ast.ImportFrom):
+                is_internal = (node.level > 0 and bool(node.module)) or (
+                    bool(node.module) and node.module.startswith(source_dir + '.')
+                )
+                if is_internal:
+                    for alias in node.names:
+                        if alias.name.startswith('_') and not alias.name.startswith('__'):
+                            private_imports += 1
+    return {
+        'value': private_imports + funcs_over,
+        'private_cross_imports': private_imports,
+        'functions_over_150_loc': funcs_over,
+        'max_function_loc': max_func_loc,
+        'modules_over_1000_loc': mods_over,
+    }
+
+
+_JS_FUNC_RE = re.compile(
+    r'(?:^|[;\s{(])(?:export\s+)?(?:async\s+)?function\s*[A-Za-z0-9_$]*\s*\([^)]*\)\s*\{'
+    r'|(?:const|let|var)\s+[A-Za-z0-9_$]+\s*=\s*(?:async\s*)?\([^)]*\)\s*=>\s*\{',
+    re.MULTILINE,
+)
+_JS_DECISION_RE = re.compile(r'\b(?:if|for|while|case|catch)\b|&&|\|\||\?\?|\?(?!\.)')
+
+
+def _strip_js_strings_and_comments(src):
+    out = []
+    i, n = 0, len(src)
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ''
+        if ch == '/' and nxt == '/':
+            end = src.find('\n', i)
+            i = n if end == -1 else end + 1
+            out.append('\n')
+        elif ch == '/' and nxt == '*':
+            end = src.find('*/', i + 2)
+            i = n if end == -1 else end + 2
+        elif ch in ('"', "'", '`'):
+            quote = ch
+            i += 1
+            while i < n and src[i] != quote:
+                if src[i] == '\\':
+                    i += 2
+                else:
+                    i += 1
+            i += 1
+            out.append(' ')
+        else:
+            out.append(ch)
+            i += 1
+    return ''.join(out)
+
+
+def _js_functions_complexity(src):
+    cleaned = _strip_js_strings_and_comments(src)
+    scores = []
+    for match in _JS_FUNC_RE.finditer(cleaned):
+        start = match.end() - 1  # opening '{'
+        depth = 0
+        pos = start
+        n = len(cleaned)
+        while pos < n:
+            if cleaned[pos] == '{':
+                depth += 1
+            elif cleaned[pos] == '}':
+                depth -= 1
+                if depth == 0:
+                    break
+            pos += 1
+        body = cleaned[start + 1:pos]
+        scores.append(1 + len(_JS_DECISION_RE.findall(body)))
+    return scores
+
+
+def scan_js_ts_surface(root):
+    """Measure cyclomatic complexity of non-Python JS/TS surfaces (report_template.html, efficiency.js, cloud-ingest/src/*.ts)."""
+    sources = []
+    report_js_lines = worker_ts_lines = files = 0
+    tpl = root / SOURCE_DIR / 'report_template.html'
+    if tpl.is_file():
+        html = tpl.read_text(encoding='utf-8')
+        scripts = re.findall(r'<script\b[^>]*>(.*?)</script>', html, flags=re.S)
+        js = '\n'.join(scripts)
+        report_js_lines += len(js.splitlines())
+        sources.append(js)
+        files += 1
+    eff = root / SOURCE_DIR / 'efficiency.js'
+    if eff.is_file():
+        js = eff.read_text(encoding='utf-8')
+        report_js_lines += len(js.splitlines())
+        sources.append(js)
+        files += 1
+    worker_dir = root / 'cloud-ingest' / 'src'
+    if worker_dir.is_dir():
+        for ts_path in sorted(worker_dir.glob('*.ts')):
+            ts = ts_path.read_text(encoding='utf-8')
+            worker_ts_lines += len(ts.splitlines())
+            sources.append(ts)
+            files += 1
+    scores = [score for src in sources for score in _js_functions_complexity(src)]
+    above = sum(1 for s in scores if s > THRESHOLD)
+    return {
+        'eligible': len(scores),
+        'above': above,
+        'files': files,
+        'report_js_lines': report_js_lines,
+        'worker_ts_lines': worker_ts_lines,
+    }
+
+
+def _source(run_ref, attempt, tool, version, scope_version, metric_version, config, scope, language=LANGUAGE):
     return {
         'run_ref': run_ref, 'attempt': attempt,
         'tool': {'name': tool, 'version': version},
-        'language': LANGUAGE, 'platform': PLATFORM, 'feature_refs': [],
+        'language': language, 'platform': PLATFORM, 'feature_refs': [],
         'metric_version': metric_version, 'scope_version': scope_version,
         'config_digest': {'algorithm': 'sha256', 'value': config},
         'scope_digest': {'algorithm': 'sha256', 'value': scope},
@@ -318,12 +512,93 @@ def build(root, now, run_id, attempt, commit, coverage_report=None, tests_ok=Fal
 
     for ref in run_refs.values():
         refs[ref] = {'kind': 'github-run', 'run_id': run_id, 'attempt': attempt}
+
+    # Repo-specific custom metrics (TOKEN-312 / HEIM-133)
+    custom_run_ref = f'ref:github-run-{run_id}-attempt-{attempt}'
+    refs[custom_run_ref] = {'kind': 'github-run', 'run_id': run_id, 'attempt': attempt}
+    excepts = scan_excepts(root)
+    annotations = scan_annotations(root)
+    boundaries = scan_boundaries(root)
+    js_ts = scan_js_ts_surface(root)
+
+    def _custom_metric(slot_ref, unit, tool, scope_ver, metric_ver, cfg, scope_obj, inc_ref, exc_refs, payload, language=LANGUAGE):
+        return {
+            'slot_ref': slot_ref, 'status': 'measured', 'observed_at': ts,
+            'unit': unit, 'reason': None, 'payload': payload,
+            'source': _source(custom_run_ref, attempt, tool, _tool_version(),
+                              scope_ver, metric_ver, _digest(cfg), _digest(scope_obj), language=language),
+            'population': {'included_refs': [inc_ref], 'excluded_refs': exc_refs},
+        }
+
+    custom_metrics = {
+        'silent_except_count': _custom_metric(
+            'ref:slot-silent-except-count', 'handlers', 'python-ast-excepts',
+            EXCEPTS_SCOPE_VERSION, 'silent-excepts-v1',
+            {'producer_sha256': producer_sha, 'count': ['silent_pass_continue', 'broad_swallowing']},
+            {'scope_version': EXCEPTS_SCOPE_VERSION, 'source_dir': SOURCE_DIR, 'excluded': ['tests', 'reraising_cleanup']},
+            'ref:inventory-python-excepts', ['ref:scope-tests-and-reraises'],
+            {'value': excepts['value'], 'details': {
+                'silent_pass_continue': excepts['silent_pass_continue'],
+                'broad_swallowing': excepts['broad_swallowing'],
+                'total_except_handlers': excepts['total_except_handlers'],
+            }}),
+        'type_annotation_coverage': _custom_metric(
+            'ref:slot-type-annotation-coverage', 'functions', 'python-ast-annotations',
+            ANNOTATIONS_SCOPE_VERSION, 'type-annotations-v1',
+            {'producer_sha256': producer_sha, 'criterion': 'any_param_or_return_annotation'},
+            {'scope_version': ANNOTATIONS_SCOPE_VERSION, 'source_dir': SOURCE_DIR, 'excluded': ['tests', 'lambdas']},
+            'ref:inventory-python-annotations', ['ref:scope-tests-and-lambdas'],
+            {'value': annotations['annotated'], 'denominator': max(1, annotations['eligible']), 'details': {
+                'return_annotated': annotations['return_annotated'],
+                'param_annotated': annotations['param_annotated'],
+                'pct': annotations['pct'],
+            }}),
+        'module_boundary_debt': _custom_metric(
+            'ref:slot-module-boundary-debt', 'findings', 'python-ast-boundaries',
+            BOUNDARIES_SCOPE_VERSION, 'module-boundaries-v1',
+            {'producer_sha256': producer_sha, 'oversized_func_loc': OVERSIZED_FUNC_LOC, 'oversized_module_loc': OVERSIZED_MODULE_LOC},
+            {'scope_version': BOUNDARIES_SCOPE_VERSION, 'source_dir': SOURCE_DIR, 'excluded': ['tests']},
+            'ref:inventory-python-boundaries', ['ref:scope-tests-and-lambdas'],
+            {'value': boundaries['value'], 'details': {
+                'private_cross_imports': boundaries['private_cross_imports'],
+                'functions_over_150_loc': boundaries['functions_over_150_loc'],
+                'max_function_loc': boundaries['max_function_loc'],
+                'modules_over_1000_loc': boundaries['modules_over_1000_loc'],
+            }}),
+        'non_python_surface_health': _custom_metric(
+            'ref:slot-non-python-surface-health', 'functions', 'js-ts-surface-complexity',
+            JS_TS_SCOPE_VERSION, 'js-ts-complexity-v1',
+            {'producer_sha256': producer_sha, 'threshold': THRESHOLD},
+            {'scope_version': JS_TS_SCOPE_VERSION, 'surfaces': ['report_template.html', 'efficiency.js', 'cloud-ingest/src']},
+            'ref:inventory-js-ts-surface', [],
+            {'value': js_ts['above'], 'denominator': max(1, js_ts['eligible']), 'threshold': THRESHOLD, 'details': {
+                'report_js_lines': js_ts['report_js_lines'],
+                'worker_ts_lines': js_ts['worker_ts_lines'],
+                'files': js_ts['files'],
+            }}, language='javascript'),
+    }
+    for ref_key in (
+        'ref:slot-silent-except-count', 'ref:slot-type-annotation-coverage',
+        'ref:slot-module-boundary-debt', 'ref:slot-non-python-surface-health',
+        'ref:inventory-python-excepts', 'ref:scope-tests-and-reraises',
+        'ref:inventory-python-annotations', 'ref:inventory-python-boundaries',
+        'ref:inventory-js-ts-surface',
+    ):
+        refs[ref_key] = {'kind': 'artifact-file', 'path': 'evidence/custom-metrics.json'}
+    evidence_files['evidence/custom-metrics.json'] = {
+        'silent_except_count': excepts,
+        'type_annotation_coverage': annotations,
+        'module_boundary_debt': boundaries,
+        'non_python_surface_health': js_ts,
+    }
+
     snapshot = {
         'contract_version': CONTRACT_VERSION,
         'snapshot_id': f'ref:snap-{stamp}-{commit[:8]}-{run_id}-{attempt}',
         'supersedes_ref': None, 'correction_ref': None,
         'repository': {'owner': OWNER, 'name': NAME},
         'commit': commit, 'observed_at': ts, 'metrics': metrics,
+        'custom_metrics': custom_metrics,
     }
     manifest = {
         'contract_version': CONTRACT_VERSION, 'repo_owner': OWNER, 'repo_name': NAME,

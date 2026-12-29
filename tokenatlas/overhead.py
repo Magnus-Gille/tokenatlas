@@ -181,7 +181,7 @@ def _scan_claude(root):
         sub = 'subagents' in parts
         parent = parts[parts.index('subagents') - 1] if sub else None
         row = _session('claude', f'{parent}/{path.stem}' if sub else path.stem, sub)
-        requests, uses, pending = set(), [], {}
+        requests, pending = set(), {}
         for r in _rows(path):
             row['first_ts'] = row['first_ts'] or r.get('timestamp')
             kind, message = r.get('type'), _dict(r.get('message'))
@@ -209,7 +209,7 @@ def _scan_codex(root):
     out = []
     for path in sorted(Path(root).rglob('rollout-*.jsonl')):
         row = _session('codex', path.stem)
-        totals, calls, reads = [], {}, []
+        totals, calls = [], {}
         own = None  # the file's own session id: a fork also holds a copy of its parent's session_meta
         for r in _rows(path):
             p = _dict(r.get('payload'))

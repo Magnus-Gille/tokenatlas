@@ -8,15 +8,17 @@
 """
 from __future__ import annotations
 
+from typing import Any
+
 # deprecated key -> (new key, factor)
 RENAMES = {'last_snapshot_age': ('last_snapshot_age_s', 1), 'age_seconds': ('age_s', 1)}
 
 
-def _num(v):
+def _num(v: object) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool)
 
 
-def _usd_of(cost, node):
+def _usd_of(cost: object, node: dict[str, Any]) -> tuple[bool, int | float | None]:
     """(found, value): the USD amount of an old-style `cost` value, or found=False when it is not USD."""
     if _num(cost):
         cur = node.get('currency')
@@ -35,7 +37,7 @@ def _usd_of(cost, node):
 NOT_MONEY_PARENTS = frozenset({'excluded'})
 
 
-def add_aliases(data, parent=None):
+def add_aliases(data: Any, parent: str | None = None) -> Any:
     """A copy of `data` with the convention's new keys next to the old ones. Never alters or removes an existing key."""
     if isinstance(data, list):
         return [add_aliases(v, parent) for v in data]
