@@ -90,19 +90,28 @@ def function_complexity(func):
     return total
 
 
-def scan_functions(root, source_dir=SOURCE_DIR):
-    """Return (eligible, above_threshold, parsed_files) for the package source."""
-    eligible = above = files = 0
+def _parse_package_trees(root, source_dir=SOURCE_DIR):
+    """Parse every non-test .py file under source_dir once: list of (path, text, ast.Module)."""
+    parsed = []
     for path in sorted((root / source_dir).rglob('*.py')):
         if _is_test_path(path.relative_to(root / source_dir)):
             continue
-        tree = ast.parse(path.read_bytes(), filename=str(path))
-        files += 1
+        raw = path.read_text(encoding='utf-8')
+        parsed.append((path, raw, ast.parse(raw, filename=str(path))))
+    return parsed
+
+
+def scan_functions(root, source_dir=SOURCE_DIR, trees=None):
+    """Return (eligible, above_threshold, parsed_files) for the package source."""
+    parsed = _parse_package_trees(root, source_dir) if trees is None else trees
+    eligible = above = 0
+    for _path, _raw, tree in parsed:
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 eligible += 1
                 if function_complexity(node) > THRESHOLD:
                     above += 1
+    files = len(parsed)
     if files == 0 or eligible == 0:
         raise SystemExit(f'code-health: no Python source found under {source_dir}/')
     return eligible, above, files
@@ -126,13 +135,11 @@ def _slot(slot_ref, status, unit, reason, observed_at):
             'population': None, 'payload': None}
 
 
-def scan_excepts(root, source_dir=SOURCE_DIR):
+def scan_excepts(root, source_dir=SOURCE_DIR, trees=None):
     """Count silent pass/continue and non-reraising broad except handlers in package source."""
+    parsed = _parse_package_trees(root, source_dir) if trees is None else trees
     silent = broad_swallow = total = 0
-    for path in sorted((root / source_dir).rglob('*.py')):
-        if _is_test_path(path.relative_to(root / source_dir)):
-            continue
-        tree = ast.parse(path.read_bytes(), filename=str(path))
+    for _path, _raw, tree in parsed:
         for node in ast.walk(tree):
             if not isinstance(node, ast.ExceptHandler):
                 continue
@@ -152,13 +159,11 @@ def scan_excepts(root, source_dir=SOURCE_DIR):
     }
 
 
-def scan_annotations(root, source_dir=SOURCE_DIR):
+def scan_annotations(root, source_dir=SOURCE_DIR, trees=None):
     """Count Python functions in package source with parameter or return type annotations."""
+    parsed = _parse_package_trees(root, source_dir) if trees is None else trees
     eligible = annotated = ret_ann = param_ann = 0
-    for path in sorted((root / source_dir).rglob('*.py')):
-        if _is_test_path(path.relative_to(root / source_dir)):
-            continue
-        tree = ast.parse(path.read_bytes(), filename=str(path))
+    for _path, _raw, tree in parsed:
         for node in ast.walk(tree):
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
@@ -186,16 +191,13 @@ def scan_annotations(root, source_dir=SOURCE_DIR):
     }
 
 
-def scan_boundaries(root, source_dir=SOURCE_DIR):
+def scan_boundaries(root, source_dir=SOURCE_DIR, trees=None):
     """Count cross-module private _ imports and oversized functions/modules in package source."""
+    parsed = _parse_package_trees(root, source_dir) if trees is None else trees
     private_imports = funcs_over = max_func_loc = mods_over = 0
-    for path in sorted((root / source_dir).rglob('*.py')):
-        if _is_test_path(path.relative_to(root / source_dir)):
-            continue
-        raw = path.read_text(encoding='utf-8')
+    for _path, raw, tree in parsed:
         if len(raw.splitlines()) >= OVERSIZED_MODULE_LOC:
             mods_over += 1
-        tree = ast.parse(raw, filename=str(path))
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 loc = (node.end_lineno or node.lineno) - node.lineno + 1
@@ -384,7 +386,8 @@ def build(root, now, run_id, attempt, commit, coverage_report=None, tests_ok=Fal
           vulture_text=None, vulture_exit=0, versions=None):
     versions = {'coverage': _installed_version('coverage'), 'vulture': _installed_version('vulture'),
                 **{k: v for k, v in (versions or {}).items() if v}}
-    eligible, above, files = scan_functions(root)
+    trees = _parse_package_trees(root)
+    eligible, above, files = scan_functions(root, trees=trees)
     ts = now.strftime('%Y-%m-%dT%H:%M:%SZ')
     stamp = now.strftime('%Y%m%d')
     base = f'ref:collection-gha-{run_id}-attempt-{attempt}'
@@ -516,9 +519,9 @@ def build(root, now, run_id, attempt, commit, coverage_report=None, tests_ok=Fal
     # Repo-specific custom metrics (TOKEN-312 / HEIM-133)
     custom_run_ref = f'ref:github-run-{run_id}-attempt-{attempt}'
     refs[custom_run_ref] = {'kind': 'github-run', 'run_id': run_id, 'attempt': attempt}
-    excepts = scan_excepts(root)
-    annotations = scan_annotations(root)
-    boundaries = scan_boundaries(root)
+    excepts = scan_excepts(root, trees=trees)
+    annotations = scan_annotations(root, trees=trees)
+    boundaries = scan_boundaries(root, trees=trees)
     js_ts = scan_js_ts_surface(root)
 
     def _custom_metric(slot_ref, unit, tool, scope_ver, metric_ver, cfg, scope_obj, inc_ref, exc_refs, payload, language=LANGUAGE):

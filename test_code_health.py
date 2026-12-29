@@ -64,8 +64,9 @@ test_x.py:4: unused variable 'y' (60% confidence)
 
 
 class BundleTests(unittest.TestCase):
-    def setUp(self):
-        self.docs = produce.build(
+    @classmethod
+    def setUpClass(cls):
+        cls.docs = produce.build(
             ROOT, NOW, 123, 1, SHA,
             coverage_report=fake_coverage(produce.package_files(ROOT)), tests_ok=True,
             vulture_text=VULTURE, versions={'coverage': '7.18.1', 'vulture': '2.16'})

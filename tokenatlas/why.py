@@ -1588,8 +1588,8 @@ def collect_pi(
                     environment_times[key] = environment_order
             existing["timestamp"] = max(existing["timestamp"], timestamp)
             if candidate["session_started"] < existing["session_started"]:
-                for field in ("session_id", "project", "project_id", "cwd", "harness_version", "session_started"):
-                    existing[field] = candidate[field]
+                for key in ("session_id", "project", "project_id", "cwd", "harness_version", "session_started"):
+                    existing[key] = candidate[key]
     records = []
     for (provider, _), values in calls.items():
         values["session_started_at"] = values.pop("session_started")
@@ -1877,16 +1877,16 @@ def reconcile_codex_rollout(path: Path) -> dict:
             if signature == last_total_signature:
                 continue
             if final_snapshot is not None and any(
-                normalized_total[field] < final_snapshot[field] for field in fields
+                normalized_total[key] < final_snapshot[key] for key in fields
             ):
-                for field in fields:
-                    completed_segments[field] += final_snapshot[field]
+                for key in fields:
+                    completed_segments[key] += final_snapshot[key]
                 segments += 1
             last_total_signature = signature
         if isinstance(last, dict):
             calls += 1
-            for field in fields:
-                summed[field] += _nonnegative_int(last.get(field))
+            for key in fields:
+                summed[key] += _nonnegative_int(last.get(key))
         if total:
             final_snapshot = normalized_total
     cumulative = None
