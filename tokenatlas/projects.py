@@ -25,6 +25,7 @@ import json
 import os
 import re
 from pathlib import PurePosixPath, PureWindowsPath
+from typing import Any
 from urllib.parse import urlsplit
 
 META_KEY = 'project_roots'
@@ -48,7 +49,7 @@ _CD_CMD = re.compile(r'(?:^|[;&|(\n])\s*cd\s+(?:"([^"]+)"|\'([^\']+)\'|([^\s;&|)
 _GIT_C_CMD = re.compile(r'(?:^|[;&|(\s])git\b(?:[^;&|\n]*?)\s-C\s+(?:"([^"]+)"|\'([^\']+)\'|([^\s;&|)\'"]+))')
 
 
-def _has_git(directory):
+def _has_git(directory: str) -> bool:
     marker = os.path.join(directory, '.git')
     try:
         return os.path.isdir(marker) or os.path.isfile(marker)
@@ -56,7 +57,7 @@ def _has_git(directory):
         return False
 
 
-def child_git_repos(directory):
+def child_git_repos(directory: Any) -> dict[str, str]:
     """For a multi-repo workspace parent directory, return {child_name: child_path} for immediate child git repos.
 
     A multi-repo workspace parent is an existing local absolute directory with no `.git` of its own and at least 2
@@ -86,12 +87,12 @@ def child_git_repos(directory):
     return repos if len(repos) >= 2 else {}
 
 
-def is_multi_repo_parent(directory):
+def is_multi_repo_parent(directory: Any) -> bool:
     """True when `directory` is an existing local multi-repo workspace parent directory."""
     return bool(child_git_repos(directory))
 
 
-def _command_refs(text):
+def _command_refs(text: Any) -> list[str]:
     if not isinstance(text, str) or not text:
         return []
     refs = []
@@ -103,7 +104,23 @@ def _command_refs(text):
     return refs
 
 
-def _extract_tool_refs(tool_input):
+def _extract_cmd_refs(val: Any) -> list[str]:
+    if isinstance(val, str) and val:
+        return _command_refs(val)
+    if not isinstance(val, list):
+        return []
+    refs: list[str] = []
+    strs = [x for x in val if isinstance(x, str)]
+    has_git = bool(strs and os.path.basename(strs[0]) == 'git')
+    for i, token in enumerate(strs):
+        if token == '-C' and has_git and i + 1 < len(strs):
+            refs.append(strs[i + 1])
+        elif token in ('-c', '-lc') and i + 1 < len(strs) and i > 0 and os.path.basename(strs[i - 1]) in ('sh', 'bash', 'zsh'):
+            refs.extend(_command_refs(strs[i + 1]))
+    return refs
+
+
+def _extract_tool_refs(tool_input: Any) -> list[str]:
     """Extract candidate path references from allowlisted tool-use input fields only."""
     if not isinstance(tool_input, dict):
         return []
@@ -113,21 +130,24 @@ def _extract_tool_refs(tool_input):
         if isinstance(val, str) and val.strip():
             refs.append(val.strip())
     for cmd_field in ('command', 'cmd'):
-        val = tool_input.get(cmd_field)
-        if isinstance(val, str) and val:
-            refs.extend(_command_refs(val))
-        elif isinstance(val, list):
-            strs = [x for x in val if isinstance(x, str)]
-            has_git = bool(strs and os.path.basename(strs[0]) == 'git')
-            for i, token in enumerate(strs):
-                if token == '-C' and has_git and i + 1 < len(strs):
-                    refs.append(strs[i + 1])
-                elif token in ('-c', '-lc') and i + 1 < len(strs) and i > 0 and os.path.basename(strs[i - 1]) in ('sh', 'bash', 'zsh'):
-                    refs.extend(_command_refs(strs[i + 1]))
+        refs.extend(_extract_cmd_refs(tool_input.get(cmd_field)))
     return refs
 
 
-def resolve_child_repo_refs(parent, tool_input, children=None):
+def _match_child_repo(raw: str, norm_parent: str, prefix: str, repos: dict[str, str]) -> str | None:
+    if not raw or len(raw) > 4096 or '$' in raw or '`' in raw:
+        return None
+    cand = os.path.expanduser(raw) if raw == '~' or raw.startswith('~/') else raw
+    if not os.path.isabs(cand):
+        cand = os.path.join(norm_parent, cand)
+    norm_cand = os.path.normpath(cand)
+    if not norm_cand.startswith(prefix):
+        return None
+    first = norm_cand[len(prefix):].split(os.sep, 1)[0]
+    return repos.get(first)
+
+
+def resolve_child_repo_refs(parent: Any, tool_input: Any, children: dict[str, str] | None = None) -> set[str]:
     """Return the set of existing direct child git repo paths under `parent` referenced by `tool_input`."""
     if not isinstance(parent, str) or not parent:
         return set()
@@ -138,21 +158,13 @@ def resolve_child_repo_refs(parent, tool_input, children=None):
     prefix = norm_parent if norm_parent.endswith(os.sep) else norm_parent + os.sep
     found = set()
     for raw in _extract_tool_refs(tool_input):
-        if not raw or len(raw) > 4096 or '$' in raw or '`' in raw:
-            continue
-        cand = os.path.expanduser(raw) if raw == '~' or raw.startswith('~/') else raw
-        if not os.path.isabs(cand):
-            cand = os.path.join(norm_parent, cand)
-        norm_cand = os.path.normpath(cand)
-        if not norm_cand.startswith(prefix):
-            continue
-        first = norm_cand[len(prefix):].split(os.sep, 1)[0]
-        if first in repos:
-            found.add(repos[first])
+        matched = _match_child_repo(raw, norm_parent, prefix, repos)
+        if matched is not None:
+            found.add(matched)
     return found
 
 
-def pick_child_repo(turn_refs, session_refs=None):
+def pick_child_repo(turn_refs: set[str] | None, session_refs: set[str] | None = None) -> str | None:
     """Return the single unambiguous child repo path, or None if 0 or >1 repos are touched."""
     if turn_refs:
         return next(iter(turn_refs)) if len(turn_refs) == 1 else None
@@ -161,41 +173,44 @@ def pick_child_repo(turn_refs, session_refs=None):
     return None
 
 
-def _path(text):
+def _path(text: str) -> PurePosixPath | PureWindowsPath:
     return PureWindowsPath(text) if re.match(r'^[A-Za-z]:[\\/]', text) or '\\' in text and '/' not in text else PurePosixPath(text)
 
 
-def _parent(text):
+def _parent(text: str) -> str:
     return str(text).replace('\\', '/').rstrip('/').rpartition('/')[0]
 
 
-def _name(text):
+def _name(text: str) -> str:
     return _path(text).name or str(text)
 
 
-def normalize_remote(url):
+def _split_remote_host_path(url: str) -> tuple[str, str] | None:
+    if '://' in url:
+        try:
+            parts = urlsplit(url)
+        except ValueError:
+            return None
+        host = (parts.hostname or '').lower()
+        return None if parts.scheme == 'file' or not host else (host, parts.path)
+    if re.match(r'^[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)+/[^:]+$', url):
+        host, path = url.split('/', 1)
+        return host.lower(), path
+    match = re.match(r'^(?:[^@/]+@)?([^:/]+):(?!/)(.+)$', url)
+    return (match.group(1).lower(), match.group(2)) if match else None
+
+
+def normalize_remote(url: Any) -> str | None:
     """`host/owner/repo` (lower-case host, no scheme, user, port, `.git` or trailing slash), or None when it is not a remote URL."""
     if not isinstance(url, str):
         return None
     url = url.strip()
     if not url or len(url) > 1024:
         return None
-    if '://' in url:
-        try:
-            parts = urlsplit(url)
-        except ValueError:
-            return None
-        host, path = (parts.hostname or '').lower(), parts.path
-        if parts.scheme == 'file' or not host:
-            return None
-    elif re.match(r'^[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)+/[^:]+$', url):  # already normalized: host/owner/repo
-        host, path = url.split('/', 1)
-        host = host.lower()
-    else:
-        match = re.match(r'^(?:[^@/]+@)?([^:/]+):(?!/)(.+)$', url)  # scp-like: [user@]host:owner/repo
-        if not match:
-            return None
-        host, path = match.group(1).lower(), match.group(2)
+    parsed = _split_remote_host_path(url)
+    if parsed is None:
+        return None
+    host, path = parsed
     path = path.strip('/')
     if path.endswith('.git'):
         path = path[:-4]
@@ -205,7 +220,7 @@ def normalize_remote(url):
     return f'{host}/{path}'
 
 
-def _read(path, limit=MAX_CONFIG):
+def _read(path: str, limit: int = MAX_CONFIG) -> str | None:
     try:
         with open(path, 'rb') as stream:
             return stream.read(limit).decode('utf-8', 'replace')
@@ -213,7 +228,7 @@ def _read(path, limit=MAX_CONFIG):
         return None
 
 
-def _remote(config_text):
+def _remote(config_text: str | None) -> str | None:
     """The `origin` remote URL from a git config, else the first remote's; None when there is none."""
     if not config_text:
         return None
@@ -234,7 +249,7 @@ def _remote(config_text):
     return normalize_remote(url)
 
 
-def locate(cwd, home=None):
+def locate(cwd: Any, home: str | None = None) -> dict[str, Any] | None:
     """Git facts for an existing local directory: {'root', 'remote', 'worktree'} or None. Reads files only (never runs git).
 
     `root` is the main worktree's directory, `worktree` the linked worktree's directory when `cwd` is inside one (else None).
@@ -288,7 +303,7 @@ def locate(cwd, home=None):
     return dict(root=root, remote=_remote(_read(os.path.join(common, 'config'))), worktree=worktree)
 
 
-def load(text):
+def load(text: Any) -> dict[str, dict[str, dict[str, Any]]]:
     """{machine: {directory: facts}} from the meta value (malformed parts are dropped)."""
     try:
         value = json.loads(text) if isinstance(text, str) else text
@@ -307,11 +322,11 @@ def load(text):
     return out
 
 
-def dump(roots):
+def dump(roots: dict[str, Any]) -> str:
     return json.dumps(roots, sort_keys=True, separators=(',', ':'))
 
 
-def merge(base, incoming):
+def merge(base: dict[str, dict[str, Any]], incoming: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
     """Facts of `incoming` added to `base` (a machine's own facts win: a key already present is kept)."""
     out = {machine: dict(entries) for machine, entries in base.items()}
     for machine, entries in incoming.items():
@@ -321,7 +336,7 @@ def merge(base, incoming):
     return out
 
 
-def _bucket(cwd, name, home, short=True):
+def _bucket(cwd: str, name: str, home: set[str], short: bool = True) -> str | None:
     lowered = cwd.replace('\\', '/').lower()
     if name == 'outputs' or '/local-agent-mode-sessions/' in lowered:
         return 'cowork'
@@ -334,19 +349,19 @@ def _bucket(cwd, name, home, short=True):
     return None
 
 
-def _first(path, root):
+def _first(path: str, root: str) -> str:
     """The first component of `path` below `root`."""
     return path[len(root):].replace('\\', '/').strip('/').split('/', 1)[0]
 
 
-def _under(path, root):
+def _under(path: str, root: str) -> bool:
     return path != root and path.startswith(root.rstrip('/\\') + ('\\' if '\\' in root and '/' not in root else '/'))
 
 
 class Resolver:
     """Resolve (machine, directory) pairs to (project id, label, second level). Built once per history over every saved pair."""
 
-    def __init__(self, roots, pairs, homes=None):
+    def __init__(self, roots: dict[str, Any] | None, pairs: Any, homes: Any = None) -> None:
         self.roots = roots or {}
         self.homes = {h.rstrip('/\\') for h in (homes or ()) if h} | {os.path.expanduser('~').rstrip('/\\')}
         self.cache = {}
@@ -405,11 +420,11 @@ class Resolver:
         self._label()
 
     @staticmethod
-    def _git_id(facts):
+    def _git_id(facts: dict[str, Any]) -> str:
         return GIT_PREFIX + facts['remote'] if facts.get('remote') else REPO_PREFIX + facts['root']
 
     @staticmethod
-    def _holder(cwd):
+    def _holder(cwd: str) -> str | None:
         """(directory that holds a worktrees folder) for `.../.claude/worktrees/<n>`-like paths, else None."""
         normal = cwd.replace('\\', '/')
         for marker in _WORKTREE_PARENTS:
@@ -418,18 +433,18 @@ class Resolver:
                 return cwd[:at]
         return None
 
-    def _under_root(self, machine, cwd):
+    def _under_root(self, machine: Any, cwd: str) -> tuple[str, str] | None:
         best = None
         for (m, root), pid in self.root_ids.items():
             if m == machine and _under(cwd, root) and (best is None or len(root) > len(best[0])):
                 best = (root, pid)
         return best
 
-    def _unique(self, name):
+    def _unique(self, name: str) -> str | None:
         found = self.by_name.get(name.lower())
         return next(iter(found)) if found and len(found) == 1 else None
 
-    def _is_multi_repo(self, machine, cwd):
+    def _is_multi_repo(self, machine: Any, cwd: Any) -> bool:
         if not isinstance(cwd, str) or not cwd or cwd == 'unknown':
             return False
         if self.roots.get(machine, {}).get(cwd) or (machine, cwd) in self.root_ids or self._under_root(machine, cwd):
@@ -441,7 +456,16 @@ class Resolver:
             return True
         return is_multi_repo_parent(cwd)
 
-    def _find(self, machine, cwd):
+    def _find_sibling_worktree(self, machine: Any, cwd: str, name: str) -> tuple[str, str] | None:
+        parent_ids = self.parents.get((machine, _parent(cwd)), ())
+        for at in range(len(name) - 1, 0, -1):
+            if name[at] in '-_.':
+                candidate = self._unique(name[:at])
+                if candidate and candidate in parent_ids:
+                    return candidate, name
+        return None
+
+    def _find(self, machine: Any, cwd: str) -> tuple[str, str | None] | None:
         """(project id, second level) or None for a directory without a better answer."""
         facts = self.roots.get(machine, {}).get(cwd)
         if facts:
@@ -464,17 +488,9 @@ class Resolver:
             return None
         name = _name(cwd)
         same = self._unique(name)
-        if same:  # another machine's (or a re-cloned) checkout named exactly like a known repository
-            return same, None
-        # a sibling worktree `<repo>-<suffix>` (also `_` or `.`): the longest known repository name wins
-        for at in range(len(name) - 1, 0, -1):
-            if name[at] in '-_.':
-                candidate = self._unique(name[:at])
-                if candidate and candidate in self.parents.get((machine, _parent(cwd)), ()):  # next to that repository, not just named like it
-                    return candidate, name
-        return None
+        return (same, None) if same else self._find_sibling_worktree(machine, cwd, name)
 
-    def resolve(self, machine, cwd):
+    def resolve(self, machine: Any, cwd: Any) -> tuple[str | None, str | None, str | None]:
         key = (machine, cwd)
         if key in self.cache:
             return self.cache[key]
@@ -493,7 +509,7 @@ class Resolver:
         self.cache[key] = result
         return result
 
-    def _label(self):
+    def _label(self) -> None:
         """The repository name, made unique with its owner (git remote) or a number when two projects share it."""
         used = {}
         for pid, label, _ in self.cache.values():
@@ -508,52 +524,52 @@ class Resolver:
                 parts = pid[len(GIT_PREFIX):].split('/') if pid.startswith(GIT_PREFIX) else []
                 self.labels[pid] = f'{parts[-2]}/{parts[-1]}' if len(parts) >= 3 else f'{label} · {n}'
 
-    def label(self, pid, fallback=None):
+    def label(self, pid: str | None, fallback: str | None = None) -> str | None:
         return self.labels.get(pid, fallback)
 
 
-def apply(records, roots, homes=None, project_aliases=None):
+def _apply_project_aliases(resolved: dict[Any, tuple[Any, Any, Any]], project_aliases: dict[str, str]) -> None:
+    known_targets: dict[str, tuple[str, Any]] = {}
+    for (_, raw), (pid, label, _) in resolved.items():
+        if pid is None:
+            continue
+        known_targets.setdefault(pid, (pid, label))
+        if isinstance(raw, str):
+            known_targets.setdefault(raw, (pid, label))
+        if isinstance(label, str):
+            known_targets.setdefault(label, (pid, label))
+
+    def _follow(key: str) -> str:
+        cur, seen = key, {key}
+        while cur in project_aliases and project_aliases[cur] not in seen:
+            cur = project_aliases[cur]
+            seen.add(cur)
+        return cur
+
+    for pair, (pid, label, second) in list(resolved.items()):
+        target = next((_follow(c) for c in (pair[1], pid, label) if isinstance(c, str) and c in project_aliases), None)
+        if target is None:
+            continue
+        if target in known_targets:
+            t_pid, t_label = known_targets[target]
+        else:
+            t_pid, t_label = target, (_name(target) if ('/' in target or '\\' in target) else target)
+        resolved[pair] = (t_pid, t_label, second)
+
+
+def apply(records: list[dict[str, Any]], roots: dict[str, Any] | None, homes: Any = None, project_aliases: dict[str, str] | None = None) -> Resolver:
     """Resolve every record's project in place: `project_id` and `project_label` become the project's, `project_path` keeps the
     directory id it was saved with and `project_sub` names the worktree, subdirectory or bucket member (None at a project's root).
     Returns the Resolver (its `aliases` map a directory or label to the project id, for --project)."""
     pairs = {(r.get('machine'), r.get('project_id')) for r in records}
     resolver = Resolver(roots, sorted(pairs, key=lambda p: (str(p[0]), str(p[1]))), homes)
-    resolved = {}
-    for pair in pairs:
-        pid, label, second = resolver.resolve(*pair)
-        resolved[pair] = (pid, resolver.label(pid, label), second)
+    resolved = {pair: (pid, resolver.label(pid, label), second)
+                for pair in pairs for pid, label, second in (resolver.resolve(*pair),)}
     if project_aliases:
-        known_targets = {}
-        for (_, raw), (pid, label, _) in resolved.items():
-            if pid is None:
-                continue
-            known_targets.setdefault(pid, (pid, label))
-            if isinstance(raw, str):
-                known_targets.setdefault(raw, (pid, label))
-            if isinstance(label, str):
-                known_targets.setdefault(label, (pid, label))
-        def _follow(key):
-            cur, seen = key, {key}
-            while cur in project_aliases and project_aliases[cur] not in seen:
-                cur = project_aliases[cur]
-                seen.add(cur)
-            return cur
-        for pair, (pid, label, second) in list(resolved.items()):
-            raw = pair[1]
-            target = None
-            for cand in (raw, pid, label):
-                if isinstance(cand, str) and cand in project_aliases:
-                    target = _follow(cand)
-                    break
-            if target is not None:
-                if target in known_targets:
-                    t_pid, t_label = known_targets[target]
-                else:
-                    t_pid, t_label = target, (_name(target) if ('/' in target or '\\' in target) else target)
-                resolved[pair] = (t_pid, t_label, second)
+        _apply_project_aliases(resolved, project_aliases)
     for r in records:
         if 'project_path' in r:
-            continue  # already resolved
+            continue
         raw = r.get('project_id')
         pid, label, second = resolved[(r.get('machine'), raw)]
         r['project_path'] = raw
@@ -562,7 +578,7 @@ def apply(records, roots, homes=None, project_aliases=None):
             r['project_label'] = label
         r['project_sub'] = second
     aliases = {}
-    for (machine, raw), (pid, label, _) in resolved.items():
+    for (_, raw), (pid, label, _) in resolved.items():
         if pid is None:
             continue
         aliases.setdefault(pid, pid)
@@ -574,41 +590,45 @@ def apply(records, roots, homes=None, project_aliases=None):
     return resolver
 
 
-def canonical(wanted, resolver):
+def canonical(wanted: str | None, resolver: Resolver | None) -> str | None:
     """The project id a --project value names (a project id, a saved directory or a project label); the value itself when unknown."""
     if wanted is None or resolver is None:
         return wanted
     return getattr(resolver, 'aliases', {}).get(wanted, wanted)
 
 
-def summary(records, cost_of, limit=None, redact=False):
+def _accum_summary_record(groups: dict[Any, dict[str, Any]], r: dict[str, Any], cost_of: Any) -> None:
+    pid = r.get('project_id')
+    g = groups.get(pid)
+    if g is None:
+        g = groups[pid] = dict(project=pid, label=r.get('project_label'), directories=set(), requests=0, tokens=0, cost=0.0, priced=0, second={})
+    g['requests'] += 1
+    g['tokens'] += sum(v or 0 for k, v in (r.get('tokens') or {}).items() if k != 'reasoning')
+    if r.get('project_path', pid) is not None:
+        g['directories'].add(r.get('project_path', pid))
+    cost = cost_of(r)
+    if cost is not None:
+        g['cost'] += cost
+        g['priced'] += 1
+    sub = r.get('project_sub')
+    if sub:
+        g['second'][sub] = g['second'].get(sub, 0) + 1
+
+
+def summary(records: list[dict[str, Any]], cost_of: Any, limit: int | None = None, redact: bool = False) -> list[dict[str, Any]]:
     """Projects by list-price cost: [{project, label, directories, requests, tokens, cost, cost_complete, second_level}], costliest first.
     `directories` lists the saved directories that rolled up into the project; `second_level` the worktrees, subdirectories or bucket
     members with their request counts (largest first, at most 10). With `redact` the project is a pseudonym (Project 001 in cost order)
     and no name or path is kept: only counts."""
-    groups = {}
+    groups: dict[Any, dict[str, Any]] = {}
     for r in records:
-        pid = r.get('project_id')
-        g = groups.get(pid)
-        if g is None:
-            g = groups[pid] = dict(project=pid, label=r.get('project_label'), directories=set(), requests=0, tokens=0, cost=0.0,
-                                   priced=0, second={})
-        g['requests'] += 1
-        g['tokens'] += sum(v or 0 for k, v in (r.get('tokens') or {}).items() if k != 'reasoning')
-        if r.get('project_path', pid) is not None:
-            g['directories'].add(r.get('project_path', pid))
-        cost = cost_of(r)
-        if cost is not None:
-            g['cost'] += cost
-            g['priced'] += 1
-        sub = r.get('project_sub')
-        if sub:
-            g['second'][sub] = g['second'].get(sub, 0) + 1
-    out = []
-    for g in groups.values():
-        out.append(dict(project=g['project'], label=g['label'], directories=sorted(g['directories']), requests=g['requests'], tokens=g['tokens'],
-                        cost=g['cost'] if g['priced'] else None, cost_complete=g['priced'] == g['requests'],
-                        second_level=[dict(name=k, requests=v) for k, v in sorted(g['second'].items(), key=lambda kv: (-kv[1], kv[0]))[:10]]))
+        _accum_summary_record(groups, r, cost_of)
+    out = [
+        dict(project=g['project'], label=g['label'], directories=sorted(g['directories']), requests=g['requests'], tokens=g['tokens'],
+             cost=g['cost'] if g['priced'] else None, cost_complete=g['priced'] == g['requests'],
+             second_level=[dict(name=k, requests=v) for k, v in sorted(g['second'].items(), key=lambda kv: (-kv[1], kv[0]))[:10]])
+        for g in groups.values()
+    ]
     out.sort(key=lambda p: (p['cost'] is None, -(p['cost'] or 0), -p['tokens'], str(p['project'])))
     for i, p in enumerate(out, 1):
         p['directory_count'] = len(p['directories'])

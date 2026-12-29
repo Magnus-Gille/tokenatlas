@@ -10,11 +10,14 @@ The card has no cache-write rate: a request with cache-write tokens is left out 
 (speed or service tier 'fast') is the card's fast multiplier (2x, "where available") on every rate; any other speed or tier, including GPT-6 Astra
 Ultrafast (6x on the page, but the logs do not identify it), has no usable rate and is left out and counted.
 """
+from __future__ import annotations
+
 import functools
 import json
 import math
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
+from typing import Any
 
 PACKAGED = Path(__file__).with_name('credits.json')
 _TOP_KEYS = ('schema', 'source_url', 'retrieved_on', 'unit', 'speed', 'fast_multiplier', 'provider_aliases', 'models')
@@ -24,11 +27,11 @@ ASSUMED_STANDARD = 'speed not recorded; counted as standard'
 FAST = 'fast speed; counted at the fast multiplier of the standard credit rate'
 
 
-def _rate(v):
+def _rate(v: object) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0
 
 
-def load_credits(path=None):
+def load_credits(path: str | Path | None = None) -> dict[str, Any]:
     """The packaged table by default; ValueError naming the model on any schema violation."""
     table = json.loads(Path(path or PACKAGED).read_text())
     if not isinstance(table, dict) or table.get('schema') != 1:
@@ -69,15 +72,24 @@ def load_credits(path=None):
 
 
 @functools.lru_cache(maxsize=1)
-def packaged():
+def packaged() -> dict[str, Any]:
     return load_credits()
 
 
-def _result(status, credits=None, model=None, assumptions=(), reason=None, label=None):
+def _result(status: str, credits: float | None = None, model: str | None = None,
+            assumptions: tuple[str, ...] | list[str] = (), reason: str | None = None,
+            label: str | None = None) -> dict[str, Any]:
     return {'status': status, 'credits': credits, 'model': model, 'assumptions': list(assumptions), 'reason': reason, 'label': label}
 
 
-def _resolve(obs, table):
+def _match_model_entry(table: dict[str, Any], provider: str, name: str | None) -> dict[str, Any] | None:
+    for e in table['models']:
+        if e['provider'] == provider and (e['model'] == name or name in (e.get('aliases') or ())):
+            return e
+    return None
+
+
+def _resolve(obs: dict[str, Any], table: dict[str, Any]) -> tuple[dict[str, Any] | None, tuple[dict[str, Any], float, list[str]] | None]:
     """(early result, None) or (None, (entry, assumptions)) once the row is known to be credit-rated at standard speed."""
     provider = obs.get('provider') or 'unknown'
     provider = (table.get('provider_aliases') or {}).get(provider, provider)
@@ -85,7 +97,7 @@ def _resolve(obs, table):
         return _result('other_provider'), None
     model = obs.get('model')
     name = model if isinstance(model, str) and model not in ('', 'unknown') else None
-    entry = next((e for e in table['models'] if e['provider'] == provider and (e['model'] == name or name in (e.get('aliases') or ()))), None)
+    entry = _match_model_entry(table, provider, name)
     if entry is None:
         return _result('unrated', model=name, reason=f'no credit rate for {name or "an unrecorded model"}'), None
     tariff = obs.get('tariff') or {}
@@ -98,12 +110,12 @@ def _resolve(obs, table):
     return _result('nonstandard', model=entry['model'], reason=f'no credit rate at {marks[0]}', label=marks[0]), None
 
 
-def credit_observation(obs, table):
+def credit_observation(obs: dict[str, Any], table: dict[str, Any]) -> dict[str, Any]:
     """{'status': 'credited' | 'other_provider' | 'unrated' (model without a rate) | 'cache_write' (the card has no cache-write rate) | 'nonstandard' | 'partial' (a
     fresh/cached/cache-write/output count is unknown), 'credits': float or None, 'model': canonical model id when known, 'assumptions', 'reason', 'label' (the speed/tier of a nonstandard row)}."""
     early, found = _resolve(obs, table)
-    if early:
-        return early
+    if early or found is None:
+        return early or _result('other_provider')
     entry, mult, assumptions = found
     t = obs.get('tokens') or {}
     if any(t.get(k) is None for k in ('fresh_input', 'cache_read', 'cache_write', 'output')):  # an unknown cache-write count is not zero
@@ -114,16 +126,19 @@ def credit_observation(obs, table):
     return _result('credited', credits, entry['model'], assumptions)
 
 
-def credit_vector(obs, table):
+def credit_vector(obs: dict[str, Any], table: dict[str, Any]) -> list[float] | None:
     """[input, cached input, output] credits per 1M tokens (the fast multiplier applied) when credit_observation would give credits, else None (for the report payload)."""
     r = credit_observation(obs, table)
     if r['status'] != 'credited':
         return None
-    entry, mult, _ = _resolve(obs, table)[1]
+    found = _resolve(obs, table)[1]
+    if found is None:
+        return None
+    entry, mult, _ = found
     return [mult * entry[k] for k in RATE_KEYS]
 
 
-def fmt(x):
+def fmt(x: float) -> str:
     """Credits as text: whole numbers from 100, one decimal from 1, two below (the page uses the same rule)."""
     # half away from zero on the float's shortest decimal form (repr), as the page's Intl.NumberFormat does: 1.15 -> 1.2, 0.615 -> 0.62
     # (format() rounds half to even, and Decimal(x) on the exact binary value would give 1.1 and 0.61)

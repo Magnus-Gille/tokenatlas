@@ -27,6 +27,19 @@ def _share(part, whole):
     return None if not whole else part / whole
 
 
+def _meter_state(used, resets_t, seen_t, minutes, now):
+    if used is None:
+        return 'unknown'
+    expired_without_reset = (
+        resets_t is None and used >= 100 and seen_t is not None
+        and isinstance(minutes, int) and not isinstance(minutes, bool)
+        and seen_t + timedelta(minutes=minutes) <= now
+    )
+    if (resets_t is not None and resets_t <= now) or expired_without_reset:
+        return 'awaiting'
+    return 'last_known' if (seen_t is None or now - seen_t > STALE_AFTER) else 'current'
+
+
 def meters(rows, now):
     """Quota rows (quota_status.collect) as meters. state: `current`, `last_known` (reading older than 30 minutes),
     `awaiting` (its reset has passed: no new reading yet) or `unknown` (no percentage)."""
@@ -34,30 +47,34 @@ def meters(rows, now):
     for row in rows or ():
         used, resets, seen = row.get('used_percent'), row.get('resets_at'), row.get('observed_at')
         resets_t, seen_t = (_t(resets) if resets else None), (_t(seen) if seen else None)
-        minutes = row.get('minutes')
-        expired_without_reset = (
-            resets_t is None
-            and used is not None
-            and used >= 100
-            and seen_t is not None
-            and isinstance(minutes, int)
-            and not isinstance(minutes, bool)
-            and seen_t + timedelta(minutes=minutes) <= now
-        )
-        if used is None:
-            state = 'unknown'
-        elif (resets_t is not None and resets_t <= now) or expired_without_reset:
-            state = 'awaiting'
-        elif seen_t is None or now - seen_t > STALE_AFTER:
-            state = 'last_known'
-        else:
-            state = 'current'
+        state = _meter_state(used, resets_t, seen_t, row.get('minutes'), now)
         out.append(dict(harness=row['harness'], account=row.get('account'), plan_type=row.get('plan_type'), plan_source=row.get('plan_source'), inferred_account=row.get('inferred_account'), minutes=row['minutes'],
                         window=WINDOW_LABEL.get(row['minutes'], f"{row['minutes']}m"),
-                        # an expired reading is not the current value: kept only as last_used_percent
                         used_percent=None if state == 'awaiting' else used, last_used_percent=used if state == 'awaiting' else None,
                         remaining_percent=None if used is None or state == 'awaiting' else max(0, 100 - used), resets_at=resets, observed_at=seen, state=state))
     return out
+
+
+def _is_old_expired_meter(m, seen_t, now):
+    if m.get('state') != 'awaiting':
+        return False
+    resets_t = _t(m['resets_at']) if m.get('resets_at') else None
+    if resets_t is not None:
+        return now - resets_t > STALE_SCOPE_AFTER
+    minutes = m.get('minutes')
+    return (seen_t is not None and isinstance(minutes, int) and not isinstance(minutes, bool)
+            and seen_t + timedelta(minutes=minutes) + STALE_SCOPE_AFTER <= now)
+
+
+def _has_newer_harness_meter(i, m, rows, seen_times):
+    for j, other in enumerate(rows):
+        if j == i or other['harness'] != m['harness']:
+            continue
+        if other.get('state') in ('current', 'last_known'):
+            return True
+        if seen_times[j] is not None and (seen_times[i] is None or seen_times[j] > seen_times[i]):
+            return True
+    return False
 
 
 def partition_meters(meter_rows, now):
@@ -71,30 +88,10 @@ def partition_meters(meter_rows, now):
     rows = list(meter_rows or ())
     seen_times = [_t(m['observed_at']) if m.get('observed_at') else None for m in rows]
     for i, m in enumerate(rows):
-        is_old_expired = False
-        if m.get('state') == 'awaiting':
-            resets_t = _t(m['resets_at']) if m.get('resets_at') else None
-            seen_t = seen_times[i]
-            minutes = m.get('minutes')
-            if resets_t is not None and now - resets_t > STALE_SCOPE_AFTER:
-                is_old_expired = True
-            elif (resets_t is None and seen_t is not None
-                  and isinstance(minutes, int) and not isinstance(minutes, bool)
-                  and seen_t + timedelta(minutes=minutes) + STALE_SCOPE_AFTER <= now):
-                is_old_expired = True
-        if is_old_expired:
-            has_newer = any(
-                j != i and other['harness'] == m['harness'] and (
-                    other.get('state') in ('current', 'last_known')
-                    or (seen_times[j] is not None and seen_times[i] is not None and seen_times[j] > seen_times[i])
-                    or (seen_times[j] is not None and seen_times[i] is None)
-                )
-                for j, other in enumerate(rows)
-            )
-            if has_newer:
-                stale.append(m)
-                continue
-        active.append(m)
+        if _is_old_expired_meter(m, seen_times[i], now) and _has_newer_harness_meter(i, m, rows, seen_times):
+            stale.append(m)
+        else:
+            active.append(m)
     return active, stale
 
 
@@ -354,6 +351,23 @@ def _ag_bucket_of_record(r):
     return None
 
 
+def _ag_window_from_quota(quota, observed):
+    windows = quota.get('windows')
+    if isinstance(windows, (list, tuple)):
+        for w in windows:
+            if isinstance(w, dict) and w.get('minutes') in (300, 10080):
+                resets_iso = quota_status._utc_iso(w.get('resets_at'))
+                if resets_iso:
+                    return WINDOW_LABEL[w['minutes']], resets_iso
+    resets_iso = quota_status._utc_iso(quota.get('resets_at'))
+    if not resets_iso:
+        return None
+    resets_dt = quota_status._time(resets_iso)
+    reached = str(quota.get('reached') or '').lower()
+    win = '7d' if (reached in ('weekly', 'seven_day') or (resets_dt is not None and (resets_dt - observed).total_seconds() > 6 * 3600)) else '5h'
+    return win, resets_iso
+
+
 def _ag_reset_info(item, now):
     """Extract (window_label, bucket_name, resets_at_iso) from an Antigravity 429 rejection row, or None."""
     if not isinstance(item, dict) or item.get('harness') != 'antigravity':
@@ -365,29 +379,11 @@ def _ag_reset_info(item, now):
     if observed is None or observed > now:
         return None
     limit_id = quota.get('limit_id')
-    if isinstance(limit_id, str) and limit_id in ('gemini', 'third_party'):
-        bucket = limit_id
-    else:
-        bucket = _ag_bucket_of_record(item)
+    bucket = limit_id if isinstance(limit_id, str) and limit_id in ('gemini', 'third_party') else _ag_bucket_of_record(item)
     if bucket is None:
         return None
-    windows = quota.get('windows')
-    if isinstance(windows, (list, tuple)):
-        for w in windows:
-            if isinstance(w, dict) and w.get('minutes') in (300, 10080):
-                resets_iso = quota_status._utc_iso(w.get('resets_at'))
-                if resets_iso:
-                    return (WINDOW_LABEL[w['minutes']], bucket, resets_iso)
-    resets_iso = quota_status._utc_iso(quota.get('resets_at'))
-    if not resets_iso:
-        return None
-    resets_dt = quota_status._time(resets_iso)
-    reached = str(quota.get('reached') or '').lower()
-    if reached in ('weekly', 'seven_day') or (resets_dt is not None and (resets_dt - observed).total_seconds() > 6 * 3600):
-        win = '7d'
-    else:
-        win = '5h'
-    return (win, bucket, resets_iso)
+    found = _ag_window_from_quota(quota, observed)
+    return (found[0], bucket, found[1]) if found else None
 
 
 def antigravity_buckets(records, table, now=None, quota_events=(), memo=None):
@@ -453,60 +449,60 @@ def antigravity_buckets(records, table, now=None, quota_events=(), memo=None):
     return out
 
 
+def _accum_project_record(projects, r, a, cost_of):
+    pid = r.get('project_id') or r.get('project_label') or 'unknown'
+    label = r.get('project_label') or r.get('project_id') or 'unknown'
+    p = projects.setdefault(pid, dict(
+        project_id=pid, project=label, requests=0, total_tokens=0,
+        cost=0.0, priced_requests=0, unpriced_requests=0, incomplete_requests=0, _threads={},
+    ))
+    n = sum((r.get('tokens') or {}).get(k) or 0 for k in KINDS)
+    c = cost_of(r)
+    is_inc = r.get('complete') is False
+    p['requests'] += 1
+    p['total_tokens'] += n
+    p['incomplete_requests'] += is_inc
+    if c is None:
+        p['unpriced_requests'] += 1
+    else:
+        p['cost'] += c
+        p['priced_requests'] += 1
+    t_key = (a[0], a[1]) if a is not None else (r['harness'], r.get('parent_session') or r.get('session') or 'unknown')
+    thr = p['_threads'].setdefault(t_key, dict(
+        harness=t_key[0], session=t_key[1], requests=0, total_tokens=0,
+        cost=0.0, priced=0, unpriced=0, incomplete=0,
+    ))
+    thr['requests'] += 1
+    thr['total_tokens'] += n
+    thr['incomplete'] += is_inc
+    if c is None:
+        thr['unpriced'] += 1
+    else:
+        thr['cost'] += c
+        thr['priced'] += 1
+
+
 def _by_project(records, assigned, cost_of, total, cost_total, limit=20):
     """Top projects by observed tokens, each with its top 5 root threads and per-project share."""
     projects = {}
     paired = zip(records, assigned) if assigned is not None else ((r, None) for r in records)
     for r, a in paired:
-        if r.get('id_synthetic'):
-            continue
-        pid = r.get('project_id') or r.get('project_label') or 'unknown'
-        label = r.get('project_label') or r.get('project_id') or 'unknown'
-        p = projects.setdefault(pid, dict(
-            project_id=pid, project=label, requests=0, total_tokens=0,
-            cost=0.0, priced_requests=0, unpriced_requests=0, incomplete_requests=0, _threads={},
-        ))
-        n = sum((r.get('tokens') or {}).get(k) or 0 for k in KINDS)
-        c = cost_of(r)
-        is_inc = r.get('complete') is False
-        p['requests'] += 1
-        p['total_tokens'] += n
-        p['incomplete_requests'] += is_inc
-        if c is None:
-            p['unpriced_requests'] += 1
-        else:
-            p['cost'] += c
-            p['priced_requests'] += 1
-        t_key = (a[0], a[1]) if a is not None else (r['harness'], r.get('parent_session') or r.get('session') or 'unknown')
-        thr = p['_threads'].setdefault(t_key, dict(
-            harness=t_key[0], session=t_key[1], requests=0, total_tokens=0,
-            cost=0.0, priced=0, unpriced=0, incomplete=0,
-        ))
-        thr['requests'] += 1
-        thr['total_tokens'] += n
-        thr['incomplete'] += is_inc
-        if c is None:
-            thr['unpriced'] += 1
-        else:
-            thr['cost'] += c
-            thr['priced'] += 1
+        if not r.get('id_synthetic'):
+            _accum_project_record(projects, r, a, cost_of)
     rows = sorted(projects.values(), key=lambda g: (-g['total_tokens'], str(g['project'])))[:limit]
     out = []
     for p in rows:
         tmap = p.pop('_threads')
         _finish(p, total, cost_total)
-        top_t = []
-        for thr in sorted(tmap.values(), key=lambda g: (-g['total_tokens'], str(g['session'])))[:5]:
-            top_t.append(dict(
-                harness=thr['harness'],
-                session=thr['session'],
-                requests=thr['requests'],
-                total_tokens=thr['total_tokens'],
-                project_share=_share(thr['total_tokens'], p['total_tokens']),
+        p['threads'] = [
+            dict(
+                harness=thr['harness'], session=thr['session'], requests=thr['requests'],
+                total_tokens=thr['total_tokens'], project_share=_share(thr['total_tokens'], p['total_tokens']),
                 cost=thr['cost'] if thr['priced'] > 0 else None,
                 cost_complete=thr['unpriced'] == 0 and thr['incomplete'] == 0,
-            ))
-        p['threads'] = top_t
+            )
+            for thr in sorted(tmap.values(), key=lambda g: (-g['total_tokens'], str(g['session'])))[:5]
+        ]
         out.append(p)
     return out
 
@@ -897,15 +893,21 @@ def render_messages_text(view):
 PLAN_PROVIDER = {'claude': 'anthropic', 'codex': 'openai'}  # a plan covers its vendor's own models, not Bedrock, an API key or a local server
 
 
+def _plan_value_row(harness, y, m, g, plan_prices, first_seen, tz, upper):
+    price = float(plan_prices[harness])
+    first, nxt = _month_start(y, m, tz), _month_start(y + (m == 12), m % 12 + 1, tz)
+    partial = nxt > upper or first_seen[harness] > first
+    value = g['value'] if g['priced'] else None
+    complete = g['unpriced'] == 0 and g['incomplete'] == 0
+    reached = None if value is None else (True if value >= price else (False if complete else None))
+    return dict(harness=harness, month=f'{y:04d}-{m:02d}', plan_price=price, value=value, requests=g['requests'], partial=partial,
+                value_complete=complete, multiple=None if value is None else value / price, break_even_reached=reached,
+                to_break_even=None if value is None else max(0.0, price - value), to_break_even_upper_bound=not complete)
+
+
 def plan_value(records, table, plan_prices, tz=None, end=None, now=None, memo=None, months=None):
     """TOKEN-231: per harness with an owner-entered monthly plan price (`plan price set`) and per local calendar month: the list-price value of what
-    tokenatlas saw versus the plan price. Pass the whole history (`records`): `months` = (first, last) 'YYYY-MM' limits the rows, and the earliest
-    request per harness marks the month collection began as `partial`. An API-equivalent estimate, not a bill and not what the vendor counts: use on
-    other devices, chat and cloud may be missing, so a value is a floor (`seen_only`); today's price is applied to every month and several accounts
-    would be summed. Only the vendor's own provider counts (others are `excluded_requests`). `partial`: today, `end` or the start of collection cuts the
-    month, yet the full monthly price is compared. `multiple` = value / price. `break_even_reached` is true when the floor already reaches the price,
-    false when it is complete and below it, null when it is a floor below the price (unknown); `to_break_even` is then an upper bound
-    (`to_break_even_upper_bound`). No provider account data is read."""
+    tokenatlas saw versus the plan price."""
     now = now or datetime.now(timezone.utc)
     cost_of = insights.memo_cost(table, memo if memo is not None else {})
     cells, first_seen, excluded = {}, {}, 0
@@ -927,21 +929,12 @@ def plan_value(records, table, plan_prices, tz=None, end=None, now=None, memo=No
             g['value'] += c
             g['priced'] += 1
         g['incomplete'] += r.get('complete') is False
-    rows = []
-    for (harness, y, m), g in sorted(cells.items(), key=lambda kv: (kv[0][0], kv[0][1:])):
-        label = f'{y:04d}-{m:02d}'
-        if months and not months[0] <= label <= months[1]:
-            continue
-        price = float(plan_prices[harness])
-        first, nxt = _month_start(y, m, tz), _month_start(y + (m == 12), m % 12 + 1, tz)
-        upper = min(x for x in (end, now) if x is not None)
-        partial = nxt > upper or first_seen[harness] > first
-        value = g['value'] if g['priced'] else None
-        complete = g['unpriced'] == 0 and g['incomplete'] == 0
-        reached = None if value is None else (True if value >= price else (False if complete else None))
-        rows.append(dict(harness=harness, month=label, plan_price=price, value=value, requests=g['requests'], partial=partial, value_complete=complete,
-                         multiple=None if value is None else value / price, break_even_reached=reached,
-                         to_break_even=None if value is None else max(0.0, price - value), to_break_even_upper_bound=not complete))
+    upper = min(x for x in (end, now) if x is not None)
+    rows = [
+        _plan_value_row(harness, y, m, g, plan_prices, first_seen, tz, upper)
+        for (harness, y, m), g in sorted(cells.items(), key=lambda kv: (kv[0][0], kv[0][1:]))
+        if not months or months[0] <= f'{y:04d}-{m:02d}' <= months[1]
+    ]
     return dict(rows=rows, seen_only=True, excluded_requests=excluded)
 
 
@@ -1180,38 +1173,39 @@ def render_text(result, tz=None):
     return '\n'.join(out)
 
 
+def _thread_meta_bits(g):
+    meta_bits = []
+    mix = g.get('model_mix') or []
+    if len(mix) > 1:
+        meta_bits.append('models: ' + ', '.join(f"{terminal_safe(x['model'])} {_pct(x['share'])}" for x in mix[:3]))
+    if g.get('efforts'):
+        meta_bits.append('effort: ' + '/'.join(terminal_safe(e) for e in g['efforts']))
+    if g.get('service_tiers'):
+        meta_bits.append('tier: ' + '/'.join(terminal_safe(t) for t in g['service_tiers']))
+    qs = [f"{lbl} {g[k]:.0f}%" for lbl, k in (('5h', 'quota_share_5h'), ('7d', 'quota_share_7d')) if g.get(k) is not None]
+    if qs:
+        meta_bits.append('quota: ' + ', '.join(qs))
+    return meta_bits
+
+
+def _thread_label(g, tz):
+    if g['unassigned']:
+        return 'unassigned (no turn owns these requests)'
+    if g.get('title'):
+        title = terminal_safe(g['title'])
+        return f"{title[:38] + '…' if len(title) > 40 else title} · {g['harness']} · {_day(g['first_ts'], tz)}"
+    return f"{terminal_safe(g['project'] or '?')} · {g['harness']} {g['session']} · {_day(g['first_ts'], tz)}"
+
+
 def _threads_text(view, tz, indent=''):
     if not view or not view['rows']:
         return []
     out = ['', f"{indent}Threads using the most (share of the tokens tokenatlas saw in this range)"]
-    labels = []
-    for g in view['rows']:
-        if g['unassigned']:
-            label = 'unassigned (no turn owns these requests)'
-        elif g.get('title'):
-            title = terminal_safe(g['title'])
-            label = f"{title[:38] + '…' if len(title) > 40 else title} · {g['harness']} · {_day(g['first_ts'], tz)}"
-        else:
-            label = f"{terminal_safe(g['project'] or '?')} · {g['harness']} {g['session']} · {_day(g['first_ts'], tz)}"
-        labels.append(label)
-    width = max(len(label) for label in labels)  # the longest label sets the column: a full session id never pushes the numbers out of line
+    labels = [_thread_label(g, tz) for g in view['rows']]
+    width = max(len(label) for label in labels)
     for g, label in zip(view['rows'], labels):
         out.append(f"{indent}  {label:<{width}} {_tok(g):>8} {_pct(g['token_share']):>5}  {_money(g['cost'], g['cost_complete']):>10}")
-        meta_bits = []
-        mix = g.get('model_mix') or []
-        if len(mix) > 1:
-            meta_bits.append('models: ' + ', '.join(f"{terminal_safe(x['model'])} {_pct(x['share'])}" for x in mix[:3]))
-        if g.get('efforts'):
-            meta_bits.append('effort: ' + '/'.join(terminal_safe(e) for e in g['efforts']))
-        if g.get('service_tiers'):
-            meta_bits.append('tier: ' + '/'.join(terminal_safe(t) for t in g['service_tiers']))
-        if g.get('quota_share_5h') is not None or g.get('quota_share_7d') is not None:
-            qs = []
-            if g.get('quota_share_5h') is not None:
-                qs.append(f"5h {g['quota_share_5h']:.0f}%")
-            if g.get('quota_share_7d') is not None:
-                qs.append(f"7d {g['quota_share_7d']:.0f}%")
-            meta_bits.append('quota: ' + ', '.join(qs))
+        meta_bits = _thread_meta_bits(g)
         if meta_bits:
             out.append(f"{indent}      " + ' · '.join(meta_bits))
         out.extend(_made_text(g, indent))
@@ -1220,18 +1214,29 @@ def _threads_text(view, tz, indent=''):
     return out
 
 
+def _made_bits(m):
+    bits = []
+    if m['pr_refs']:
+        bits.append(f"PR refs {', '.join('#' + n for n in m['pr_refs'])}")
+    if m['pr_create_commands']:
+        bits.append(f"gh pr create run in {m['pr_create_commands']} turn{'' if m['pr_create_commands'] == 1 else 's'}")
+    if m['commit_subjects']:
+        bits.append(f"{m['commit_subjects']} commit subject{'' if m['commit_subjects'] == 1 else 's'}")
+    if m.get('edits'):
+        bits.append(('≥' if m['edits_partial'] else '') + f"{m['edits']} edits")
+    if m.get('lines_added') is not None:
+        pfx = '≥' if m.get('lines_partial') else ''
+        bits.append(f"edit calls wrote {pfx}+{m['lines_added']:,} / replaced {pfx}−{m['lines_removed']:,} lines")
+    return bits
+
+
 def _made_text(g, indent):
     ctx = g.get('context_turns')
     if ctx is None:
         return []
     if not g.get('made'):
         return [f"{indent}      made: no readable local log"] if ctx['sampled'] else []
-    m = g['made']
-    bits = ([f"PR refs {', '.join('#' + n for n in m['pr_refs'])}"] if m['pr_refs'] else []) + (
-        [f"gh pr create run in {m['pr_create_commands']} turn{'' if m['pr_create_commands'] == 1 else 's'}"] if m['pr_create_commands'] else []) + (
-        [f"{m['commit_subjects']} commit subject{'' if m['commit_subjects'] == 1 else 's'}"] if m['commit_subjects'] else []) + (
-        [('≥' if m['edits_partial'] else '') + f"{m['edits']} edits"] if m.get('edits') else []) + (
-        [f"edit calls wrote {'≥' if m.get('lines_partial') else ''}+{m['lines_added']:,} / replaced {'≥' if m.get('lines_partial') else ''}−{m['lines_removed']:,} lines"] if m.get('lines_added') is not None else [])
+    bits = _made_bits(g['made'])
     if not bits:
         return []
     if ctx['read'] >= ctx['of']:
@@ -1335,3 +1340,6 @@ def scoped_windows(records, rows, table, window, now, assigned_of, memo=None, to
             enrich(built['threads'], chosen)  # the window's own thread rows and requests (its largest turns need not match the main table's)
         out.append(built)
     return out, skipped
+
+
+ag_bucket_of_record = _ag_bucket_of_record

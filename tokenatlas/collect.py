@@ -257,7 +257,7 @@ def _run(args,steps=None):
         from tokenatlas import cloud_sync
         cloud_flag=getattr(args,'cloud',None)
         if cloud_flag is True or (cloud_flag is None and cloud_sync.is_configured()):
-            from tokenatlas.__main__ import _sync_cloud
+            from tokenatlas.__main__ import sync_cloud as _sync_cloud
             def sync_cloud_step():
                 def write_cloud():
                     with History(db) as history:res=_sync_cloud(history,db)

@@ -127,3 +127,6 @@ def execute_windows(argv, env, cwd, timeout):
         finally:
             job.close()
             for sig,handler in handlers.items():signal.signal(sig,handler)
+
+
+ProcessJob = _Job

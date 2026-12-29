@@ -5,9 +5,12 @@ reads the clock, source files, or any raw usage/session metadata.
 """
 from __future__ import annotations
 
+from __future__ import annotations
+
 import math
 import re
 from datetime import datetime, timezone
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from tokenatlas import prompts
@@ -20,7 +23,7 @@ _FILTER_FLAGS = frozenset(('harness', 'provider', 'model', 'project_id', 'thread
                            'effort', 'session', 'agent', 'plan', 'search', 'zoom'))
 
 
-def _instant(value, name):
+def _instant(value: object, name: str) -> datetime:
     if not isinstance(value, str):
         raise ValueError(f'{name} must be an offset ISO timestamp')
     try:
@@ -32,17 +35,17 @@ def _instant(value, name):
     return dt.astimezone(timezone.utc).replace(microsecond=(dt.microsecond//1000)*1000)
 
 
-def _iso(dt):
+def _iso(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
 
 
-def _setting_int(value, name, minimum=0):
+def _setting_int(value: object, name: str, minimum: int = 0) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
         raise ValueError(f'{name} must be an integer >= {minimum}')
     return value
 
 
-def _safe_filters(filters):
+def _safe_filters(filters: object) -> dict[str, Any]:
     """Keep only fixed filter-presence flags; filter values may contain identities."""
     if filters is None:
         return {}
@@ -55,11 +58,11 @@ def _safe_filters(filters):
     return safe
 
 
-def _count(value):
+def _count(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
 
-def _clean_row(row):
+def _clean_row(row: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(row, dict):
         raise ValueError('each row must be a mapping')
     ts = _instant(row.get('ts'), 'row ts')
@@ -88,7 +91,7 @@ def _clean_row(row):
     }
 
 
-def _summary(rows, synthetic_excluded=0):
+def _summary(rows: list[dict[str, Any]], synthetic_excluded: int = 0) -> dict[str, Any]:
     missing = {key: sum(r['tokens'][key] is None for r in rows) for key in _TOKENS}
     tokens = {key: sum(r['tokens'][key] or 0 for r in rows) for key in _TOKENS}
     known_tokens = sum(tokens.values())
@@ -101,19 +104,19 @@ def _summary(rows, synthetic_excluded=0):
     }
 
 
-def _known_token(row):
+def _known_token(row: dict[str, Any]) -> int:
     return sum(row['tokens'][key] or 0 for key in _TOKENS)
 
 
-def _known_input(row):
+def _known_input(row: dict[str, Any]) -> int:
     return sum(row['tokens'][key] or 0 for key in _INPUT)
 
 
-def _is_complete_input(row):
+def _is_complete_input(row: dict[str, Any]) -> bool:
     return all(row['tokens'][key] is not None for key in _INPUT)
 
 
-def _turn_rows(rows, predicate=lambda r: True):
+def _turn_rows(rows: list[dict[str, Any]], predicate: Any = lambda r: True) -> dict[Any, list[dict[str, Any]]]:
     groups = {}
     for row in rows:
         if row['prompt'] is not None and predicate(row):
@@ -121,19 +124,17 @@ def _turn_rows(rows, predicate=lambda r: True):
     return groups
 
 
-def _turn_summary(turn, rows):
+def _turn_summary(turn: Any, rows: list[dict[str, Any]]) -> dict[str, Any]:
     return {'turn': turn, **_summary(rows)}
 
 
-def _fact(fid, formula, numerator, denominator, complete, values):
+def _fact(fid: str, formula: str, numerator: int, denominator: int, complete: bool, values: dict[str, Any]) -> dict[str, Any]:
     return {'id': fid, 'formula': formula, 'unit': 'tokens', 'numerator': numerator,
             'denominator': denominator, 'share': None if denominator == 0 else numerator / denominator,
             'complete': bool(complete), 'values': values, 'provenance': 'computed'}
 
 
-def facts(rows, *, start, end, snapshot, timezone='UTC', top_n=50,
-          context_threshold=200000, contributor_limit=5, filters=None):
-    """Compute four deterministic facts from already-pseudonymized usage rows."""
+def _validate_fact_settings(start: object, end: object, snapshot: object, timezone: str, top_n: object, context_threshold: object, contributor_limit: object) -> tuple[datetime, datetime, datetime, int, int, int]:
     start_dt, end_dt, snapshot_dt = (_instant(start, 'start'), _instant(end, 'end'), _instant(snapshot, 'snapshot'))
     if end_dt <= start_dt:
         raise ValueError('end must be after start')
@@ -150,51 +151,38 @@ def facts(rows, *, start, end, snapshot, timezone='UTC', top_n=50,
     contributor_limit = _setting_int(contributor_limit, 'contributor_limit', 1)
     if contributor_limit > 100:
         raise ValueError('contributor_limit must be <= 100')
-    safe_filters = _safe_filters(filters)
+    return start_dt, end_dt, snapshot_dt, top_n, context_threshold, contributor_limit
 
-    cleaned = [_clean_row(row) for row in rows]
-    duration = end_dt - start_dt
-    prev_start, prev_end = start_dt - duration, start_dt
-    current_scope = [r for r in cleaned if start_dt <= r['ts'] < end_dt and r['ts'] <= snapshot_dt]
-    previous_scope = [r for r in cleaned if prev_start <= r['ts'] < prev_end and r['ts'] <= snapshot_dt]
-    synthetic_excluded = sum(r['id_synthetic'] for r in current_scope)
-    previous_synthetic = sum(r['id_synthetic'] for r in previous_scope)
-    current = [r for r in current_scope if not r['id_synthetic']]
-    previous = [r for r in previous_scope if not r['id_synthetic']]
-    # The current bundle uses current-window rows; comparison contributors use each window independently.
-    overall = _summary(current, synthetic_excluded)
-    unlinked = [r for r in current if r['prompt'] is None]
-    rolled = sum(r['rolled'] for r in current)
-    derived = sum(r['turn_confidence'] == 'derived' for r in current)
-    incomplete_requests = sum(not r['complete'] or any(r['tokens'][k] is None for k in _TOKENS) for r in current)
-    coverage = {
-        'requests': len(current), 'synthetic_excluded': synthetic_excluded,
-        'incomplete_requests': incomplete_requests, 'unlinked_requests': len(unlinked),
-        'rolled_up_requests': rolled, 'derived_requests': derived,
-    }
-    previous_coverage = {
-        'requests': len(previous), 'synthetic_excluded': previous_synthetic,
-        'incomplete_requests': sum(not r['complete'] or any(r['tokens'][k] is None for k in _TOKENS) for r in previous),
-        'unlinked_requests': sum(r['prompt'] is None for r in previous),
-        'rolled_up_requests': sum(r['rolled'] for r in previous),
-        'derived_requests': sum(r['turn_confidence'] == 'derived' for r in previous),
+
+def _all_tokens_complete(rows: list[dict[str, Any]]) -> bool:
+    return all(r['complete'] and all(r['tokens'][k] is not None for k in _TOKENS) for r in rows)
+
+
+def _window_coverage(rows: list[dict[str, Any]], synthetic_excluded: int) -> dict[str, int]:
+    return {
+        'requests': len(rows), 'synthetic_excluded': synthetic_excluded,
+        'incomplete_requests': sum(not r['complete'] or any(r['tokens'][k] is None for k in _TOKENS) for r in rows),
+        'unlinked_requests': sum(r['prompt'] is None for r in rows),
+        'rolled_up_requests': sum(r['rolled'] for r in rows),
+        'derived_requests': sum(r['turn_confidence'] == 'derived' for r in rows),
     }
 
-    auto = [r for r in current if r['auto']]
-    work = [r for r in current if not r['auto']]
+
+def _concentration_fact(current: list[dict[str, Any]], work: list[dict[str, Any]], auto: list[dict[str, Any]], unlinked: list[dict[str, Any]], synthetic_excluded: int, top_n: int, contributor_limit: int) -> dict[str, Any]:
     work_groups = _turn_rows(work)
     work_known = sum(_known_token(r) for r in work if r['prompt'] is not None)
     ranked_work = sorted(work_groups.items(), key=lambda item: (-sum(_known_token(r) for r in item[1]), item[0]))
     concentration_num = sum(sum(_known_token(r) for r in members) for _, members in ranked_work[:top_n])
-    concentration_den = work_known
-    concentration_complete = bool(work_groups) and not synthetic_excluded and all(r['complete'] and all(r['tokens'][k] is not None for k in _TOKENS)
-                                 for r in current if not r['auto'] and r['prompt'] is not None)
-    concentration = _fact('token_concentration', 'top_n_linked_work_tokens / all_linked_work_tokens',
-                          concentration_num, concentration_den, concentration_complete,
-                          {'top_n': top_n, 'turns': len(work_groups),
-                           'top_turns': [_turn_summary(turn, members) for turn, members in ranked_work[:min(top_n, contributor_limit)]], 'unlinked': _summary(unlinked),
-                           'auto_review': _summary(auto)})
+    linked_work = [r for r in current if not r['auto'] and r['prompt'] is not None]
+    concentration_complete = bool(work_groups) and not synthetic_excluded and _all_tokens_complete(linked_work)
+    return _fact('token_concentration', 'top_n_linked_work_tokens / all_linked_work_tokens',
+                 concentration_num, work_known, concentration_complete,
+                 {'top_n': top_n, 'turns': len(work_groups),
+                  'top_turns': [_turn_summary(turn, members) for turn, members in ranked_work[:min(top_n, contributor_limit)]],
+                  'unlinked': _summary(unlinked), 'auto_review': _summary(auto)})
 
+
+def _context_volume_fact(current: list[dict[str, Any]], synthetic_excluded: int, context_threshold: int, contributor_limit: int) -> dict[str, Any]:
     eligible, excluded_unknown = [], 0
     for row in current:
         if not _is_complete_input(row):
@@ -204,73 +192,103 @@ def facts(rows, *, start, end, snapshot, timezone='UTC', top_n=50,
     large_input = sum(_known_input(r) for r in eligible)
     total_input = sum(_known_input(r) for r in current)
     full_input = bool(current) and not synthetic_excluded and all(_is_complete_input(r) and r['complete'] for r in current)
-    context_turn_groups = _turn_rows(eligible)
-    context_ranked = sorted(context_turn_groups.items(), key=lambda item: (-sum(_known_input(r) for r in item[1]), item[0]))
+    context_ranked = sorted(_turn_rows(eligible).items(), key=lambda item: (-sum(_known_input(r) for r in item[1]), item[0]))
     complete_sizes = sorted(_known_input(r) for r in current if _is_complete_input(r))
-    median = None if not complete_sizes else ((complete_sizes[(len(complete_sizes)-1)//2] + complete_sizes[len(complete_sizes)//2]) / 2)
+    median = None if not complete_sizes else ((complete_sizes[(len(complete_sizes) - 1) // 2] + complete_sizes[len(complete_sizes) // 2]) / 2)
     p90 = None if not complete_sizes else complete_sizes[math.ceil(.9 * len(complete_sizes)) - 1]
-    context_fact = _fact('context_volume', 'eligible_known_input / all_known_input', large_input, total_input,
-                         full_input, {'threshold': context_threshold, 'eligible_requests': len(eligible),
-                                      'excluded_unknown_input': excluded_unknown, 'median': median, 'p90': p90,
-                                      'large': _summary(eligible),
-                                      'top_turns': [_turn_summary(t, members) for t, members in context_ranked[:contributor_limit]]})
+    return _fact('context_volume', 'eligible_known_input / all_known_input', large_input, total_input,
+                 full_input, {'threshold': context_threshold, 'eligible_requests': len(eligible),
+                              'excluded_unknown_input': excluded_unknown, 'median': median, 'p90': p90,
+                              'large': _summary(eligible),
+                              'top_turns': [_turn_summary(t, members) for t, members in context_ranked[:contributor_limit]]})
 
+
+def _delegation_fact(current: list[dict[str, Any]], work: list[dict[str, Any]], auto: list[dict[str, Any]], overall: dict[str, Any], synthetic_excluded: int, contributor_limit: int) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     subagent = [r for r in work if r['thread_kind'] == 'subagent']
     main = [r for r in work if r['thread_kind'] == 'main']
     other = [r for r in work if r['thread_kind'] not in ('main', 'subagent')]
-    sub_groups = _turn_rows(subagent)
-    sub_ranked = sorted(sub_groups.items(), key=lambda item: (-sum(_known_token(r) for r in item[1]), item[0]))
+    sub_ranked = sorted(_turn_rows(subagent).items(), key=lambda item: (-sum(_known_token(r) for r in item[1]), item[0]))
     sub_num = sum(_known_token(r) for r in subagent)
-    delegation_den = overall['known_tokens']
-    delegation_complete = bool(current) and not synthetic_excluded and all(r['complete'] and all(r['tokens'][k] is not None for k in _TOKENS) for r in current)
-    delegation = _fact('delegation_volume', 'subagent_work_tokens / all_known_tokens', sub_num, delegation_den,
-                       delegation_complete, {'main': _summary(main), 'subagent': _summary(subagent),
-                                             'auto_review': _summary(auto), 'other': _summary(other),
-                                             'top_turns': [_turn_summary(t, members) for t, members in sub_ranked[:contributor_limit]]})
+    delegation_complete = bool(current) and not synthetic_excluded and _all_tokens_complete(current)
+    fact = _fact('delegation_volume', 'subagent_work_tokens / all_known_tokens', sub_num, overall['known_tokens'],
+                 delegation_complete, {'main': _summary(main), 'subagent': _summary(subagent),
+                                       'auto_review': _summary(auto), 'other': _summary(other),
+                                       'top_turns': [_turn_summary(t, members) for t, members in sub_ranked[:contributor_limit]]})
+    return fact, subagent
 
-    prev_by_project, now_by_project, prev_by_turn, now_by_turn = {}, {}, {}, {}
-    def accumulate(pool, projects, turns):
-        for r in pool:
-            value = _known_token(r)
-            if r['project_id'] is not None:
-                projects[r['project_id']] = projects.get(r['project_id'], 0) + value
-            if r['prompt'] is not None:
-                turns[r['prompt']] = turns.get(r['prompt'], 0) + value
-    accumulate(previous, prev_by_project, prev_by_turn)
-    accumulate(current, now_by_project, now_by_turn)
+
+def _accumulate_pool(pool: list[dict[str, Any]]) -> tuple[dict[Any, int], dict[Any, int]]:
+    projects, turns = {}, {}
+    for r in pool:
+        value = _known_token(r)
+        if r['project_id'] is not None:
+            projects[r['project_id']] = projects.get(r['project_id'], 0) + value
+        if r['prompt'] is not None:
+            turns[r['prompt']] = turns.get(r['prompt'], 0) + value
+    return projects, turns
+
+
+def _ranked_deltas(prev_map: dict[Any, int], now_map: dict[Any, int], key_name: str, tie_key: Any) -> list[dict[str, Any]]:
+    out = []
+    for k in set(prev_map) | set(now_map):
+        before, after = prev_map.get(k, 0), now_map.get(k, 0)
+        if after != before:
+            out.append({key_name: k, 'current': after, 'previous': before, 'delta': after - before})
+    out.sort(key=lambda v: (-abs(v['delta']), tie_key(v[key_name])))
+    return out
+
+
+def _token_change_fact(current: list[dict[str, Any]], previous: list[dict[str, Any]], overall: dict[str, Any], synthetic_excluded: int, previous_synthetic: int, snapshot_dt: datetime, end_dt: datetime, contributor_limit: int) -> dict[str, Any]:
+    prev_by_project, prev_by_turn = _accumulate_pool(previous)
+    now_by_project, now_by_turn = _accumulate_pool(current)
     prev_total = _summary(previous, previous_synthetic)['known_tokens']
-    now_total = overall['known_tokens']
-    project_deltas = []
-    for code in set(prev_by_project) | set(now_by_project):
-        before, after = prev_by_project.get(code, 0), now_by_project.get(code, 0)
-        delta = after - before
-        if delta:
-            project_deltas.append({'project': code, 'current': after, 'previous': before, 'delta': delta})
-    project_deltas.sort(key=lambda v: (-abs(v['delta']), int(v['project'].split()[-1])))
-    turn_deltas = []
-    for turn in set(prev_by_turn) | set(now_by_turn):
-        before, after = prev_by_turn.get(turn, 0), now_by_turn.get(turn, 0)
-        delta = after - before
-        if delta:
-            turn_deltas.append({'turn': turn, 'current': after, 'previous': before, 'delta': delta})
-    turn_deltas.sort(key=lambda v: (-abs(v['delta']), v['turn']))
-    delta = now_total - prev_total
-    current_complete = bool(current) and not synthetic_excluded and all(r['complete'] and all(r['tokens'][k] is not None for k in _TOKENS) for r in current)
-    previous_complete = bool(previous) and not previous_synthetic and all(r['complete'] and all(r['tokens'][k] is not None for k in _TOKENS) for r in previous)
-    change = {'id': 'token_change', 'formula': 'current_known_tokens - previous_known_tokens', 'unit': 'tokens',
-              'numerator': delta, 'denominator': prev_total, 'share': None if prev_total == 0 else delta / prev_total,
-              'complete': current_complete and previous_complete and snapshot_dt >= end_dt,
-              'values': {'previous': _summary(previous, previous_synthetic), 'projects': project_deltas[:contributor_limit],
-                         'turns': turn_deltas[:contributor_limit], 'comparison': 'equal_elapsed_windows'},
-              'provenance': 'computed'}
+    delta = overall['known_tokens'] - prev_total
+    project_deltas = _ranked_deltas(prev_by_project, now_by_project, 'project', lambda code: int(code.split()[-1]))
+    turn_deltas = _ranked_deltas(prev_by_turn, now_by_turn, 'turn', lambda t: t)
+    current_complete = bool(current) and not synthetic_excluded and _all_tokens_complete(current)
+    previous_complete = bool(previous) and not previous_synthetic and _all_tokens_complete(previous)
+    return {'id': 'token_change', 'formula': 'current_known_tokens - previous_known_tokens', 'unit': 'tokens',
+            'numerator': delta, 'denominator': prev_total, 'share': None if prev_total == 0 else delta / prev_total,
+            'complete': current_complete and previous_complete and snapshot_dt >= end_dt,
+            'values': {'previous': _summary(previous, previous_synthetic), 'projects': project_deltas[:contributor_limit],
+                       'turns': turn_deltas[:contributor_limit], 'comparison': 'equal_elapsed_windows'},
+            'provenance': 'computed'}
 
+
+def _scope_window_rows(cleaned: list[dict[str, Any]], lo: datetime, hi: datetime, snapshot_dt: datetime) -> tuple[list[dict[str, Any]], int]:
+    scoped = [r for r in cleaned if lo <= r['ts'] < hi and r['ts'] <= snapshot_dt]
+    synthetic = sum(r['id_synthetic'] for r in scoped)
+    return [r for r in scoped if not r['id_synthetic']], synthetic
+
+
+def facts(rows: list[dict[str, Any]], *, start: object, end: object, snapshot: object, timezone: str = 'UTC', top_n: int = 50,
+          context_threshold: int = 200000, contributor_limit: int = 5, filters: object = None) -> dict[str, Any]:
+    """Compute four deterministic facts from already-pseudonymized usage rows."""
+    start_dt, end_dt, snapshot_dt, top_n, context_threshold, contributor_limit = _validate_fact_settings(
+        start, end, snapshot, timezone, top_n, context_threshold, contributor_limit)
+    safe_filters = _safe_filters(filters)
+    cleaned = [_clean_row(row) for row in rows]
+    prev_start, prev_end = start_dt - (end_dt - start_dt), start_dt
+    current, synthetic_excluded = _scope_window_rows(cleaned, start_dt, end_dt, snapshot_dt)
+    previous, previous_synthetic = _scope_window_rows(cleaned, prev_start, prev_end, snapshot_dt)
+    overall = _summary(current, synthetic_excluded)
+    unlinked = [r for r in current if r['prompt'] is None]
+    auto = [r for r in current if r['auto']]
+    work = [r for r in current if not r['auto']]
+    concentration = _concentration_fact(current, work, auto, unlinked, synthetic_excluded, top_n, contributor_limit)
+    context_fact = _context_volume_fact(current, synthetic_excluded, context_threshold, contributor_limit)
+    delegation, subagent = _delegation_fact(current, work, auto, overall, synthetic_excluded, contributor_limit)
+    change = _token_change_fact(current, previous, overall, synthetic_excluded, previous_synthetic, snapshot_dt, end_dt, contributor_limit)
     return {
         'schema_version': 1,
         'window': {'start': _iso(start_dt), 'end': _iso(end_dt), 'snapshot': _iso(snapshot_dt),
                    'timezone': timezone, 'partial': snapshot_dt < end_dt},
         'previous_window': {'start': _iso(prev_start), 'end': _iso(prev_end), 'partial': snapshot_dt < prev_end},
         'settings': {'top_n': top_n, 'context_threshold': context_threshold, 'contributor_limit': contributor_limit},
-        'filters': safe_filters, 'coverage': coverage, 'previous_coverage': previous_coverage, 'totals': overall,
+        'filters': safe_filters,
+        'coverage': _window_coverage(current, synthetic_excluded),
+        'previous_coverage': _window_coverage(previous, previous_synthetic),
+        'totals': overall,
         'facts': [concentration, context_fact, delegation, change],
         'scenarios': {'populations': {'large_context_input': context_fact['values']['large'],
                                       'subagent_input': _summary(subagent)},
@@ -278,7 +296,7 @@ def facts(rows, *, start, end, snapshot, timezone='UTC', top_n=50,
     }
 
 
-def scenario(bundle, population, percent):
+def scenario(bundle: dict[str, Any], population: str, percent: float) -> dict[str, Any]:
     """Estimate an explicit hypothetical input reduction for one named population."""
     if population not in ('large_context_input', 'subagent_input'):
         raise ValueError('population must be large_context_input or subagent_input')
@@ -295,7 +313,7 @@ def scenario(bundle, population, percent):
             'overlap': True, 'semantics': 'hypothetical_input_reduction_not_savings'}
 
 
-def rows_from_records(records, timezone='UTC', assigned=None):
+def rows_from_records(records: list[dict[str, Any]], timezone: str = 'UTC', assigned: Any = None) -> list[dict[str, Any]]:
     """Build only the efficiency allowlist, with global report turn/project codes.
 
     Call this with the full record universe before report filters are applied;

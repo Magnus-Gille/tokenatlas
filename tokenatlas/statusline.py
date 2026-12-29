@@ -461,30 +461,32 @@ def recording_disabled_by_env(value=None):
     return (os.environ.get(NO_QUOTA_ENV, '') if value is None else value).strip().lower() in TRUTHY
 
 
+def _extract_wrapper_tokens(command):
+    try:
+        parsed = shlex.split(command)
+    except ValueError:
+        return None, None
+    wrapper = None
+    if '--wrap' in parsed and '--' in parsed:
+        outer = parsed[:parsed.index('--')]
+        if '--wrap' in outer:
+            wrapper = outer
+    return parsed, wrapper
+
+
 def _command_state(command):
     """Classify one statusLine command: 'foreign', 'disabled', 'enabled', or 'unknown' when it is tokenatlas's but too complex to read reliably
     (shell operators or substitutions). Leading VAR=value assignments are honoured for TOKENATLAS_NO_QUOTA."""
     invocation = _tokenatlas_invocation(command)
     if invocation is None:return 'unknown'
     if not invocation:return 'foreign'
-    # A generated wrapper quotes the entire inner shell command as one argument.
-    # Its flags/operators are unrelated to the recorder's options.
-    wrapper = None
-    try:
-        parsed = shlex.split(command)
-        if '--wrap' in parsed and '--' in parsed:
-            boundary = parsed.index('--')
-            outer = parsed[:boundary]
-            if '--wrap' in outer:wrapper = outer
-    except ValueError:
-        return 'unknown'
+    parsed, wrapper = _extract_wrapper_tokens(command)
+    if parsed is None:return 'unknown'
     prefix = command.split(' -- ', 1)[0] if wrapper is not None else command
     if prefix.lstrip().startswith('& ') and '--wrap-shell-base64' in parsed:
-        prefix = prefix.lstrip()[2:]  # PowerShell call operator in our encoded wrapper
+        prefix = prefix.lstrip()[2:]
     if re.search(r'[;|&`<>\n]|\$\(', prefix):return 'unknown'
-    try:tokens = shlex.split(command)
-    except ValueError:return 'unknown'
-    if wrapper is not None:tokens = wrapper
+    tokens = wrapper if wrapper is not None else parsed
     local = None
     for token in tokens:
         match = re.match(r'[A-Za-z_][A-Za-z0-9_]*=(.*)$', token, re.S)
@@ -630,22 +632,30 @@ def _python_statusline(name, args):
     return False
 
 
+def _powershell_source(args):
+    while args:
+        low = args.pop(0).lower()
+        if low in ('-command', '-c'):return args[0] if len(args) == 1 else ' '.join(args)
+        if low in ('-noprofile', '-noninteractive', '-nologo', '-sta', '-mta'):continue
+        if low in ('-executionpolicy', '-inputformat', '-outputformat') and args:args.pop(0); continue
+        return None
+    return None
+
+
 def _shell_source(name, args):
     args = list(args)
+    if name in ('powershell', 'powershell.exe', 'pwsh', 'pwsh.exe'):
+        return _powershell_source(args)
     while args:
         token = args.pop(0)
         low = token.lower()
         if name in ('cmd', 'cmd.exe'):
             if low == '/c':return args[0] if len(args) == 1 else ' '.join(shlex.quote(value) for value in args)
             if low in ('/d', '/s', '/q', '/a', '/u') or low.startswith(('/e:', '/v:', '/f:')):continue
-        elif name in ('powershell', 'powershell.exe', 'pwsh', 'pwsh.exe'):
-            if low in ('-command', '-c'):return args[0] if len(args) == 1 else ' '.join(args)
-            if low in ('-noprofile', '-noninteractive', '-nologo', '-sta', '-mta'):continue
-            if low in ('-executionpolicy', '-inputformat', '-outputformat') and args:args.pop(0); continue
         else:
             if re.fullmatch(r'-[eiluxv]*c[eiluxv]*', token):return args[0] if args else None
             if token in ('--noprofile', '--norc') or re.fullmatch(r'-[eiluxv]+', token):continue
-        return None  # a script operand or unknown option cannot become a later -c
+        return None
     return None
 
 
@@ -1058,9 +1068,9 @@ def _run_wrapped(args, db, stdin, now):
             previous[signum] = signal.signal(signum, cancelled)
         try:
             if os.name == 'nt':
-                from tokenatlas.upgrade_process import _Job
+                from tokenatlas import upgrade_process
                 python = _wrapper_python()
-                job = _Job()
+                job = upgrade_process._Job()
                 # The helper cannot launch the command until the parent assigns
                 # its job and sends the stdin header.
                 process = subprocess.Popen([str(python), '-I', '-S', '-c', _WRAP_HELPER], stdin=subprocess.PIPE,

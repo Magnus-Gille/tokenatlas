@@ -205,47 +205,52 @@ def _embedded_state(prefix):
     return False
 
 
+def _verify_snapshot_tree(prefix: Path, env_backup: Path) -> dict[str, str]:
+    manifest = {}
+    for source in prefix.rglob('*'):
+        relative = source.relative_to(prefix)
+        saved = env_backup / relative
+        if source.is_symlink():
+            if not saved.is_symlink() or os.readlink(source) != os.readlink(saved):
+                raise OSError('backup symlink mismatch')
+        elif source.is_file():
+            digest = hashlib.sha256(source.read_bytes()).hexdigest()
+            if hashlib.sha256(saved.read_bytes()).hexdigest() != digest:
+                raise OSError('backup file mismatch')
+            manifest[str(relative)] = digest
+    return manifest
+
+
+def _backup_exposed_launcher(exposed: Path, backup: Path, record: dict) -> None:
+    shutil.copy2(exposed, backup / 'exposed-launcher', follow_symlinks=False)
+    record['exposed_launcher'] = str(exposed)
+    saved = backup / 'exposed-launcher'
+    if exposed.is_symlink():
+        record['exposed_symlink'] = os.readlink(exposed)
+        if not saved.is_symlink() or os.readlink(saved) != record['exposed_symlink']:
+            raise OSError('backup exposed symlink mismatch')
+    else:
+        digest = hashlib.sha256(exposed.read_bytes()).hexdigest()
+        if hashlib.sha256(saved.read_bytes()).hexdigest() != digest:
+            raise OSError('backup exposed executable mismatch')
+        record['exposed_sha256'] = digest
+
+
 def snapshot(installation):
     """Copy code/environment only, alongside it; never roll usage data backward."""
-    # Tool managers may replace an entire environment. Usage/state does not
-    # belong there, and must not be silently swept into a code-only restore.
     state_root = os.environ.get('XDG_STATE_HOME')
-    state = (Path(state_root) if state_root else Path.home()/'.local/state')/'tokenatlas'
-    if _inside(state,installation.prefix) or _embedded_state(installation.prefix):
+    state = (Path(state_root) if state_root else Path.home() / '.local/state') / 'tokenatlas'
+    if _inside(state, installation.prefix) or _embedded_state(installation.prefix):
         raise Unsupported('usage data/configuration is inside the tool environment; move it outside before upgrading')
-    backup = Path(tempfile.mkdtemp(prefix='.tokenatlas-backup-',dir=installation.prefix.parent))
+    backup = Path(tempfile.mkdtemp(prefix='.tokenatlas-backup-', dir=installation.prefix.parent))
     try:
-        shutil.copytree(installation.prefix,backup/'environment',symlinks=True)
-        # Copy success alone is not a recovery receipt. Verify every saved regular
-        # file and symlink before allowing the package manager to run.
-        manifest = {}
-        for source in installation.prefix.rglob('*'):
-            relative = source.relative_to(installation.prefix)
-            saved = backup/'environment'/relative
-            if source.is_symlink():
-                if not saved.is_symlink() or os.readlink(source) != os.readlink(saved):
-                    raise OSError('backup symlink mismatch')
-            elif source.is_file():
-                digest = hashlib.sha256(source.read_bytes()).hexdigest()
-                if hashlib.sha256(saved.read_bytes()).hexdigest() != digest:
-                    raise OSError('backup file mismatch')
-                manifest[str(relative)] = digest
-        record = {'version':__version__,'manager':installation.manager,'environment':str(installation.prefix),
-                  'python':str(installation.python),'launcher':str(installation.launcher),'sha256':manifest}
+        shutil.copytree(installation.prefix, backup / 'environment', symlinks=True)
+        manifest = _verify_snapshot_tree(installation.prefix, backup / 'environment')
+        record = {'version': __version__, 'manager': installation.manager, 'environment': str(installation.prefix),
+                  'python': str(installation.python), 'launcher': str(installation.launcher), 'sha256': manifest}
         if installation.exposed:
-            shutil.copy2(installation.exposed,backup/'exposed-launcher',follow_symlinks=False)
-            record['exposed_launcher'] = str(installation.exposed)
-            saved = backup/'exposed-launcher'
-            if installation.exposed.is_symlink():
-                record['exposed_symlink'] = os.readlink(installation.exposed)
-                if not saved.is_symlink() or os.readlink(saved) != record['exposed_symlink']:
-                    raise OSError('backup exposed symlink mismatch')
-            else:
-                digest = hashlib.sha256(installation.exposed.read_bytes()).hexdigest()
-                if hashlib.sha256(saved.read_bytes()).hexdigest() != digest:
-                    raise OSError('backup exposed executable mismatch')
-                record['exposed_sha256'] = digest
-        (backup/'recovery.json').write_text(json.dumps(record,indent=2)+'\n')
+            _backup_exposed_launcher(installation.exposed, backup, record)
+        (backup / 'recovery.json').write_text(json.dumps(record, indent=2) + '\n')
         (backup/'README.txt').write_text(
             'Previous TokenAtlas environment; keep until the new version is accepted.\n'
             'Stop TokenAtlas processes before recovery. Using a Python outside this environment,\n'

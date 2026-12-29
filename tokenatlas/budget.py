@@ -356,7 +356,7 @@ def resolve_plan(records, table, harness, start, taken, plan=None):
 
 def _ag_cost_seen(records, table, start, end, bucket=None):
     """(list-price USD, unpriced requests, unpriced_models) for Antigravity requests in [start, end], optionally filtered by bucket."""
-    from tokenatlas.usage import _ag_bucket_of_record
+    from tokenatlas.usage import ag_bucket_of_record as _ag_bucket_of_record
     total, unpriced = 0.0, 0
     unpriced_models = {}
     for r in records or ():

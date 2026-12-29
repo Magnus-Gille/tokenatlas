@@ -13,9 +13,18 @@ from pathlib import Path
 from .provenance import local_file
 
 from .why import (
-    _antigravity_app_dir, _open_sqlite_readonly, _pb_fields, _pb_str, _pb_timestamp, _read_text_lines,
-    _CODEX_TURN_END, _codex_event_turn_id, _codex_user_event_identity, _explicit_turn_id,
-    _first_text, _is_genuine_user_row, _mapping, _meta_text, parse_iso_timestamp,
+    antigravity_app_dir as _antigravity_app_dir,
+    open_sqlite_readonly as _open_sqlite_readonly,
+    pb_fields as _pb_fields, pb_str as _pb_str, pb_timestamp as _pb_timestamp,
+    read_text_lines as _read_text_lines,
+    CODEX_TURN_END as _CODEX_TURN_END,
+    codex_event_turn_id as _codex_event_turn_id,
+    codex_user_event_identity as _codex_user_event_identity,
+    explicit_turn_id as _explicit_turn_id,
+    first_text as _first_text,
+    is_genuine_user_row as _is_genuine_user_row,
+    mapping as _mapping, meta_text as _meta_text,
+    parse_iso_timestamp,
 )
 
 REDACTED = "[redacted]"
@@ -151,10 +160,26 @@ def _codex_genuine(row_type: object, event_type: object, payload: dict) -> bool:
         row_type == "response_item" and event_type == "message" and payload.get("role") == "user")
 
 
+def _codex_explicit_turn(explicit: str, turn_id: str, text: str, last: str | None, after: bool, limit: int) -> tuple[bool, str | None, str | None, bool]:
+    if explicit == turn_id:
+        if text:
+            return True, sanitize(text, limit), last, after
+        if last:
+            return True, sanitize(last, limit), last, after
+        return False, None, last, True
+    if after:
+        return True, None, None, after
+    return False, None, None, after
+
+
+def _codex_is_token_row(row_type: object, event_type: object) -> bool:
+    return row_type == "token_usage_record" or (row_type == "event_msg" and event_type == "token_count")
+
+
 def _codex(path: Path, turn_id: str, limit: int) -> str | None:
     """Replay collect_codex's turn assignment, tracking the user text behind each id."""
-    last: str | None = None  # last genuine user text before the first row carrying the turn id
-    after = False            # the turn id was seen without a preceding prompt: take the next genuine text
+    last: str | None = None
+    after = False
     seen_explicit = False
     for row in _json_rows(path):
         payload = _mapping(row.get("payload"))
@@ -162,25 +187,17 @@ def _codex(path: Path, turn_id: str, limit: int) -> str | None:
         if row_type == "session_meta":
             continue
         explicit = _meta_text(_codex_event_turn_id(row, payload))
-        genuine = _codex_genuine(row_type, event_type, payload)
-        text = _codex_prompt(_codex_text(row, payload)) if genuine else ""
+        text = _codex_prompt(_codex_text(row, payload)) if _codex_genuine(row_type, event_type, payload) else ""
         ended = row_type == "event_msg" and event_type in _CODEX_TURN_END
         if ended and not explicit:
             seen_explicit = False
         if explicit:
-            seen_explicit = not ended  # explicitness is per turn, as in collect_codex
-            if explicit == turn_id:
-                if text:
-                    return sanitize(text, limit)
-                if last:
-                    return sanitize(last, limit)
-                after = True
-            else:
-                last = None
-                if after:
-                    return None
+            seen_explicit = not ended
+            done, found, last, after = _codex_explicit_turn(explicit, turn_id, text, last, after, limit)
+            if done:
+                return found
             continue
-        if row_type == "token_usage_record" or (row_type == "event_msg" and event_type == "token_count"):
+        if _codex_is_token_row(row_type, event_type):
             if after:
                 return None
             continue
@@ -498,3 +515,17 @@ def extract_prompt(harness: str, source: object, session: object, turn_id: objec
     except (OSError, ValueError, sqlite3.Error):
         return None
     return None
+
+
+# Shared transcript text helpers exported for turn_context.
+ag_arg_str = _ag_arg_str
+ag_is_user_row = _ag_is_user_row
+ag_user_content = _ag_user_content
+antigravity_transcript_for = _antigravity_transcript_for
+blocks_text = _blocks_text
+codex_genuine = _codex_genuine
+codex_prompt = _codex_prompt
+codex_text = _codex_text
+json_rows = _json_rows
+strip_antigravity_wrappers = _strip_antigravity_wrappers
+strip_claude_wrappers = _strip_claude_wrappers

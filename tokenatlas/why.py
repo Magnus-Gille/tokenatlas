@@ -390,12 +390,28 @@ def _iteration_layout_compatible(a: list, b: list) -> bool:
     )
 
 
-def _merge_sanitized_usage(existing: dict, incoming: dict) -> dict:
-    """Merge counter maxima without inventing iteration roles or models.
+def _merge_iteration_snapshots(existing: dict, incoming: dict, merged: dict) -> None:
+    snapshots = []
+    for raw in (existing, incoming):
+        snapshots.extend(raw.get("iteration_snapshots", []))
+        if "iteration_snapshots" not in raw and isinstance(raw.get("iterations"), list):
+            snapshots.append(raw["iterations"])
+    if snapshots:
+        unique = {json.dumps(x, sort_keys=True): x for x in snapshots}
+        merged["iteration_snapshots"] = [unique[k] for k in sorted(unique)]
+        template = max(snapshots, key=lambda x: (len(x), json.dumps(x, sort_keys=True)))
+        iterations = [{} for _ in template]
+        for snapshot in merged["iteration_snapshots"]:
+            if _iteration_layout_compatible(template, snapshot):
+                for i, entry in enumerate(snapshot):
+                    iterations[i] = _merge_sanitized_usage(iterations[i], entry)
+        merged["iterations"] = iterations
+    elif "iterations" in incoming and "iterations" not in merged:
+        merged["iterations"] = incoming["iterations"]
 
-    Retain original sanitized iteration snapshots: positions are not identities
-    when a provider inserts or reorders internal calls.
-    """
+
+def _merge_sanitized_usage(existing: dict, incoming: dict) -> dict:
+    """Merge counter maxima without inventing iteration roles or models."""
     merged = dict(existing)
     for key, value in incoming.items():
         if key in ("iterations", "iteration_snapshots"):
@@ -409,25 +425,7 @@ def _merge_sanitized_usage(existing: dict, incoming: dict) -> dict:
             merged[key] = value
         elif isinstance(prior, str) and isinstance(value, str):
             merged[key] = max(prior, value)
-    snapshots = []
-    for raw in (existing, incoming):
-        snapshots.extend(raw.get("iteration_snapshots", []))
-        if "iteration_snapshots" not in raw and isinstance(raw.get("iterations"), list):
-            snapshots.append(raw["iterations"])
-    if snapshots:
-        unique = {json.dumps(x, sort_keys=True): x for x in snapshots}
-        merged["iteration_snapshots"] = [unique[k] for k in sorted(unique)]
-        # Derive a deterministic representative from original snapshots only.
-        # Its maxima must never re-enter the raw evidence on a later refresh.
-        template = max(snapshots, key=lambda x: (len(x), json.dumps(x, sort_keys=True)))
-        iterations = [{} for _ in template]
-        for snapshot in merged["iteration_snapshots"]:
-            if _iteration_layout_compatible(template, snapshot):
-                for i, entry in enumerate(snapshot):
-                    iterations[i] = _merge_sanitized_usage(iterations[i], entry)
-        merged["iterations"] = iterations
-    elif "iterations" in incoming and "iterations" not in merged:
-        merged["iterations"] = incoming["iterations"]
+    _merge_iteration_snapshots(existing, incoming, merged)
     return merged
 
 
@@ -480,6 +478,23 @@ ZSTD_INSTALL_HINT = ("install the optional extra (pip install 'tokenatlas[zstd]'
                      "or uv tool install 'tokenatlas[zstd]') or provide the zstd binary on PATH")
 
 
+def _skip_zstd_blocks(fh, pos: int, size: int, bad) -> int:
+    while True:
+        fh.seek(pos)
+        block = fh.read(3)
+        if len(block) < 3:
+            raise bad("truncated zstd frame")
+        value = int.from_bytes(block, "little")
+        kind = (value >> 1) & 3
+        if kind == 3:
+            raise bad("invalid zstd block")
+        pos += 3 + (1 if kind == 1 else value >> 3)
+        if pos > size:
+            raise bad("truncated zstd frame")
+        if value & 1:
+            return pos
+
+
 def _check_zstd_frames(path: Path, zstd) -> None:
     """Walk the frame and block headers of a .zst file without decompressing: it must hold whole frames only.
 
@@ -494,7 +509,7 @@ def _check_zstd_frames(path: Path, zstd) -> None:
             fh.seek(pos)
             head = fh.read(18)
             magic = int.from_bytes(head[:4], "little")
-            if 0x184D2A50 <= magic <= 0x184D2A5F:  # skippable frame: magic, length, payload
+            if 0x184D2A50 <= magic <= 0x184D2A5F:
                 if len(head) < 8 or pos + 8 + int.from_bytes(head[4:8], "little") > size:
                     raise bad("truncated zstd skippable frame")
                 pos += 8 + int.from_bytes(head[4:8], "little")
@@ -506,21 +521,8 @@ def _check_zstd_frames(path: Path, zstd) -> None:
                 pos += zstd.frame_header_size(head)
             except zstd.ZstdError as exc:
                 raise bad(f"truncated or invalid zstd frame header: {exc}") from exc
-            while True:
-                fh.seek(pos)
-                block = fh.read(3)
-                if len(block) < 3:
-                    raise bad("truncated zstd frame")
-                value = int.from_bytes(block, "little")
-                kind = (value >> 1) & 3
-                if kind == 3:
-                    raise bad("invalid zstd block")
-                pos += 3 + (1 if kind == 1 else value >> 3)
-                if pos > size:
-                    raise bad("truncated zstd frame")
-                if value & 1:
-                    break
-            if head[4] & 0x04:  # content checksum
+            pos = _skip_zstd_blocks(fh, pos, size, bad)
+            if head[4] & 0x04:
                 pos += 4
                 if pos > size:
                     raise bad("truncated zstd frame")
@@ -886,6 +888,217 @@ def _claude_cache_write(usage: dict) -> int:
     return sum(_nonnegative_int(split.get(key)) for key in _CACHE_CREATION_FIELDS)
 
 
+def _reattribute_multi_repo_calls(calls, file_calls, turn_repo_refs, session_repo_refs, child_repos_fn, projects_mod):
+    for call_key, call_turn_key, call_cwd in file_calls:
+        entry = calls.get(call_key)
+        if not entry:
+            continue
+        parent_cwd = entry.get("cwd") or call_cwd
+        children = child_repos_fn(parent_cwd)
+        if not children or entry.get("project_id") != parent_cwd:
+            continue
+        valid = set(children.values())
+        picked = projects_mod.pick_child_repo(turn_repo_refs.get(call_turn_key, set()) & valid, session_repo_refs & valid)
+        if picked is not None:
+            entry["project_id"] = picked
+            entry["project"] = _project_name(picked)
+
+
+def _claude_request_identity(row, message, usage, session_id, row_uuid):
+    request_id = _first_text(row, "requestId") or _first_text(message, "id")
+    if request_id:
+        return str(request_id), False
+    if row_uuid:
+        return str(row_uuid), True
+    synthetic_id = _stable_hash({
+        "session_id": session_id,
+        "timestamp": row.get("timestamp"),
+        "message": {k: message.get(k) for k in ("id", "model", "role") if message.get(k) is not None},
+        "usage": _sanitize_usage(usage),
+    })
+    return str(synthetic_id), True
+
+
+def _claude_scan_tool_repos(message, active_cwd, child_repos_fn, projects_mod, turn_repo_refs, session_repo_refs, turn_seq):
+    children = child_repos_fn(active_cwd)
+    if not children:
+        return
+    for block in message["content"]:
+        if isinstance(block, dict) and block.get("type") == "tool_use":
+            matched = projects_mod.resolve_child_repo_refs(active_cwd, _mapping(block.get("input")), children)
+            if matched:
+                turn_repo_refs.setdefault(turn_seq, set()).update(matched)
+                session_repo_refs.update(matched)
+
+
+def _merge_claude_call_entry(calls, key, row, message, usage, timestamp, session_id, parent_session_id,
+                             fallback_project, path, root, cowork, is_subagent_path, last_user_turn, quota, id_synthetic):
+    values = {
+        "fresh_input": _nonnegative_int(usage.get("input_tokens")),
+        "cache_read": _nonnegative_int(usage.get("cache_read_input_tokens")),
+        "cache_write": _claude_cache_write(usage),
+        "output": _nonnegative_int(usage.get("output_tokens")),
+        "reasoning": _nonnegative_int(_mapping(usage.get("output_tokens_details")).get("thinking_tokens")),
+        "raw_usage": _sanitize_usage(usage) or {},
+    }
+    stop = message.get("stop_reason")
+    has_stop = isinstance(stop, str) and bool(stop)
+    existing = calls.get(key)
+    if existing is None:
+        existing = {**values, "output_final": has_stop, "timestamp": timestamp, "_first": timestamp,
+                    "session_id": session_id, "parent_session_id": parent_session_id,
+                    "_fallback": (fallback_project, _claude_project_id(path, root)), "_cowork": cowork}
+        calls[key] = existing
+    else:
+        for tf in ("fresh_input", "cache_read", "cache_write", "output", "reasoning"):
+            existing[tf] = max(existing[tf], values[tf])
+        existing["raw_usage"] = _merge_sanitized_usage(existing.get("raw_usage", {}), values["raw_usage"])
+        existing["timestamp"] = max(existing["timestamp"], timestamp)
+        existing["output_final"] = existing["output_final"] or has_stop
+        if timestamp < existing["_first"]:
+            existing.update(_first=timestamp, session_id=session_id, parent_session_id=parent_session_id)
+    _merge_claude_call_dims(existing, row, message, usage, timestamp, is_subagent_path, last_user_turn, quota, id_synthetic)
+
+
+def _claude_dim_values(row, message, is_subagent_path, last_user_turn, quota):
+    agent_id = row.get("agentId")
+    explicit_turn = _meta_text(_explicit_turn_id(row, message))
+    turn = explicit_turn or (None if is_subagent_path else last_user_turn)
+    cwd_value = _meta_text(row.get("cwd"), limit=4096)
+    return {
+        "model": None if quota is not None else _meta_text(message.get("model")),
+        "effort": _meta_text(row.get("effort")),
+        "quota": quota,
+        "project": _project_name(cwd_value) if cwd_value else None,
+        "project_id": cwd_value,
+        "cwd": cwd_value,
+        "turn_id": turn,
+        "turn_confidence": None if turn is None else "observed" if explicit_turn else "derived",
+        "harness_version": _meta_text(row.get("version"), message.get("version")),
+        "entrypoint": _meta_text(row.get("entrypoint")),
+        "thread_kind": "subagent" if agent_id or is_subagent_path else None,
+        "agent": _meta_text(row.get("attributionAgent"), agent_id),
+    }
+
+
+def _merge_claude_call_dims(existing, row, message, usage, timestamp, is_subagent_path, last_user_turn, quota, id_synthetic):
+    dims = _claude_dim_values(row, message, is_subagent_path, last_user_turn, quota)
+    incoming_is_otel = dims["entrypoint"] == "claude-otel"
+    existing_is_otel = existing.get("entrypoint") == "claude-otel"
+    local_wins_over_otel = incoming_is_otel and not existing_is_otel
+    otel_replaced_by_local = existing_is_otel and not incoming_is_otel
+    latest = (timestamp >= existing["timestamp"] or otel_replaced_by_local) and not local_wins_over_otel
+    for name, value in dims.items():
+        if name == "entrypoint" and local_wins_over_otel:
+            continue
+        if value is not None and (latest or existing.get(name) is None):
+            existing[name] = value
+    tariff = _claude_tariff(usage)
+    if tariff is not None:
+        existing["tariff"] = _merge_tariff(existing.get("tariff"), tariff, latest)
+    if latest or "id_synthetic" not in existing:
+        existing["id_synthetic"] = id_synthetic
+
+
+def _claude_call_eligible(values):
+    if sum(values[f] for f in ("fresh_input", "cache_read", "cache_write", "output")) > 0:
+        return True
+    return _raw_usage_requires_record(
+        values.get("raw_usage", {}),
+        ('input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens'),
+    )
+
+
+_CLAUDE_RECORD_DEFAULTS = (
+    ("model", "unknown"), ("effort", "unknown"), ("entrypoint", "unknown"),
+    ("agent", "main"), ("thread_kind", "main"), ("cwd", None), ("turn_id", None),
+    ("turn_confidence", "absent"), ("harness_version", None), ("tariff", None), ("quota", None),
+)
+
+
+def _finalize_claude_records(calls, stops, start, end):
+    usable = {cid for cid, vals in calls.items() if _claude_call_eligible(vals)}
+    retained = {cid for cid, vals in calls.items() if (cid in usable or vals.get("quota") is not None) and start <= vals["timestamp"] < end}
+    interrupted = {next(k for k in reversed(keys) if k in usable) for keys in stops if any(k in usable for k in keys)}
+    records = []
+    for call_id in retained:
+        values = calls[call_id]
+        fallback_project, fallback_id = values.pop("_fallback")
+        if values.pop("_cowork"):
+            values.setdefault("entrypoint", "local-agent")
+        del values["_first"]
+        for name, default in _CLAUDE_RECORD_DEFAULTS:
+            values.setdefault(name, default)
+        values.setdefault("project", fallback_project)
+        values.setdefault("project_id", fallback_id)
+        values["flags"] = _flag_list(interrupted, call_id)
+        records.append(AttributionRecord(harness="claude", provider="anthropic", call_id=call_id, **values))
+    return sorted(records, key=lambda item: (item.timestamp, item.session_id, item.call_id))
+
+
+
+def _claude_file_header(path, root):
+    try:
+        parts = path.relative_to(root).parts
+    except ValueError:
+        parts = path.parts
+    is_subagent = "subagents" in parts
+    if is_subagent and path.name == "journal.jsonl":
+        return None
+    idx = parts.index("subagents") if is_subagent else 0
+    path_session = _meta_text(parts[idx - 1] if idx else None) if is_subagent else None
+    return is_subagent, path_session, path_session or _meta_text(path.stem, default="unknown"), _claude_project_fallback(path, root), path.is_relative_to(COWORK_SESSIONS)
+
+
+def _claude_process_row(line_number, row, st, path, root, calls, stops, child_repos_fn, projects_mod):
+    message, timestamp = _mapping(row.get("message")), parse_iso_timestamp(row.get("timestamp"))
+    row_uuid, row_cwd = _first_text(row, "uuid", "id"), _meta_text(row.get("cwd"), limit=4096)
+    if row_cwd is not None:
+        st["file_cwd"] = row_cwd
+    marker_turn = _meta_text(_explicit_turn_id(row, message))
+    if st["turn_requests"] and _claude_interrupt_marker(row) and (marker_turn is None or marker_turn == st["requests_turn"]):
+        stops.append(list(st["turn_requests"]))
+    if _is_genuine_user_row(row):
+        st["turn_seq"] += 1
+        st["last_user_turn"] = _meta_text(row_uuid) or _stable_hash({"session": row.get("sessionId"), "timestamp": row.get("timestamp"), "line": line_number})
+        st["turn_requests"], st["requests_turn"] = [], marker_turn or st["last_user_turn"]
+    if row.get("type") == "assistant" and isinstance(message.get("content"), list):
+        _claude_scan_tool_repos(message, row_cwd or st["file_cwd"], child_repos_fn, projects_mod, st["turn_repo_refs"], st["session_repo_refs"], st["turn_seq"])
+    quota, usage = _claude_quota(row.get("quotaLimits")), message.get("usage")
+    if quota is not None and not isinstance(usage, dict):
+        usage = {}
+    if not isinstance(usage, dict) or timestamp is None:
+        return
+    session_id = _meta_text(row.get("sessionId"), default=st["fallback_session"])
+    key, id_synthetic = _claude_request_identity(row, message, usage, session_id, row_uuid)
+    if marker_turn is not None and marker_turn != st["requests_turn"]:
+        st["turn_requests"], st["requests_turn"] = [], marker_turn
+    if not st["turn_requests"] or st["turn_requests"][-1] != key:
+        st["turn_requests"].append(key)
+    parent_session_id = _meta_text(row.get("parentSessionId"), row.get("parent_session_id"), st["path_session"])
+    _merge_claude_call_entry(calls, key, row, message, usage, timestamp, session_id, parent_session_id,
+                             st["fallback_project"], path, root, st["cowork"], st["is_subagent"], st["last_user_turn"], quota, id_synthetic)
+    if key not in st["file_seen_keys"]:
+        st["file_seen_keys"].add(key)
+        st["file_calls"].append((key, st["turn_seq"], row_cwd or st["file_cwd"]))
+
+
+def _collect_claude_file(path, root, strict, calls, stops, child_repos_fn, projects_mod):
+    hdr = _claude_file_header(path, root)
+    if hdr is None:
+        return
+    is_subagent, path_session, fallback_session, fallback_project, cowork = hdr
+    st = {
+        "is_subagent": is_subagent, "path_session": path_session, "fallback_session": fallback_session,
+        "fallback_project": fallback_project, "cowork": cowork, "last_user_turn": None,
+        "requests_turn": None, "file_cwd": None, "turn_requests": [], "turn_seq": 0,
+        "turn_repo_refs": {}, "session_repo_refs": set(), "file_calls": [], "file_seen_keys": set(),
+    }
+    for line_number, row in _read_json_lines(path, strict=strict):
+        _claude_process_row(line_number, row, st, path, root, calls, stops, child_repos_fn, projects_mod)
+    _reattribute_multi_repo_calls(calls, st["file_calls"], st["turn_repo_refs"], st["session_repo_refs"], child_repos_fn, projects_mod)
+
+
 def collect_claude(
     root: Path,
     start: datetime,
@@ -894,11 +1107,7 @@ def collect_claude(
     paths: list[Path] | None = None,
     strict: bool = False,
 ) -> list[AttributionRecord]:
-    """Collect Claude calls, deduplicating streamed rows by requestId.
-
-    Claude can write several content-block rows for a request.  Early rows may
-    contain placeholder output counts, so every token field uses its maximum.
-    """
+    """Collect Claude calls, deduplicating streamed rows by requestId."""
     from tokenatlas import projects as _projects
     calls: dict[str, dict] = {}
     stops: list[list[str]] = []
@@ -912,218 +1121,8 @@ def collect_claude(
         return multi_repo_cache[directory]
 
     for path in _paths_for(root, "*.jsonl", start, paths):
-        try:
-            parts = path.relative_to(root).parts
-        except ValueError:
-            parts = path.parts
-        is_subagent_path = "subagents" in parts
-        if is_subagent_path and path.name == "journal.jsonl":
-            continue
-        subagent_index = parts.index("subagents") if is_subagent_path else 0
-        path_session = _meta_text(parts[subagent_index - 1] if subagent_index else None) \
-            if is_subagent_path else None
-        fallback_session = path_session or _meta_text(path.stem, default="unknown")
-        fallback_project = _claude_project_fallback(path, root)
-        cowork = path.is_relative_to(COWORK_SESSIONS)
-        last_user_turn: str | None = None
-        turn_requests: list[str] = []  # request keys of the current turn in this file, in order
-        requests_turn: str | None = None  # the explicit turn id those requests carry, if any
-        file_cwd: str | None = None
-        turn_seq = 0
-        turn_repo_refs: dict[int, set[str]] = {}
-        session_repo_refs: set[str] = set()
-        file_calls: list[tuple[str, int, str | None]] = []
-        file_seen_keys: set[str] = set()
-        for line_number, row in _read_json_lines(path, strict=strict):
-            message = _mapping(row.get("message"))
-            usage = message.get("usage")
-            timestamp = parse_iso_timestamp(row.get("timestamp"))
-            row_uuid = _first_text(row, "uuid", "id")
-            row_cwd = _meta_text(row.get("cwd"), limit=4096)
-            if row_cwd is not None:
-                file_cwd = row_cwd
-            # Main-thread transcripts rarely carry the marker; a stopped subagent's file does, and its flag rolls up to the parent turn.
-            marker_turn = _meta_text(_explicit_turn_id(row, message))
-            if turn_requests and _claude_interrupt_marker(row) and (marker_turn is None or marker_turn == requests_turn):
-                stops.append(list(turn_requests))  # resolved after eligibility: the last request kept is the one running
-            if _is_genuine_user_row(row):
-                turn_seq += 1
-                last_user_turn = _meta_text(row_uuid) or _stable_hash({
-                    "session": row.get("sessionId"),
-                    "timestamp": row.get("timestamp"),
-                    "line": line_number,
-                })
-                # The effective turn of the requests that follow (derived from this row unless they name one), for matching markers.
-                turn_requests, requests_turn = [], marker_turn or last_user_turn
-            if row.get("type") == "assistant" and isinstance(message.get("content"), list):
-                active_cwd = row_cwd or file_cwd
-                children = _child_repos(active_cwd)
-                if children:
-                    for block in message["content"]:
-                        if isinstance(block, dict) and block.get("type") == "tool_use":
-                            matched = _projects.resolve_child_repo_refs(active_cwd, _mapping(block.get("input")), children)
-                            if matched:
-                                turn_repo_refs.setdefault(turn_seq, set()).update(matched)
-                                session_repo_refs.update(matched)
-            quota = _claude_quota(row.get("quotaLimits"))
-            if quota is not None and not isinstance(usage, dict):
-                usage = {}
-            if not isinstance(usage, dict) or timestamp is None:
-                continue
-            request_id = _first_text(row, "requestId")
-            session_id = _meta_text(row.get("sessionId"), default=fallback_session)
-            id_synthetic = False
-            if not request_id:
-                request_id = _first_text(message, "id")
-            if not request_id:
-                request_id = row_uuid
-                id_synthetic = True
-            if not request_id:
-                request_id = _stable_hash({
-                    "session_id": session_id,
-                    "timestamp": row.get("timestamp"),
-                    "message": {
-                        key: message.get(key)
-                        for key in ("id", "model", "role")
-                        if message.get(key) is not None
-                    },
-                    "usage": _sanitize_usage(usage),
-                })
-                id_synthetic = True
-            key = str(request_id)
-            row_turn = _meta_text(_explicit_turn_id(row, message))
-            if row_turn is not None and row_turn != requests_turn:
-                turn_requests, requests_turn = [], row_turn  # a new explicit turn: the earlier turn's requests are no candidates
-            if not turn_requests or turn_requests[-1] != key:
-                turn_requests.append(key)
-            values = {
-                "fresh_input": _nonnegative_int(usage.get("input_tokens")),
-                "cache_read": _nonnegative_int(usage.get("cache_read_input_tokens")),
-                "cache_write": _claude_cache_write(usage),
-                "output": _nonnegative_int(usage.get("output_tokens")),
-                "reasoning": _nonnegative_int(
-                    _mapping(usage.get("output_tokens_details")).get("thinking_tokens")
-                ),
-                "raw_usage": _sanitize_usage(usage) or {},
-            }
-            parent_session_id = _meta_text(
-                row.get("parentSessionId"), row.get("parent_session_id"), path_session)
-            stop = message.get("stop_reason")
-            has_stop = isinstance(stop, str) and bool(stop)
-            existing = calls.get(key)
-            if existing is None:
-                existing = {**values, "output_final": has_stop, "timestamp": timestamp, "_first": timestamp,
-                            "session_id": session_id, "parent_session_id": parent_session_id,
-                            "_fallback": (fallback_project, _claude_project_id(path, root)),
-                            "_cowork": cowork}
-                calls[key] = existing
-            else:
-                for token_field in ("fresh_input", "cache_read", "cache_write", "output", "reasoning"):
-                    existing[token_field] = max(existing[token_field], values[token_field])
-                existing["raw_usage"] = _merge_sanitized_usage(
-                    existing.get("raw_usage", {}), values["raw_usage"]
-                )
-                existing["timestamp"] = max(existing["timestamp"], timestamp)
-                existing["output_final"] = existing["output_final"] or has_stop
-                # A copied request belongs to the session of its earliest row; equal
-                # timestamps keep the first one seen, independent of session ids.
-                if timestamp < existing["_first"]:
-                    existing.update(_first=timestamp, session_id=session_id,
-                                    parent_session_id=parent_session_id)
-
-            # Merge dimensions per field: the latest valid value wins, but a sparse
-            # streaming row never erases what an earlier row established.
-            agent_id = row.get("agentId")
-            explicit_turn = _meta_text(_explicit_turn_id(row, message))
-            derived_turn = None if is_subagent_path else last_user_turn
-            cwd_value = _meta_text(row.get("cwd"), limit=4096)
-            turn = explicit_turn or derived_turn
-            incoming_ep = _meta_text(row.get("entrypoint"))
-            existing_ep = existing.get("entrypoint")
-            incoming_is_otel = incoming_ep == "claude-otel"
-            existing_is_otel = existing_ep == "claude-otel"
-            # Any non-OTEL row (including entrypoint=None) is treated as local and wins cleanly
-            # over OTEL-derived rows on requestId merge, regardless of file order or timestamp skew.
-            local_wins_over_otel = incoming_is_otel and not existing_is_otel
-            otel_replaced_by_local = existing_is_otel and not incoming_is_otel
-            latest = (timestamp >= existing["timestamp"] or otel_replaced_by_local) and not local_wins_over_otel
-            for name, value in {
-                "model": None if quota is not None else _meta_text(message.get("model")),
-                "effort": _meta_text(row.get("effort")),
-                "quota": quota,
-                "project": _project_name(cwd_value) if cwd_value else None,
-                "project_id": cwd_value,
-                "cwd": cwd_value,
-                "turn_id": turn,
-                "turn_confidence": None if turn is None else "observed" if explicit_turn else "derived",
-                "harness_version": _meta_text(row.get("version"), message.get("version")),
-                "entrypoint": incoming_ep,
-                "thread_kind": "subagent" if agent_id or is_subagent_path else None,
-                "agent": _meta_text(row.get("attributionAgent"), agent_id),
-            }.items():
-                if name == "entrypoint" and local_wins_over_otel:
-                    continue
-                if value is not None and (latest or existing.get(name) is None):
-                    existing[name] = value
-            if (tariff := _claude_tariff(usage)) is not None:
-                existing["tariff"] = _merge_tariff(existing.get("tariff"), tariff, latest)
-            if latest or "id_synthetic" not in existing:
-                existing["id_synthetic"] = id_synthetic
-            if key not in file_seen_keys:
-                file_seen_keys.add(key)
-                file_calls.append((key, turn_seq, row_cwd or file_cwd))
-
-        # Re-attribute calls sitting at a multi-repo parent directory when tool calls unambiguously hit one child git repo.
-        for call_key, call_turn_seq, call_cwd in file_calls:
-            entry = calls.get(call_key)
-            if not entry:
-                continue
-            parent_cwd = entry.get("cwd") or call_cwd
-            children = _child_repos(parent_cwd)
-            if not children or entry.get("project_id") != parent_cwd:
-                continue
-            valid = set(children.values())
-            t_refs = turn_repo_refs.get(call_turn_seq, set()) & valid
-            s_refs = session_repo_refs & valid
-            picked = _projects.pick_child_repo(t_refs, s_refs)
-            if picked is not None:
-                entry["project_id"] = picked
-                entry["project"] = _project_name(picked)
-
-    def eligible(values):
-        return not (sum(
-            values[field]
-            for field in ("fresh_input", "cache_read", "cache_write", "output")
-        ) <= 0 and not _raw_usage_requires_record(values.get("raw_usage", {}),
-            ('input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens')))
-    # The stopped request is chosen among usage-eligible requests before the time window, so the window never changes which one carries the flag.
-    usable = {call_id for call_id, values in calls.items() if eligible(values)}
-    # A rejected request (quota limit event) has no tokens but is kept; it is never the stopped request.
-    retained = {call_id for call_id, values in calls.items() if (call_id in usable or values.get("quota") is not None)
-                and start <= values["timestamp"] < end}
-    interrupted = {next(k for k in reversed(keys) if k in usable) for keys in stops if any(k in usable for k in keys)}
-    records = []
-    for call_id, values in calls.items():
-        if call_id not in retained:
-            continue
-        fallback_project, fallback_id = values.pop("_fallback")
-        if values.pop("_cowork"):
-            values.setdefault("entrypoint", "local-agent")  # Cowork rows often carry no entrypoint
-        del values["_first"]
-        for name, default in (
-            ("model", "unknown"), ("effort", "unknown"), ("entrypoint", "unknown"),
-            ("agent", "main"), ("thread_kind", "main"), ("cwd", None), ("turn_id", None),
-            ("turn_confidence", "absent"), ("harness_version", None), ("tariff", None), ("quota", None),
-            ("project", fallback_project), ("project_id", fallback_id),
-        ):
-            values.setdefault(name, default)
-        values["flags"] = _flag_list(interrupted, call_id)
-        records.append(
-            AttributionRecord(
-                harness="claude", provider="anthropic", call_id=call_id, **values
-            )
-        )
-    return sorted(records, key=lambda item: (item.timestamp, item.session_id, item.call_id))
+        _collect_claude_file(path, root, strict, calls, stops, _child_repos, _projects)
+    return _finalize_claude_records(calls, stops, start, end)
 
 
 def _codex_thread(source: object, thread_source: object) -> tuple[str, str, str | None]:
@@ -1158,6 +1157,241 @@ def _codex_user_event_identity(row: dict, payload: dict) -> str | None:
 _CODEX_TURN_END = frozenset({"task_complete", "turn_complete", "turn_aborted"})
 
 
+def _codex_merge_call(calls, key, candidate, raw_usage, tariff, timestamp):
+    existing = calls.get(key)
+    if existing is None:
+        calls[key] = candidate
+        return
+    for token_field in ("fresh_input", "cache_read", "cache_write", "output", "reasoning"):
+        existing[token_field] = max(existing[token_field], candidate[token_field])
+    existing["raw_usage"] = _merge_sanitized_usage(existing.get("raw_usage", {}), raw_usage)
+    newer = timestamp >= existing["timestamp"]
+    existing["tariff"] = _merge_tariff(existing.get("tariff"), tariff, newer)
+    existing["quota"] = (candidate["quota"] or existing.get("quota")) if newer else (existing.get("quota") or candidate["quota"])
+    if newer:
+        for k in ("timestamp", "model", "effort", "project", "project_id", "cwd",
+                  "turn_id", "turn_confidence", "parent_session_id", "harness_version",
+                  "entrypoint", "thread_kind", "agent"):
+            existing[k] = candidate[k]
+
+
+def _codex_scan_tool_repos(payload, cwd, current_turn_id, child_repos_fn, projects_mod, turn_repo_refs, session_repo_refs):
+    children = child_repos_fn(cwd)
+    if not children:
+        return
+    raw_args = payload.get("arguments") or payload.get("input") or payload.get("action")
+    parsed_args = raw_args
+    if isinstance(raw_args, str):
+        try:
+            parsed_args = json.loads(raw_args)
+        except ValueError:
+            parsed_args = {"command": raw_args}
+    matched = projects_mod.resolve_child_repo_refs(cwd, parsed_args, children)
+    if matched:
+        tkey = current_turn_id if current_turn_id is not None else "__init__"
+        turn_repo_refs.setdefault(tkey, set()).update(matched)
+        session_repo_refs.update(matched)
+
+
+def _codex_flush_pending_fulls(calls, st, scope, fulls, timestamp):
+    for k in fulls:
+        kept, seen = st["last_full"].get(k), st["pending_full"].get(k)
+        if kept and seen and timestamp - kept[0] > timedelta(minutes=k[2] / 2) and seen[1]["timestamp"] > kept[0]:
+            calls.setdefault(seen[0], seen[1])
+            _note_full(st["last_full"], scope, seen[2], seen[1]["timestamp"])
+
+
+def _codex_record_quota_event(calls, st, payload, row, timestamp, note_rename):
+    quota = _codex_quota(payload.get("rate_limits"))
+    if quota is None or timestamp is None:
+        return
+    scope = (quota.get("limit_id"), quota.get("plan_type"))
+    state = _quota_state(quota)
+    thread_kind, agent, parent_session_id = _codex_thread(st["source"], st["thread_source"])
+    ordinal = row.get("ordinal")
+    identity = ordinal if ordinal is not None else _stable_hash({"timestamp": row.get("timestamp"), "quota": quota})
+    if st["has_session_meta"]:
+        call_id, synthetic = f"{st['session_id']}:{identity}:quota", ordinal is None
+        note_rename(call_id, f"{identity}:quota", synthetic)
+    else:
+        call_id, synthetic = "synthetic:" + _stable_hash({"timestamp": row.get("timestamp"), "ordinal": ordinal, "quota": quota}), True
+    cwd = st["cwd"]
+    this = ((st["provider"], call_id), {
+        "timestamp": timestamp, "session_id": st["session_id"], "call_id": call_id, "model": "unknown", "effort": "unknown",
+        "project": _project_name(cwd), "project_id": str(cwd) if isinstance(cwd, str) and cwd else "unknown",
+        "cwd": cwd if isinstance(cwd, str) else None, "turn_id": st["current_turn_id"], "turn_confidence": st["turn_confidence"],
+        "parent_session_id": parent_session_id, "harness_version": st["harness_version"], "entrypoint": st["originator"],
+        "thread_kind": thread_kind, "agent": agent, "fresh_input": 0, "cache_read": 0, "cache_write": 0, "output": 0, "reasoning": 0,
+        "raw_usage": {"input_tokens": 0, "cached_input_tokens": 0, "cache_write_input_tokens": 0, "output_tokens": 0, "reasoning_output_tokens": 0},
+        "id_synthetic": synthetic, "tariff": None, "quota": {**quota, "status": "event"},
+    }, quota)
+    fulls = [scope + (w["minutes"],) for w in quota.get("windows") or () if (w.get("used_percent") or 0) >= 100]
+    _codex_flush_pending_fulls(calls, st, scope, fulls, timestamp)
+    if state != st["last_quota"].get(scope, (None, frozenset())) or _full_evidence_due(st["last_full"], scope, quota, timestamp):
+        st["last_quota"][scope] = state
+        calls.setdefault(this[0], this[1])
+        _note_full(st["last_full"], scope, this[2], this[1]["timestamp"])
+        for k in fulls:
+            st["pending_full"].pop(k, None)
+    else:
+        for k in fulls:
+            st["pending_full"][k] = this
+
+
+def _codex_is_user_turn_row(row_type: object, event_type: object, payload: dict) -> bool:
+    return (row_type == "event_msg" and event_type in {"user_message", "user_input"}) or (
+        row_type == "response_item" and event_type == "message" and payload.get("role") == "user")
+
+
+def _codex_handle_non_token_row(row, payload, st, calls, interrupted, child_repos_fn, projects_mod, turn_repo_refs, session_repo_refs):
+    row_type, event_type = row.get("type"), payload.get("type")
+    if row_type == "response_item" and event_type in {"function_call", "custom_tool_call", "local_shell_call"}:
+        _codex_scan_tool_repos(payload, st["cwd"], st["current_turn_id"], child_repos_fn, projects_mod, turn_repo_refs, session_repo_refs)
+    if row_type == "event_msg" and event_type in _CODEX_TURN_END:
+        if event_type == "turn_aborted" and st["last_call"] is not None and calls[st["last_call"]]["turn_id"] == st["current_turn_id"]:
+            interrupted.add(st["last_call"])
+        st["last_call"] = None
+        st["seen_explicit"] = False
+        return
+    if st["seen_explicit"]:
+        return
+    if event_type == "task_started":
+        st["last_call"] = st["current_turn_id"] = st["pending_turn_id"] = None
+        st["turn_confidence"] = "absent"
+    elif _codex_is_user_turn_row(row_type, event_type, payload):
+        st["last_call"] = None
+        st["current_turn_id"] = st["pending_turn_id"] = _meta_text(_codex_user_event_identity(row, payload))
+        st["turn_confidence"] = "derived" if st["current_turn_id"] else "absent"
+
+
+def _codex_handle_token_count(row, payload, st, calls, note_rename, file_calls, file_seen_keys):
+    info = _mapping(payload.get("info"))
+    usage = info.get("last_token_usage")
+    timestamp = parse_iso_timestamp(row.get("timestamp"))
+    if not isinstance(usage, dict) or timestamp is None:
+        _codex_record_quota_event(calls, st, payload, row, timestamp, note_rename)
+        return
+    cumulative = _mapping(info.get("total_token_usage"))
+    if cumulative:
+        signature = tuple(_nonnegative_int(cumulative.get(k)) for k in (
+            "input_tokens", "cached_input_tokens", "cache_write_input_tokens",
+            "output_tokens", "reasoning_output_tokens", "total_tokens",
+        ))
+        if signature == st["last_total_signature"]:
+            _codex_record_quota_event(calls, st, payload, row, timestamp, note_rename)
+            return
+        if st["last_total_signature"] is not None and any(n < o for n, o in zip(signature, st["last_total_signature"])):
+            st["counter_segment"] += 1
+        st["last_total_signature"] = signature
+    total_input, cache_read = _nonnegative_int(usage.get("input_tokens")), _nonnegative_int(usage.get("cached_input_tokens"))
+    cache_write, output = _nonnegative_int(usage.get("cache_write_input_tokens")), _nonnegative_int(usage.get("output_tokens"))
+    reasoning = _nonnegative_int(usage.get("reasoning_output_tokens"))
+    raw_usage = _sanitize_usage(usage) or {}
+    if total_input + cache_read + cache_write + output + reasoning <= 0 and not _raw_usage_requires_record(
+        raw_usage, ('input_tokens', 'cached_input_tokens', 'cache_write_input_tokens', 'output_tokens')
+    ):
+        _codex_record_quota_event(calls, st, payload, row, timestamp, note_rename)
+        return
+    thread_kind, agent, parent_session_id = _codex_thread(st["source"], st["thread_source"])
+    ordinal = row.get("ordinal")
+    if st["has_session_meta"]:
+        ev_id = ordinal if ordinal is not None else _stable_hash({"timestamp": row.get("timestamp"), "total": _sanitize_usage(cumulative) if cumulative else raw_usage, "segment": st["counter_segment"]})
+        call_id, id_synthetic = f"{st['session_id']}:{ev_id}:token_count", ordinal is None and not cumulative
+        note_rename(call_id, f"{ev_id}:token_count", id_synthetic)
+    else:
+        call_id, id_synthetic = "synthetic:" + _stable_hash({"timestamp": row.get("timestamp"), "ordinal": ordinal, "segment": st["counter_segment"], "usage": _sanitize_usage(usage), "total": _sanitize_usage(info.get("total_token_usage"))}), True
+    cwd = st["cwd"]
+    key = (st["provider"], call_id)
+    candidate = {
+        "timestamp": timestamp, "session_id": st["session_id"], "call_id": call_id, "model": st["model"], "effort": st["effort"],
+        "project": _project_name(cwd), "project_id": str(cwd) if isinstance(cwd, str) and cwd else "unknown",
+        "cwd": cwd if isinstance(cwd, str) else None, "turn_id": st["current_turn_id"], "turn_confidence": st["turn_confidence"],
+        "parent_session_id": parent_session_id, "harness_version": st["harness_version"], "entrypoint": st["originator"],
+        "thread_kind": thread_kind, "agent": agent, "fresh_input": max(0, total_input - cache_read - cache_write),
+        "cache_read": cache_read, "cache_write": cache_write, "output": output, "reasoning": reasoning,
+        "raw_usage": raw_usage, "id_synthetic": id_synthetic, "tariff": st["tariff"], "quota": _codex_quota(payload.get("rate_limits")),
+    }
+    if candidate["quota"] is not None:
+        scope = (candidate["quota"].get("limit_id"), candidate["quota"].get("plan_type"))
+        st["last_quota"][scope] = _quota_state(candidate["quota"])
+        _note_full(st["last_full"], scope, candidate["quota"], timestamp)
+        for w in candidate["quota"].get("windows") or ():
+            st["pending_full"].pop(scope + (w["minutes"],), None)
+    _codex_merge_call(calls, key, candidate, raw_usage, st["tariff"], timestamp)
+    st["last_call"] = key
+    if key not in file_seen_keys:
+        file_seen_keys.add(key)
+        file_calls.append((key, st["current_turn_id"] if st["current_turn_id"] is not None else "__init__", cwd))
+
+
+def _collect_codex_file(path, strict, decoder, diagnostics, renames, legacy_identity, calls, interrupted, child_repos_fn, projects_mod):
+    rows = list(_read_json_lines(path, strict=strict, decoder=decoder, diagnostics=diagnostics))
+    meta_payload = next((_mapping(row.get("payload")) for _, row in rows if row.get("type") == "session_meta"), {})
+    session_id_value = _meta_text(_first_text(meta_payload, "id"))
+    session_id = session_id_value or "unknown"
+    provider = _meta_text(meta_payload.get("model_provider"), default="openai")
+    source = meta_payload.get("source") or "unknown"
+    thread_source = meta_payload.get("thread_source")
+    st = {
+        "session_id": session_id, "has_session_meta": session_id_value is not None, "provider": provider,
+        "legacy_session_id": session_id, "legacy_provider": provider, "source": source, "thread_source": thread_source,
+        "originator": _meta_text(meta_payload.get("originator"), source, thread_source, default="unknown"),
+        "cwd": _meta_text(meta_payload.get("cwd"), limit=4096), "model": "unknown", "effort": "unknown",
+        "current_turn_id": None, "turn_confidence": "absent", "pending_turn_id": None, "seen_explicit": False,
+        "last_total_signature": None, "counter_segment": 0, "tariff": None, "last_call": None,
+        "last_quota": {}, "pending_full": {}, "last_full": {}, "harness_version": _first_text(meta_payload, "cli_version", "version"),
+    }
+    turn_repo_refs, session_repo_refs, file_calls, file_seen_keys = {}, set(), [], set()
+
+    def note_rename(call_id: str, suffix: str, synthetic: bool) -> None:
+        if renames is None:
+            return
+        legacy_call_id = f"{st['legacy_session_id']}:{suffix}"
+        if (st["legacy_provider"], legacy_call_id) != (st["provider"], call_id):
+            renames.append((st["legacy_provider"], legacy_call_id, st["provider"], call_id, synthetic))
+
+    for _, row in rows:
+        payload = _mapping(row.get("payload"))
+        row_type = row.get("type")
+        if row_type == "session_meta":
+            st["legacy_session_id"] = _meta_text(payload.get("id"), default=st["legacy_session_id"])
+            st["legacy_provider"] = _meta_text(payload.get("model_provider"), default=st["legacy_provider"])
+            if not legacy_identity and st["has_session_meta"] and _meta_text(payload.get("id"), default=st["session_id"]) != st["session_id"]:
+                continue
+            st["session_id"] = _meta_text(payload.get("id"), default=st["session_id"])
+            st["provider"] = _meta_text(payload.get("model_provider"), default=st["provider"])
+            st["source"] = payload.get("source") or st["source"]
+            st["thread_source"] = payload.get("thread_source") or st["thread_source"]
+            st["originator"] = _meta_text(payload.get("originator"), st["source"], st["thread_source"], default=st["originator"])
+            st["cwd"] = _meta_text(payload.get("cwd"), default=st["cwd"], limit=4096)
+            st["harness_version"] = _first_text(payload, "cli_version", "version") or st["harness_version"]
+            continue
+        if row_type == "turn_context":
+            st["model"] = _meta_text(payload.get("model"), default="unknown")
+            st["effort"] = _meta_text(payload.get("effort"), payload.get("reasoning_effort"), default="unknown")
+            st["cwd"] = _meta_text(payload.get("cwd"), default=st["cwd"], limit=4096)
+            explicit_turn = _meta_text(_codex_event_turn_id(row, payload))
+            if explicit_turn:
+                st["current_turn_id"], st["turn_confidence"], st["seen_explicit"] = explicit_turn, "observed", True
+            elif not st["seen_explicit"]:
+                st["current_turn_id"] = st["pending_turn_id"]
+                st["turn_confidence"] = "derived" if st["pending_turn_id"] else "absent"
+            st["pending_turn_id"] = None
+            continue
+        if row_type == "event_msg" and payload.get("type") == "thread_settings_applied":
+            st["tariff"] = _codex_tariff(payload.get("thread_settings"))
+            continue
+        explicit_turn = _meta_text(_codex_event_turn_id(row, payload))
+        if explicit_turn:
+            st["current_turn_id"], st["turn_confidence"], st["seen_explicit"] = explicit_turn, "observed", True
+            st["pending_turn_id"] = explicit_turn
+        if row_type != "event_msg" or payload.get("type") != "token_count":
+            _codex_handle_non_token_row(row, payload, st, calls, interrupted, child_repos_fn, projects_mod, turn_repo_refs, session_repo_refs)
+            continue
+        _codex_handle_token_count(row, payload, st, calls, note_rename, file_calls, file_seen_keys)
+    _reattribute_multi_repo_calls(calls, file_calls, turn_repo_refs, session_repo_refs, child_repos_fn, projects_mod)
+
+
 def collect_codex(
     root: Path,
     start: datetime,
@@ -1170,18 +1404,7 @@ def collect_codex(
     renames: list | None = None,
     legacy_identity: bool = False,
 ) -> list[AttributionRecord]:
-    """Collect Codex per-turn deltas from rollout JSONL files.
-
-    A forked rollout holds its own session_meta and then a copy of the parent's; only rows with the file's own id (the
-    first one) describe it. `legacy_identity` restores the booking from before TOKEN-221 (the last session_meta wins), and
-    `renames` receives (legacy_provider, legacy_call_id, provider, call_id, id_synthetic) for each event on which the two
-    differ.  Real forks replay no parent token_count rows; a fork format that does is unverified and would count them again.
-
-    A rollout without a usable session ID gets a deterministic synthetic ID
-    from its timestamp, source ordinal, and sanitized counters.  Such an
-    identity is stable for copied files but remains inherently ambiguous when
-    independent sessions emit identical events.
-    """
+    """Collect Codex per-turn deltas from rollout JSONL files."""
     from tokenatlas import projects as _projects
     calls: dict[tuple[str, str], dict] = {}
     interrupted: set[tuple[str, str]] = set()
@@ -1195,306 +1418,14 @@ def collect_codex(
         return multi_repo_cache[directory]
 
     for path in _paths_for(root, "rollout-*.jsonl", start, paths):
-        rows = list(_read_json_lines(path, strict=strict, decoder=decoder, diagnostics=diagnostics))
-        meta_payload = next(
-            (_mapping(row.get("payload")) for _, row in rows if row.get("type") == "session_meta"),
-            {},
-        )
-        session_id_value = _first_text(meta_payload, "id")
-        session_id_value = _meta_text(session_id_value)
-        session_id = session_id_value or "unknown"
-        has_session_meta = session_id_value is not None
-        provider = _meta_text(meta_payload.get("model_provider"), default="openai")
-        legacy_session_id, legacy_provider = session_id, provider  # what "last session_meta wins" would have used
-        originator = "unknown"
-        source: object = meta_payload.get("source") or "unknown"
-        thread_source: object = meta_payload.get("thread_source")
-        cwd: object = _meta_text(meta_payload.get("cwd"), limit=4096)
-        model = "unknown"
-        effort = "unknown"
-        current_turn_id: str | None = None
-        turn_confidence = "absent"
-        pending_turn_id: str | None = None
-        seen_explicit = False  # once a file carries explicit turn ids, derived user events never move the turn
-        last_total_signature = None
-        counter_segment = 0
-        tariff: dict | None = None  # latest thread_settings.service_tier in this file, until it changes
-        last_call: tuple[str, str] | None = None  # latest record of the current turn, flagged by a turn_aborted event
-        last_quota: dict = {}  # (limit id, plan) -> (reached type, windows at 100 %) of the latest quota seen in this file, for quota-only transitions
-        pending_full: dict = {}  # (limit id, plan, window minutes) -> the latest full quota-only reading seen but not retained
-        last_full: dict = {}  # (limit id, plan, window minutes) -> (time, reset) of the latest retained full evidence in this file, for checkpoint events
-        harness_version = _first_text(meta_payload, "cli_version", "version")
-        originator = _meta_text(meta_payload.get("originator"), source, thread_source, default=originator)
-        turn_repo_refs: dict[object, set[str]] = {}
-        session_repo_refs: set[str] = set()
-        file_calls: list[tuple[tuple[str, str], object, object]] = []
-        file_seen_keys: set[tuple[str, str]] = set()
-
-        for line_number, row in rows:
-            payload = _mapping(row.get("payload"))
-            row_type = row.get("type")
-            if row_type == "session_meta":
-                legacy_session_id = _meta_text(payload.get("id"), default=legacy_session_id)
-                legacy_provider = _meta_text(payload.get("model_provider"), default=legacy_provider)
-                if not legacy_identity and has_session_meta and _meta_text(payload.get("id"), default=session_id) != session_id:
-                    continue  # a fork's copy of its parent's session_meta
-                session_id = _meta_text(payload.get("id"), default=session_id)
-                provider = _meta_text(payload.get("model_provider"), default=provider)
-                source = payload.get("source") or source
-                thread_source = payload.get("thread_source") or thread_source
-                originator = _meta_text(payload.get("originator"), source, thread_source, default=originator)
-                cwd = _meta_text(payload.get("cwd"), default=cwd, limit=4096)
-                harness_version = _first_text(payload, "cli_version", "version") or harness_version
-                continue
-            if row_type == "turn_context":
-                model = _meta_text(payload.get("model"), default="unknown")
-                effort = _meta_text(payload.get("effort"), payload.get("reasoning_effort"), default="unknown")
-                cwd = _meta_text(payload.get("cwd"), default=cwd, limit=4096)
-                explicit_turn = _meta_text(_codex_event_turn_id(row, payload))
-                if explicit_turn:
-                    current_turn_id, turn_confidence, seen_explicit = explicit_turn, "observed", True
-                elif not seen_explicit:
-                    current_turn_id = pending_turn_id
-                    turn_confidence = "derived" if pending_turn_id else "absent"
-                pending_turn_id = None
-                continue
-            if row_type == "event_msg" and payload.get("type") == "thread_settings_applied":
-                tariff = _codex_tariff(payload.get("thread_settings"))
-                continue
-            explicit_turn = _meta_text(_codex_event_turn_id(row, payload))
-            if explicit_turn:  # task_started, item_completed, token_usage_record, ... name their turn
-                current_turn_id, turn_confidence, seen_explicit = explicit_turn, "observed", True
-                pending_turn_id = explicit_turn
-            if row_type != "event_msg" or payload.get("type") != "token_count":
-                event_type = payload.get("type")
-                if row_type == "response_item" and event_type in {"function_call", "custom_tool_call", "local_shell_call"}:
-                    children = _child_repos(cwd)
-                    if children:
-                        raw_args = payload.get("arguments") or payload.get("input") or payload.get("action")
-                        parsed_args = raw_args
-                        if isinstance(raw_args, str):
-                            try:
-                                parsed_args = json.loads(raw_args)
-                            except ValueError:
-                                parsed_args = {"command": raw_args}
-                        matched = _projects.resolve_child_repo_refs(cwd, parsed_args, children)
-                        if matched:
-                            tkey = current_turn_id if current_turn_id is not None else "__init__"
-                            turn_repo_refs.setdefault(tkey, set()).update(matched)
-                            session_repo_refs.update(matched)
-                if row_type == "event_msg" and event_type in _CODEX_TURN_END:
-                    if event_type == "turn_aborted" and last_call is not None \
-                            and calls[last_call]["turn_id"] == current_turn_id:
-                        interrupted.add(last_call)
-                    last_call = None
-                    seen_explicit = False  # explicitness is per turn: a legacy-style turn may follow in the same file
-                    continue
-                if explicit_turn or seen_explicit:
-                    continue
-                if event_type == "task_started":
-                    last_call = None
-                    current_turn_id = pending_turn_id = None
-                    turn_confidence = "absent"
-                elif (row_type == "event_msg" and event_type in {"user_message", "user_input"}) or (
-                        row_type == "response_item" and event_type == "message" and payload.get("role") == "user"):
-                    last_call = None
-                    current_turn_id = pending_turn_id = _meta_text(_codex_user_event_identity(row, payload))
-                    turn_confidence = "derived" if current_turn_id else "absent"
-                continue
-            info = _mapping(payload.get("info"))
-            usage = info.get("last_token_usage")
-            timestamp = parse_iso_timestamp(row.get("timestamp"))
-
-            def note_rename(call_id: str, suffix: str, synthetic: bool) -> None:
-                if renames is None:
-                    return
-                legacy_call_id = f"{legacy_session_id}:{suffix}"
-                if (legacy_provider, legacy_call_id) != (provider, call_id):
-                    renames.append((legacy_provider, legacy_call_id, provider, call_id, synthetic))
-
-            def quota_event() -> None:
-                """A token_count that produces no usage record (quota-only, repeated counters, zero tokens) still reports the account's limits: keep a
-                zero-token quota event when they changed since the last quota in this file (reached type, or a window crossing 100 %), so the moment a
-                limit is reached (the requests then fail and carry no usage) and its recovery are not lost.
-
-                A still-full window also needs retained evidence at least every window length while readings continue, so the detector sees an
-                expiry only across a real gap. The last full reading seen but not retained is remembered; when a new full reading arrives more than
-                half a window after the last retained evidence, the remembered one (the reading just before the gap) is retained first."""
-                quota = _codex_quota(payload.get("rate_limits"))
-                if quota is None or timestamp is None:
-                    return
-                scope = (quota.get("limit_id"), quota.get("plan_type"))
-                state = _quota_state(quota)
-                thread_kind, agent, parent_session_id = _codex_thread(source, thread_source)
-                ordinal = row.get("ordinal")
-                identity = ordinal if ordinal is not None else _stable_hash({"timestamp": row.get("timestamp"), "quota": quota})
-                if has_session_meta:
-                    call_id, synthetic = f"{session_id}:{identity}:quota", ordinal is None
-                    note_rename(call_id, f"{identity}:quota", synthetic)
-                else:
-                    call_id, synthetic = "synthetic:" + _stable_hash({"timestamp": row.get("timestamp"), "ordinal": ordinal, "quota": quota}), True
-                this = ((provider, call_id), {
-                    "timestamp": timestamp, "session_id": session_id, "call_id": call_id, "model": "unknown", "effort": "unknown",
-                    "project": _project_name(cwd), "project_id": str(cwd) if isinstance(cwd, str) and cwd else "unknown",
-                    "cwd": cwd if isinstance(cwd, str) else None, "turn_id": current_turn_id, "turn_confidence": turn_confidence,
-                    "parent_session_id": parent_session_id, "harness_version": harness_version, "entrypoint": originator,
-                    "thread_kind": thread_kind, "agent": agent, "fresh_input": 0, "cache_read": 0, "cache_write": 0, "output": 0, "reasoning": 0,
-                    "raw_usage": {"input_tokens": 0, "cached_input_tokens": 0, "cache_write_input_tokens": 0, "output_tokens": 0,
-                                  "reasoning_output_tokens": 0},
-                    "id_synthetic": synthetic, "tariff": None, "quota": {**quota, "status": "event"}}, quota)
-                fulls = [scope + (w["minutes"],) for w in quota.get("windows") or () if (w.get("used_percent") or 0) >= 100]
-
-                def retain(item) -> None:
-                    calls.setdefault(item[0], item[1])
-                    _note_full(last_full, scope, item[2], item[1]["timestamp"])
-                    for k in fulls:
-                        pending_full.pop(k, None)
-
-                for k in fulls:  # the reading just before a gap is retained before the new one is judged
-                    kept, seen = last_full.get(k), pending_full.get(k)
-                    if kept and seen and timestamp - kept[0] > timedelta(minutes=k[2] / 2) and seen[1]["timestamp"] > kept[0]:
-                        calls.setdefault(seen[0], seen[1])
-                        _note_full(last_full, scope, seen[2], seen[1]["timestamp"])
-                if state != last_quota.get(scope, (None, frozenset())) or _full_evidence_due(last_full, scope, quota, timestamp):
-                    last_quota[scope] = state
-                    retain(this)
-                else:
-                    for k in fulls:
-                        pending_full[k] = this
-
-            if not isinstance(usage, dict) or timestamp is None:
-                quota_event()
-                continue
-            cumulative = _mapping(info.get("total_token_usage"))
-            if cumulative:
-                signature = tuple(
-                    _nonnegative_int(cumulative.get(field)) for field in (
-                        "input_tokens", "cached_input_tokens", "cache_write_input_tokens",
-                        "output_tokens", "reasoning_output_tokens", "total_tokens",
-                    )
-                )
-                if signature == last_total_signature:
-                    quota_event()
-                    continue
-                if last_total_signature is not None and any(
-                    new < old for new, old in zip(signature, last_total_signature)
-                ):
-                    counter_segment += 1
-                last_total_signature = signature
-            total_input = _nonnegative_int(usage.get("input_tokens"))
-            cache_read = _nonnegative_int(usage.get("cached_input_tokens"))
-            cache_write = _nonnegative_int(usage.get("cache_write_input_tokens"))
-            output = _nonnegative_int(usage.get("output_tokens"))
-            reasoning = _nonnegative_int(usage.get("reasoning_output_tokens"))
-            raw_usage = _sanitize_usage(usage) or {}
-            if (
-                total_input + cache_read + cache_write + output + reasoning <= 0
-                and not _raw_usage_requires_record(raw_usage,
-                    ('input_tokens', 'cached_input_tokens', 'cache_write_input_tokens', 'output_tokens'))
-            ):
-                quota_event()
-                continue
-            thread_kind, agent, parent_session_id = _codex_thread(source, thread_source)
-            ordinal = row.get("ordinal")
-            if has_session_meta:
-                event_identity = ordinal if ordinal is not None else _stable_hash({
-                    "timestamp": row.get("timestamp"),
-                    "total": _sanitize_usage(cumulative) if cumulative else raw_usage,
-                    "segment": counter_segment,
-                })
-                call_id = f"{session_id}:{event_identity}:token_count"
-                id_synthetic = ordinal is None and not cumulative
-                note_rename(call_id, f"{event_identity}:token_count", id_synthetic)
-            else:
-                call_id = "synthetic:" + _stable_hash({
-                    "timestamp": row.get("timestamp"),
-                    "ordinal": ordinal,
-                    "segment": counter_segment,
-                    "usage": _sanitize_usage(usage),
-                    "total": _sanitize_usage(info.get("total_token_usage")),
-                })
-                id_synthetic = True
-            key = (provider, call_id)
-            candidate = {
-                "timestamp": timestamp,
-                "session_id": session_id,
-                "call_id": call_id,
-                "model": model,
-                "effort": effort,
-                "project": _project_name(cwd),
-                "project_id": str(cwd) if isinstance(cwd, str) and cwd else "unknown",
-                "cwd": cwd if isinstance(cwd, str) else None,
-                "turn_id": current_turn_id,
-                "turn_confidence": turn_confidence,
-                "parent_session_id": parent_session_id,
-                "harness_version": harness_version,
-                "entrypoint": originator,
-                "thread_kind": thread_kind,
-                "agent": agent,
-                "fresh_input": max(0, total_input - cache_read - cache_write),
-                "cache_read": cache_read,
-                "cache_write": cache_write,
-                "output": output,
-                "reasoning": reasoning,
-                "raw_usage": raw_usage,
-                "id_synthetic": id_synthetic,
-                "tariff": tariff,
-                "quota": _codex_quota(payload.get("rate_limits")),
-            }
-            if candidate["quota"] is not None:
-                scope = (candidate["quota"].get("limit_id"), candidate["quota"].get("plan_type"))
-                last_quota[scope] = _quota_state(candidate["quota"])
-                _note_full(last_full, scope, candidate["quota"], timestamp)
-                for w in candidate["quota"].get("windows") or ():
-                    pending_full.pop(scope + (w["minutes"],), None)
-            existing = calls.get(key)
-            if existing is None:
-                calls[key] = candidate
-            else:
-                for token_field in ("fresh_input", "cache_read", "cache_write", "output", "reasoning"):
-                    existing[token_field] = max(existing[token_field], candidate[token_field])
-                existing["raw_usage"] = _merge_sanitized_usage(
-                    existing.get("raw_usage", {}), raw_usage
-                )
-                existing["tariff"] = _merge_tariff(existing.get("tariff"), tariff, timestamp >= existing["timestamp"])
-                existing["quota"] = candidate["quota"] or existing.get("quota") if timestamp >= existing["timestamp"] \
-                    else existing.get("quota") or candidate["quota"]
-                if timestamp >= existing["timestamp"]:
-                    existing.update({
-                        field: candidate[field]
-                        for field in (
-                            "timestamp", "model", "effort", "project", "project_id", "cwd",
-                            "turn_id", "turn_confidence", "parent_session_id", "harness_version",
-                            "entrypoint", "thread_kind", "agent",
-                        )
-                    })
-            last_call = key
-            if key not in file_seen_keys:
-                file_seen_keys.add(key)
-                file_calls.append((key, current_turn_id if current_turn_id is not None else "__init__", cwd))
-
-        # Re-attribute calls sitting at a multi-repo parent directory when tool calls unambiguously hit one child git repo.
-        for call_key, call_turn_key, call_cwd in file_calls:
-            entry = calls.get(call_key)
-            if not entry:
-                continue
-            parent_cwd = entry.get("cwd") or call_cwd
-            children = _child_repos(parent_cwd)
-            if not children or entry.get("project_id") != parent_cwd:
-                continue
-            valid = set(children.values())
-            t_refs = turn_repo_refs.get(call_turn_key, set()) & valid
-            s_refs = session_repo_refs & valid
-            picked = _projects.pick_child_repo(t_refs, s_refs)
-            if picked is not None:
-                entry["project_id"] = picked
-                entry["project"] = _project_name(picked)
+        _collect_codex_file(path, strict, decoder, diagnostics, renames, legacy_identity, calls, interrupted, _child_repos, _projects)
     records = [
         AttributionRecord(harness="codex", provider=provider, **values, flags=_flag_list(interrupted, (provider, values["call_id"])))
         for (provider, _), values in calls.items()
         if start <= values["timestamp"] < end
     ]
     return sorted(records, key=lambda item: (item.timestamp, item.session_id, item.call_id))
+
 
 
 def collect_pi(
@@ -1600,6 +1531,7 @@ def collect_pi(
     return sorted(records, key=lambda item: (item.timestamp, item.session_id, item.call_id))
 
 
+
 def _millisecond_timestamp(value: object) -> datetime | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
@@ -1690,36 +1622,14 @@ def _opencode_newest_usage_ms(connection: sqlite3.Connection, tables: set[str], 
     return newest
 
 
-def collect_opencode(
-    db_path: Path,
-    start: datetime,
-    end: datetime,
-    diagnostics: dict | None = None,
-) -> list[AttributionRecord]:
-    """Collect per-assistant-call usage from OpenCode's local SQLite store.
-
-    OpenCode keeps two generations of the message log in one database: the legacy message/session
-    tables and (since the V2 migration) session_message/session_v2. Both are read in one read
-    transaction. Message ids survive the migration, and the legacy row is the frozen original, so it wins
-    for an id present in both; session_message only adds ids the legacy tables never had. Usage lives in
-    each message's data.tokens. session_part is not read: it carries no token counters (the legacy part
-    table's step-finish tokens only repeat the message-level counters).
-    A V2 row has no parentID: its turn is the nearest preceding user/synthetic row of the session by seq (on the
-    real database this equals the legacy parentID for 12,563 of 12,566 shared ids).
-    `diagnostics["source_newest_ms"]` (int or None) receives the newest token-bearing source row for the stale-parser
-    check; `diagnostics["notes"]` receives the human-readable reasons behind schema errors.
-    """
-    reported = diagnostics
-    diagnostics = {} if diagnostics is None else diagnostics
-    for key in ("malformed_lines", "unparsed_usage_lines", "schema_errors", "stale_parser", "orphan_rows", "checks_skipped"):
-        diagnostics.setdefault(key, 0)
+def _opencode_load_db(db_path: Path, diagnostics: dict, reported: dict | None) -> list:
     problems: list[str] = []
     path = Path(db_path).expanduser().resolve()
     connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, isolation_level=None)
     connection.row_factory = sqlite3.Row
     try:
         connection.execute("PRAGMA query_only=ON")
-        connection.execute("BEGIN")  # one snapshot for the catalog and every SELECT below
+        connection.execute("BEGIN")
         tables = {r[0] for r in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if not any(t in tables for pair in _OPENCODE_GENERATIONS for t in pair):
             raise sqlite3.OperationalError("no such table: message/session or session_message/session_v2")
@@ -1737,7 +1647,10 @@ def collect_opencode(
         diagnostics["notes"] = problems
     if reported is None and problems and not readable:
         raise sqlite3.OperationalError("unsupported OpenCode schema: " + "; ".join(problems))
-    # V2 rows have no parentID; the turn is the nearest preceding user/synthetic message of the session (validated against legacy parentID).
+    return rows
+
+
+def _opencode_v2_turns(rows: list) -> dict[str, str]:
     v2_turn: dict[str, str] = {}
     last_prompt: dict[str, str] = {}
     for row in sorted((r for r in rows if r["seq"] is not None), key=lambda r: (str(r["session_id"]), r["seq"])):
@@ -1745,106 +1658,140 @@ def collect_opencode(
             last_prompt[row["session_id"]] = row["id"]
         elif row["session_id"] in last_prompt:
             v2_turn[row["id"]] = last_prompt[row["session_id"]]
-    records = []
-    anchors: list[tuple[str, str | None, datetime, str]] = []  # every request with usage, in or out of the window
-    aborts: list[tuple[str, str | None, str | None, datetime | None]] = []  # (session, turn, own call id): an abort usually carries no tokens, so it is read before the token guards
+    return v2_turn
+
+
+def _opencode_apply_aborts(
+    records: list[AttributionRecord],
+    aborts: list[tuple[str, str | None, str | None, datetime | None]],
+    anchors: list[tuple[str, str | None, datetime, str]],
+) -> list[AttributionRecord]:
+    if not aborts:
+        return records
+    by_id = {r.call_id: i for i, r in enumerate(records)}
+    flagged: set[int] = set()
+    for session, turn, own, at in aborts:
+        if own in by_id:
+            flagged.add(by_id[own])
+            continue
+        same = [a for a in anchors if turn and at and a[0] == session and a[1] == turn and a[2] <= at]
+        if same:
+            target = max(same, key=lambda a: (a[2], a[3]))[3]
+            if target in by_id:
+                flagged.add(by_id[target])
+    return [replace(r, flags=[INTERRUPTED]) if i in flagged else r for i, r in enumerate(records)]
+
+
+def _opencode_parse_row(
+    row,
+    start: datetime,
+    end: datetime,
+    v2_turn: dict[str, str],
+    diagnostics: dict,
+    seen_ids: set[str],
+    abort_ids: set[str | None],
+    aborts: list,
+    anchors: list,
+) -> AttributionRecord | None:
+    row_id = _meta_text(row["id"])
+    if row["session_row"] is None:
+        diagnostics["orphan_rows"] += 1
+    try:
+        data = json.loads(row["data"])
+    except (TypeError, ValueError):
+        diagnostics["malformed_lines"] += 1
+        return None
+    if not isinstance(data, dict):
+        diagnostics["malformed_lines"] += 1
+        return None
+    if (data.get("role") or row["message_type"]) != "assistant":
+        return None
+    time_data = _mapping(data.get("time"))
+    error = _mapping(data.get("error"))
+    aborted = error.get("name") == "MessageAbortedError" or error.get("type") == "aborted"
+    ts_raw = time_data.get("completed") or time_data.get("created") or row["time_updated"] or row["time_created"]
+    if aborted and not (row_id and row_id in abort_ids):
+        abort_at = _millisecond_timestamp(ts_raw)
+        if abort_at is not None and row_id:
+            abort_ids.add(row_id)
+        aborts.append((_meta_text(row["session_id"], default="unknown"),
+                       _meta_text(_first_text(data, "parentID", "parentId"), v2_turn.get(row["id"])),
+                       str(row["id"]) if row["id"] else None, abort_at))
+    usage = data.get("tokens")
+    if not isinstance(usage, dict):
+        if "error" not in data and ("finish" in data or time_data.get("completed")):
+            diagnostics["unparsed_usage_lines"] += 1
+        return None
+    timestamp = _millisecond_timestamp(ts_raw)
+    if timestamp is None:
+        diagnostics["unparsed_usage_lines"] += 1
+        return None
+    raw_usage = _sanitize_usage(usage) or {}
+    cache = _mapping(usage.get("cache"))
+    values = {
+        "fresh_input": _nonnegative_int(usage.get("input")),
+        "cache_read": _nonnegative_int(cache.get("read")),
+        "cache_write": _nonnegative_int(cache.get("write")),
+        "output": _nonnegative_int(usage.get("output")) + _nonnegative_int(usage.get("reasoning")),
+        "reasoning": _nonnegative_int(usage.get("reasoning")),
+    }
+    if sum(values[k] for k in ("fresh_input", "cache_read", "cache_write", "output")) <= 0 \
+            and not _raw_usage_requires_record(raw_usage, ("input", "output", "reasoning", "cache")):
+        return None
+    if row_id:
+        if row_id in seen_ids:
+            return None
+        seen_ids.add(row_id)
+    call_id = str(row["id"] or "synthetic:" + _stable_hash({
+        "session": row["session_id"], "timestamp": timestamp.isoformat(), "usage": raw_usage,
+    }))
+    cwd = _meta_text(_mapping(data.get("path")).get("cwd"), row["directory"], limit=4096)
+    parent = _meta_text(row["parent_id"])
+    turn_id = _meta_text(_first_text(data, "parentID", "parentId"), v2_turn.get(row["id"]))
+    model_data = _mapping(data.get("model"))
+    anchors.append((_meta_text(row["session_id"], default="unknown"), turn_id, timestamp, call_id))
+    if not (start <= timestamp < end):
+        return None
+    return AttributionRecord(
+        harness="opencode", provider=_meta_text(data.get("providerID"), model_data.get("providerID"), default="unknown"),
+        timestamp=timestamp, session_id=_meta_text(row["session_id"], default="unknown"), call_id=call_id,
+        model=_meta_text(data.get("modelID"), model_data.get("modelID"), model_data.get("id"), default="unknown"),
+        effort=_meta_text(data.get("variant"), model_data.get("variant"), default="unknown"),
+        project=_project_name(cwd), project_id=cwd or "unknown", cwd=cwd,
+        entrypoint="unknown", thread_kind="subagent" if parent else "main",
+        agent=_meta_text(data.get("agent"), default="unknown"), turn_id=turn_id,
+        turn_confidence="observed" if turn_id else "absent", parent_session_id=parent,
+        harness_version=str(row["version"]) if row["version"] is not None else None,
+        raw_usage=raw_usage, id_synthetic=not bool(row["id"]),
+        **values,
+    )
+
+
+def collect_opencode(
+    db_path: Path,
+    start: datetime,
+    end: datetime,
+    diagnostics: dict | None = None,
+) -> list[AttributionRecord]:
+    """Collect per-assistant-call usage from OpenCode's local SQLite store."""
+    reported = diagnostics
+    diagnostics = {} if diagnostics is None else diagnostics
+    for key in ("malformed_lines", "unparsed_usage_lines", "schema_errors", "stale_parser", "orphan_rows", "checks_skipped"):
+        diagnostics.setdefault(key, 0)
+    rows = _opencode_load_db(db_path, diagnostics, reported)
+    v2_turn = _opencode_v2_turns(rows)
+    records: list[AttributionRecord] = []
+    anchors: list[tuple[str, str | None, datetime, str]] = []
+    aborts: list[tuple[str, str | None, str | None, datetime | None]] = []
     seen_ids: set[str] = set()
     abort_ids: set[str | None] = set()
     for row in rows:
-        row_id = _meta_text(row["id"])
-        if row["session_row"] is None:
-            diagnostics["orphan_rows"] += 1  # message without a session row: still read, with no parent/directory/version
-        try:
-            data = json.loads(row["data"])
-        except (TypeError, ValueError):
-            diagnostics["malformed_lines"] += 1
-            continue
-        if not isinstance(data, dict):
-            diagnostics["malformed_lines"] += 1
-            continue
-        role = data.get("role") or row["message_type"]
-        if role != "assistant":
-            continue
-        time_data = _mapping(data.get("time"))
-        error = _mapping(data.get("error"))
-        aborted = error.get("name") == "MessageAbortedError" or error.get("type") == "aborted"  # legacy name / V2 type
-        if aborted and not (row_id and row_id in abort_ids):  # one abort per message id: the legacy copy is read first and wins when usable
-            abort_at = _millisecond_timestamp(
-                time_data.get("completed") or time_data.get("created") or row["time_updated"] or row["time_created"])
-            if abort_at is not None and row_id:
-                abort_ids.add(row_id)  # claimed only once the event is usable, so a valid V2 copy can replace an unusable legacy one
-            aborts.append((_meta_text(row["session_id"], default="unknown"), _meta_text(_first_text(data, "parentID", "parentId"), v2_turn.get(row["id"])),
-                           str(row["id"]) if row["id"] else None, abort_at))
-        usage = data.get("tokens")
-        if not isinstance(usage, dict):
-            # A request still in flight, or one that failed (provider.auth, aborted) without usage, has nothing to count.
-            if "error" not in data and ("finish" in data or time_data.get("completed")):
-                diagnostics["unparsed_usage_lines"] += 1
-            continue
-        timestamp = _millisecond_timestamp(
-            time_data.get("completed") or time_data.get("created") or row["time_updated"] or row["time_created"]
-        )
-        if timestamp is None:
-            diagnostics["unparsed_usage_lines"] += 1
-            continue
-        in_window = start <= timestamp < end  # requests outside the window still anchor an abort, so fresh and incremental reads agree
-        raw_usage = _sanitize_usage(usage) or {}
-        cache = _mapping(usage.get("cache"))
-        values = {
-            "fresh_input": _nonnegative_int(usage.get("input")),
-            "cache_read": _nonnegative_int(cache.get("read")),
-            "cache_write": _nonnegative_int(cache.get("write")),
-            # OpenCode's own stats add reasoning to output; normalize to the
-            # repository convention where reasoning is a subset of output.
-            "output": _nonnegative_int(usage.get("output")) + _nonnegative_int(usage.get("reasoning")),
-            "reasoning": _nonnegative_int(usage.get("reasoning")),
-        }
-        if sum(values[field] for field in ("fresh_input", "cache_read", "cache_write", "output")) <= 0 \
-                and not _raw_usage_requires_record(raw_usage, ("input", "output", "reasoning", "cache")):
-            continue
-        # Legacy rows are read first. Only claim an id after the row is a usable
-        # observation, so an unusable legacy row can fall back to its V2 copy.
-        if row_id:
-            if row_id in seen_ids:
-                continue
-            seen_ids.add(row_id)
-        call_id = str(row["id"] or "synthetic:" + _stable_hash({
-            "session": row["session_id"], "timestamp": timestamp.isoformat(), "usage": raw_usage,
-        }))
-        cwd = _meta_text(_mapping(data.get("path")).get("cwd"), row["directory"], limit=4096)
-        parent = _meta_text(row["parent_id"])
-        turn_id = _meta_text(_first_text(data, "parentID", "parentId"), v2_turn.get(row["id"]))
-        model_data = _mapping(data.get("model"))
-        anchors.append((_meta_text(row["session_id"], default="unknown"), turn_id, timestamp, call_id))
-        if not in_window:
-            continue
-        records.append(AttributionRecord(
-            harness="opencode", provider=_meta_text(data.get("providerID"), model_data.get("providerID"), default="unknown"),
-            timestamp=timestamp, session_id=_meta_text(row["session_id"], default="unknown"), call_id=call_id,
-            model=_meta_text(data.get("modelID"), model_data.get("modelID"), model_data.get("id"), default="unknown"),
-            effort=_meta_text(data.get("variant"), model_data.get("variant"), default="unknown"),
-            project=_project_name(cwd), project_id=cwd or "unknown", cwd=cwd,
-            entrypoint="unknown", thread_kind="subagent" if parent else "main",
-            agent=_meta_text(data.get("agent"), default="unknown"), turn_id=turn_id,
-            turn_confidence="observed" if turn_id else "absent", parent_session_id=parent,
-            harness_version=str(row["version"]) if row["version"] is not None else None,
-            raw_usage=raw_usage, id_synthetic=not bool(row["id"]),
-            **values,
-        ))
-    if aborts:
-        by_id = {r.call_id: i for i, r in enumerate(records)}
-        flagged: set[int] = set()
-        for session, turn, own, at in aborts:
-            if own in by_id:  # the aborted message itself carries usage
-                flagged.add(by_id[own])
-                continue
-            same = [a for a in anchors if turn and at and a[0] == session and a[1] == turn and a[2] <= at]
-            if same:  # the latest request of the turn up to the abort was the one running; it counts only if this read retains it
-                target = max(same, key=lambda a: (a[2], a[3]))[3]
-                if target in by_id:
-                    flagged.add(by_id[target])
-        records = [replace(r, flags=[INTERRUPTED]) if i in flagged else r for i, r in enumerate(records)]
+        rec = _opencode_parse_row(row, start, end, v2_turn, diagnostics, seen_ids, abort_ids, aborts, anchors)
+        if rec is not None:
+            records.append(rec)
+    records = _opencode_apply_aborts(records, aborts, anchors)
     return sorted(records, key=lambda item: (item.timestamp, item.session_id, item.call_id))
+
 
 
 def reconcile_codex_rollout(path: Path) -> dict:
@@ -2094,64 +2041,49 @@ def _open_sqlite_readonly(path: Path):
         con.close()
 
 
+def _pb_read_varint(data: bytes, i: int, n: int, max_shift: int) -> tuple[int, int] | None:
+    val = shift = 0
+    while i < n:
+        b = data[i]
+        i += 1
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return val, i
+        shift += 7
+        if shift > max_shift:
+            return None
+    return val, i
+
+
 def _pb_fields(data: bytes) -> list[tuple[int, int, object]]:
     """Decode one level of protobuf wire fields into ``(field_number, wire_type, value)``."""
     out: list[tuple[int, int, object]] = []
-    i = 0
-    n = len(data)
+    i, n = 0, len(data)
     while i < n:
-        tag = 0
-        shift = 0
-        while i < n:
-            b = data[i]
-            i += 1
-            tag |= (b & 0x7F) << shift
-            if not (b & 0x80):
-                break
-            shift += 7
-            if shift > 63:
-                return out
-        field_num = tag >> 3
-        wire = tag & 7
+        parsed_tag = _pb_read_varint(data, i, n, 63)
+        if parsed_tag is None:
+            return out
+        tag, i = parsed_tag
+        field_num, wire = tag >> 3, tag & 7
         if field_num == 0:
             return out
         if wire == 0:
-            val = 0
-            shift = 0
-            while i < n:
-                b = data[i]
-                i += 1
-                val |= (b & 0x7F) << shift
-                if not (b & 0x80):
-                    break
-                shift += 7
-                if shift > 70:
-                    return out
-            out.append((field_num, 0, val))
-        elif wire == 1:
-            if i + 8 > n:
+            parsed_val = _pb_read_varint(data, i, n, 70)
+            if parsed_val is None:
                 return out
+            val, i = parsed_val
+            out.append((field_num, 0, val))
+        elif wire == 1 and i + 8 <= n:
             out.append((field_num, 1, struct.unpack("<Q", data[i:i + 8])[0]))
             i += 8
         elif wire == 2:
-            ln = 0
-            shift = 0
-            while i < n:
-                b = data[i]
-                i += 1
-                ln |= (b & 0x7F) << shift
-                if not (b & 0x80):
-                    break
-                shift += 7
-                if shift > 35:
-                    return out
-            if ln < 0 or i + ln > n:
+            parsed_ln = _pb_read_varint(data, i, n, 35)
+            if parsed_ln is None or parsed_ln[0] < 0 or parsed_ln[1] + parsed_ln[0] > n:
                 return out
+            ln, i = parsed_ln
             out.append((field_num, 2, data[i:i + ln]))
             i += ln
-        elif wire == 5:
-            if i + 4 > n:
-                return out
+        elif wire == 5 and i + 4 <= n:
             out.append((field_num, 5, struct.unpack("<I", data[i:i + 4])[0]))
             i += 4
         else:
@@ -2227,6 +2159,23 @@ def _uri_to_path(value: object) -> str | None:
     return _meta_text(text, limit=4096)
 
 
+_AG_ORIGIN_RULES = (
+    ({"web", "cloud", "remote", "hub"}, "antigravity-web"),
+    ({"sdk", "programmatic"}, "antigravity-sdk"),
+    ({"ide", "vscode", "jetbrains", "extension", "editor"}, "antigravity-ide"),
+    ({"app", "desktop", "jetski"}, "antigravity-app"),
+    ({"cli", "agy"}, "antigravity-cli"),
+)
+
+
+def _ag_origin_from_candidate(low: str) -> str | None:
+    tokens = set(re.split(r"[^a-z0-9]+", low))
+    for keys, origin in _AG_ORIGIN_RULES:
+        if tokens & keys or (origin == "antigravity-app" and "cascade_client" in low):
+            return origin
+    return None
+
+
 def _antigravity_origin(
     trajectory_source: object = None,
     source_int: object = None,
@@ -2234,32 +2183,19 @@ def _antigravity_origin(
     root: Path | None = None,
 ) -> str:
     """Map Antigravity surface metadata to a canonical public origin token."""
-    dir_name = None
-    if isinstance(app_data_dir, str) and app_data_dir.strip():
-        dir_name = re.split(r"[/\\]", app_data_dir.strip().rstrip("/\\"))[-1] or None
+    dir_name = re.split(r"[/\\]", app_data_dir.strip().rstrip("/\\"))[-1] or None if isinstance(app_data_dir, str) and app_data_dir.strip() else None
     bare_app = False
     for candidate in (trajectory_source, dir_name, root.name if root else None):
         if not isinstance(candidate, str) or not candidate.strip():
             continue
         low = candidate.strip().lower()
-        tokens = set(re.split(r"[^a-z0-9]+", low))
-        if tokens & {"web", "cloud", "remote", "hub"}:
-            return "antigravity-web"
-        if tokens & {"sdk", "programmatic"}:
-            return "antigravity-sdk"
-        if tokens & {"ide", "vscode", "jetbrains", "extension", "editor"}:
-            return "antigravity-ide"
-        if "cascade_client" in low or tokens & {"app", "desktop", "jetski"}:
-            return "antigravity-app"
-        if tokens & {"cli", "agy"}:
-            return "antigravity-cli"
+        if found := _ag_origin_from_candidate(low):
+            return found
         if low == "antigravity":
             bare_app = True
     if isinstance(source_int, int) and source_int in _AG_TRAJ_SOURCE_INT:
         return _AG_TRAJ_SOURCE_INT[source_int]
-    if bare_app:
-        return "antigravity-app"
-    return "antigravity"
+    return "antigravity-app" if bare_app else "antigravity"
 
 
 def _antigravity_slug(display: str) -> str:
@@ -2357,6 +2293,29 @@ def _antigravity_extract_role_from_text(text: str) -> str | None:
     return None
 
 
+def _scan_transcript_file_role(tf: Path) -> str | None:
+    checked = bytes_read = 0
+    try:
+        with tf.open("r", encoding="utf-8", errors="replace") as handle:
+            for line_no, raw in enumerate(handle):
+                if line_no >= 25 or checked >= 6 or bytes_read >= 131072:
+                    break
+                bytes_read += len(raw)
+                try:
+                    row = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(row, dict) or (row.get("type") not in ("SYSTEM_MESSAGE", "USER_INPUT") and row.get("source") != "SYSTEM"):
+                    continue
+                checked += 1
+                body = _antigravity_row_text(row.get("content")) or _antigravity_row_text(row.get("message")) or _antigravity_row_text(row.get("text"))
+                if role := _antigravity_extract_role_from_text(body):
+                    return f"worker:{role}"
+    except OSError:
+        return None
+    return None
+
+
 def _antigravity_role_from_transcript(app_dir: Path, cids: Iterable[str]) -> str | None:
     """Inspect the first SYSTEM_MESSAGE / USER_INPUT rows of sibling transcript.jsonl for a swarm role."""
     seen: set[str] = set()
@@ -2368,35 +2327,19 @@ def _antigravity_role_from_transcript(app_dir: Path, cids: Iterable[str]) -> str
         tf = logs_dir / "transcript.jsonl"
         if not tf.is_file():
             tf = logs_dir / "transcript_full.jsonl"
-        if not tf.is_file():
-            continue
-        checked = 0
-        bytes_read = 0
-        try:
-            with tf.open("r", encoding="utf-8", errors="replace") as handle:
-                for line_no, raw in enumerate(handle):
-                    if line_no >= 25 or checked >= 6 or bytes_read >= 131072:
-                        break
-                    bytes_read += len(raw)
-                    try:
-                        row = json.loads(raw)
-                    except ValueError:
-                        continue
-                    if not isinstance(row, dict):
-                        continue
-                    if row.get("type") not in ("SYSTEM_MESSAGE", "USER_INPUT") and row.get("source") != "SYSTEM":
-                        continue
-                    checked += 1
-                    body = (
-                        _antigravity_row_text(row.get("content"))
-                        or _antigravity_row_text(row.get("message"))
-                        or _antigravity_row_text(row.get("text"))
-                    )
-                    if role := _antigravity_extract_role_from_text(body):
-                        return f"worker:{role}"
-        except OSError:
-            continue
+        if tf.is_file() and (found := _scan_transcript_file_role(tf)):
+            return found
     return None
+
+
+def _ag_role_from_summary_agent(summary_agent: str | None) -> str | None:
+    if not isinstance(summary_agent, str) or not summary_agent.strip():
+        return None
+    sum_low = summary_agent.strip().lower()
+    if sum_low in _AG_GENERIC_AGENTS or sum_low == "main":
+        return None
+    role = _antigravity_valid_role(sum_low)
+    return f"worker:{role}" if role else summary_agent.strip()
 
 
 def _antigravity_resolve_agent(
@@ -2409,25 +2352,15 @@ def _antigravity_resolve_agent(
 ) -> str:
     """Resolve an Antigravity session's agent label, deriving concrete swarm worker roles (`worker:<role>`)."""
     sa_low = (session_agent or "").strip().lower()
-    is_subagent = bool(parent_session) or sa_low in ("worker", "subagent")
-    if not is_subagent:
+    if not (bool(parent_session) or sa_low in ("worker", "subagent")):
         return session_agent or summary_agent or "main"
     if session_agent and sa_low not in _AG_GENERIC_AGENTS:
         return session_agent
-    if isinstance(summary_agent, str) and summary_agent.strip():
-        sum_low = summary_agent.strip().lower()
-        if sum_low not in _AG_GENERIC_AGENTS and sum_low != "main":
-            if sum_low.startswith("worker:"):
-                if role := _antigravity_valid_role(sum_low):
-                    return f"worker:{role}"
-            elif role := _antigravity_valid_role(sum_low):
-                return f"worker:{role}"
-            return summary_agent.strip()
+    if resolved := _ag_role_from_summary_agent(summary_agent):
+        return resolved
     if transcript_role:
         return f"worker:{transcript_role}"
-    if from_file := _antigravity_role_from_transcript(app_dir, cids):
-        return from_file
-    return "worker"
+    return _antigravity_role_from_transcript(app_dir, cids) or "worker"
 
 
 def _antigravity_limit_quota(text: str, event_ts: datetime | None = None) -> dict | None:
@@ -2493,43 +2426,38 @@ def _antigravity_limit_quota(text: str, event_ts: datetime | None = None) -> dic
     }
 
 
+_AG_USAGE_INT_FIELDS = {
+    1: "model_enum",
+    2: "fresh_input",
+    3: "output",
+    5: "cache_read",
+    9: "reasoning",
+    10: "non_reasoning_output",
+}
+
+
 def _antigravity_parse_usage_msg(blob: bytes) -> dict | None:
     """Decode an Antigravity ``ModelUsage`` protobuf message."""
-    model_enum: int | None = None
-    fresh_input: int | None = None
-    output: int | None = None
-    cache_read: int | None = None
-    reasoning: int | None = None
-    non_reasoning_output: int | None = None
+    vals: dict[str, int | None] = dict.fromkeys(_AG_USAGE_INT_FIELDS.values(), None)
     response_id: str | None = None
     for f, w, v in _pb_fields(blob):
-        if w == 0 and isinstance(v, int):
-            if f == 1:
-                model_enum = v
-            elif f == 2:
-                fresh_input = v
-            elif f == 3:
-                output = v
-            elif f == 5:
-                cache_read = v
-            elif f == 9:
-                reasoning = v
-            elif f == 10:
-                non_reasoning_output = v
+        if w == 0 and isinstance(v, int) and f in _AG_USAGE_INT_FIELDS:
+            vals[_AG_USAGE_INT_FIELDS[f]] = v
         elif w == 2 and f in (11, 7, 12) and response_id is None:
             txt = _pb_str(v)
             if txt:
                 response_id = _meta_text(txt)
-    if fresh_input is None and output is None and cache_read is None and reasoning is None:
+    if all(vals[k] is None for k in ("fresh_input", "output", "cache_read", "reasoning")):
         return None
-    if output is None and (reasoning is not None or non_reasoning_output is not None):
-        output = (reasoning or 0) + (non_reasoning_output or 0)
+    output = vals["output"]
+    if output is None and (vals["reasoning"] is not None or vals["non_reasoning_output"] is not None):
+        output = (vals["reasoning"] or 0) + (vals["non_reasoning_output"] or 0)
     return {
-        "model_enum": model_enum,
-        "fresh_input": fresh_input,
-        "cache_read": cache_read,
+        "model_enum": vals["model_enum"],
+        "fresh_input": vals["fresh_input"],
+        "cache_read": vals["cache_read"],
         "output": output,
-        "reasoning": reasoning,
+        "reasoning": vals["reasoning"],
         "response_id": response_id,
     }
 
@@ -2674,6 +2602,233 @@ def antigravity_sources(root: Path, onerror=None) -> list[Path]:
     return sorted([*by_cid.values(), *extra])
 
 
+def _ag_read_trajectory_blob(con, tables):
+    cwd = session_started_at = parent_session = None
+    if "trajectory_metadata_blob" not in tables:
+        return cwd, session_started_at, parent_session
+    row = con.execute("SELECT data FROM trajectory_metadata_blob WHERE id='main' LIMIT 1").fetchone()
+    if not row or not isinstance(row[0], (bytes, bytearray)):
+        return cwd, session_started_at, parent_session
+    for f, w, v in _pb_fields(bytes(row[0])):
+        if f == 1 and w == 2 and isinstance(v, bytes) and cwd is None:
+            for wf, ww, wv in _pb_fields(v):
+                if wf in (1, 2) and ww == 2:
+                    cwd = _uri_to_path(_pb_str(wv))
+                    if cwd:
+                        break
+        elif f == 2 and w == 2 and session_started_at is None:
+            session_started_at = _pb_timestamp(v)
+        elif f == 5 and w == 2 and parent_session is None:
+            parent_session = _meta_text(_pb_str(v))
+        elif f == 7 and w == 2 and cwd is None:
+            cwd = _uri_to_path(_pb_str(v))
+    return cwd, session_started_at, parent_session
+
+
+def _ag_parse_gen_msg(msg: bytes):
+    model_enum = raw_model = display_model = usage = None
+    kv: dict[str, str] = {}
+    errors: list[str] = []
+    for mf, mw, mv in _pb_fields(msg):
+        if mf == 3 and mw == 0 and isinstance(mv, int):
+            model_enum = mv
+        elif mf == 4 and mw == 2 and isinstance(mv, bytes):
+            usage = _antigravity_parse_usage_msg(mv)
+        elif mf == 17 and mw == 2 and isinstance(mv, bytes):
+            errors.extend(t for ef, ew, ev in _pb_fields(mv) if ef == 3 and ew == 2 and (t := _pb_str(ev)))
+        elif mf == 19 and mw == 2:
+            raw_model = _meta_text(_pb_str(mv))
+        elif mf == 20 and mw == 2 and isinstance(mv, bytes):
+            k = v_str = None
+            for kf, kw, kv_val in _pb_fields(mv):
+                if kf == 1 and kw == 2:
+                    k = _pb_str(kv_val)
+                elif kf == 2 and kw == 2:
+                    v_str = _pb_str(kv_val)
+            if k and v_str is not None:
+                kv[k] = v_str
+        elif mf == 21 and mw == 2:
+            display_model = _meta_text(_pb_str(mv))
+    return model_enum, raw_model, display_model, usage, kv, errors
+
+
+def _ag_unpack_gen_blob(blob: bytes):
+    step_indices: list[int] = []
+    exec_id: str | None = None
+    gen_msgs: list[bytes] = []
+    for f, w, v in _pb_fields(blob):
+        if f == 2 and w == 2 and isinstance(v, bytes):
+            step_indices.extend(_pb_packed_varints(v))
+        elif f == 2 and w == 0 and isinstance(v, int):
+            step_indices.append(v)
+        elif f == 4 and w == 2:
+            exec_id = _meta_text(_pb_str(v))
+        elif f == 1 and w == 2 and isinstance(v, bytes):
+            gen_msgs.append(v)
+    return step_indices, exec_id, gen_msgs
+
+
+def _ag_read_gen_metadata(con, tables, parent_session):
+    gm_by_response: dict[str, dict] = {}
+    gm_by_step: dict[int, dict] = {}
+    enum_models: dict[int, tuple[str, str]] = {}
+    gm_list: list[dict] = []
+    session_traj_source = session_agent = None
+    if "gen_metadata" not in tables:
+        return gm_list, gm_by_response, gm_by_step, enum_models, parent_session, session_traj_source, session_agent
+    for gm_idx, blob in con.execute("SELECT idx, data FROM gen_metadata ORDER BY idx"):
+        if not isinstance(blob, (bytes, bytearray)):
+            continue
+        step_indices, exec_id, gen_msgs = _ag_unpack_gen_blob(bytes(blob))
+        for msg_pos, msg in enumerate(gen_msgs):
+            model_enum, raw_model, display_model, usage, kv, errors = _ag_parse_gen_msg(msg)
+            model, effort = _antigravity_model_and_effort(raw_model, display_model)
+            if model_enum is not None and model != "unknown":
+                enum_models[model_enum] = (model, effort)
+            parent_session = parent_session or _meta_text(kv.get("parent_cascade_id"))
+            session_traj_source = session_traj_source or _meta_text(kv.get("trajectory_source"))
+            session_agent = session_agent or _meta_text(kv.get("subagent_type"))
+            info = {
+                "gm_idx": gm_idx, "msg_pos": msg_pos, "gm_key": (gm_idx, msg_pos),
+                "step_indices": step_indices, "exec_id": exec_id, "model_enum": model_enum,
+                "model": model, "effort": effort, "usage": usage, "kv": kv, "errors": errors,
+            }
+            gm_list.append(info)
+            if usage and usage.get("response_id"):
+                gm_by_response[usage["response_id"]] = info
+            for sidx in step_indices:
+                gm_by_step.setdefault(sidx, info)
+    return gm_list, gm_by_response, gm_by_step, enum_models, parent_session, session_traj_source, session_agent
+
+
+def _ag_parse_step_meta(smeta):
+    created_at = completed_at = step_usage = step_exec_id = step_model_enum = None
+    if not isinstance(smeta, (bytes, bytearray)):
+        return created_at, completed_at, step_usage, step_exec_id, step_model_enum
+    for f, w, v in _pb_fields(bytes(smeta)):
+        if w == 0 and f == 11 and isinstance(v, int):
+            step_model_enum = v
+        elif w != 2:
+            continue
+        elif f == 1 and created_at is None:
+            created_at = _pb_timestamp(v)
+        elif f in (8, 7, 6) and completed_at is None:
+            completed_at = _pb_timestamp(v)
+        elif f == 9 and isinstance(v, bytes):
+            step_usage = _antigravity_parse_usage_msg(v)
+        elif f == 12 and step_exec_id is None:
+            step_exec_id = _meta_text(_pb_str(v))
+    return created_at, completed_at, step_usage, step_exec_id, step_model_enum
+
+
+def _ag_read_steps(con, tables, session_started_at):
+    step_rows: list[dict] = []
+    step_ts_map: dict[int, datetime] = {}
+    current_turn: str | None = None
+    if "steps" not in tables:
+        return step_rows, step_ts_map, session_started_at
+    for sidx, stype, status, smeta in con.execute("SELECT idx, step_type, status, metadata FROM steps ORDER BY idx"):
+        created_at, completed_at, step_usage, step_exec_id, step_model_enum = _ag_parse_step_meta(smeta)
+        ts = completed_at or created_at
+        if ts is not None:
+            step_ts_map[sidx] = ts
+            if session_started_at is None or ts < session_started_at:
+                session_started_at = ts
+        if stype in (14, 101):
+            current_turn = step_exec_id or f"step:{sidx}"
+        step_rows.append({
+            "idx": sidx, "step_type": stype, "status": status, "ts": ts, "usage": step_usage,
+            "exec_id": step_exec_id, "model_enum": step_model_enum, "turn_id": current_turn or step_exec_id,
+        })
+    return step_rows, step_ts_map, session_started_at
+
+
+def _ag_resolve_gm_timestamp(gm, step_ts_map):
+    for sidx in gm["step_indices"]:
+        if sidx in step_ts_map:
+            return step_ts_map[sidx]
+    last_idx = gm["kv"].get("last_step_index")
+    if last_idx is None:
+        return None
+    try:
+        li = int(last_idx)
+        if li in step_ts_map:
+            return step_ts_map[li]
+        earlier = [step_ts_map[k] for k in step_ts_map if k <= li]
+        return max(earlier) if earlier else None
+    except (ValueError, TypeError):
+        return None
+
+
+def _ag_match_step_gm(srow, usage, gm_by_response, gm_by_step):
+    rid = usage.get("response_id")
+    gm = gm_by_response.get(rid) if rid else None
+    if gm is not None:
+        return gm
+    cand = gm_by_step.get(srow["idx"])
+    if cand is None:
+        return None
+    cand_rid = (cand.get("usage") or {}).get("response_id")
+    return cand if (not rid or not cand_rid or cand_rid == rid) else None
+
+
+def _ag_merge_gm_usage(usage, gm, first_claim: bool, rid):
+    if gm.get("usage") and (first_claim or (rid and gm["usage"].get("response_id") == rid)):
+        for k in ("fresh_input", "cache_read", "output", "reasoning", "response_id"):
+            if usage.get(k) is None and gm["usage"].get(k) is not None:
+                usage[k] = gm["usage"][k]
+    return usage.get("response_id")
+
+
+def _ag_emit_step_rows(step_rows, gm_by_response, gm_by_step, enum_models, seen_gm_keys, cascade_id, diagnostics, emit_usage):
+    for srow in step_rows:
+        usage = srow["usage"]
+        if not usage:
+            continue
+        rid = usage.get("response_id")
+        gm = _ag_match_step_gm(srow, usage, gm_by_response, gm_by_step)
+        if gm is not None:
+            first_claim = gm["gm_key"] not in seen_gm_keys
+            seen_gm_keys.add(gm["gm_key"])
+            model, effort, kv = gm["model"], gm["effort"], gm["kv"]
+            rid = _ag_merge_gm_usage(usage, gm, first_claim, rid)
+        else:
+            en = usage.get("model_enum") or srow.get("model_enum")
+            model, effort, kv = *enum_models.get(en, ("unknown", "unknown")), {}
+        if model == "unknown" and srow["step_type"] == 23:
+            model = "antigravity-checkpoint"
+        if srow["ts"] is None:
+            diagnostics["unparsed_usage_lines"] += 1
+            continue
+        emit_usage(usage, srow["ts"], rid or f"{cascade_id}:step:{srow['idx']}", False, model, effort, srow["turn_id"], kv)
+
+
+def _ag_emit_gm_limit(gm, err_ts, start, end, cascade_id, seen_call_ids, records, meta):
+    if not gm["errors"] or err_ts is None or not (start <= err_ts < end):
+        return
+    quota = next((q for err_txt in gm["errors"] if (q := _antigravity_limit_quota(err_txt, event_ts=err_ts)) is not None), None)
+    if quota is None:
+        return
+    suffix = str(gm["gm_idx"]) if gm["msg_pos"] == 0 else f"{gm['gm_idx']}:{gm['msg_pos']}"
+    lim_id = f"{cascade_id}:limit:gm:{suffix}"
+    if lim_id in seen_call_ids:
+        return
+    seen_call_ids.add(lim_id)
+    kv = gm["kv"]
+    provider = _antigravity_provider(
+        gm["model"],
+        used_claude=str(kv.get("used_claude", "")).lower() == "true",
+        used_non_gemini=str(kv.get("used_non_gemini_model", "")).lower() == "true",
+    )
+    records.append(AttributionRecord(
+        harness="antigravity", provider=provider, timestamp=err_ts, session_id=cascade_id,
+        call_id=lim_id, model=gm["model"], effort=gm["effort"], fresh_input=0, cache_read=0,
+        cache_write=0, output=0, reasoning=0, turn_id=gm["exec_id"],
+        turn_confidence="observed" if gm["exec_id"] else "absent",
+        raw_usage={}, id_synthetic=False, quota=quota, **meta,
+    ))
+
+
 def _antigravity_from_db(
     db_path: Path,
     start: datetime,
@@ -2690,346 +2845,217 @@ def _antigravity_from_db(
             diagnostics["schema_errors"] += 1
             diagnostics.setdefault("notes", []).append("missing steps/gen_metadata tables")
             return []
-        cascade_id = default_cid
-        source_int: int | None = None
+        cascade_id, source_int = default_cid, None
         if "trajectory_meta" in tables:
             row = con.execute("SELECT cascade_id, source FROM trajectory_meta LIMIT 1").fetchone()
             if row:
                 cascade_id = _meta_text(row[0], default=default_cid)
                 source_int = row[1] if isinstance(row[1], int) else None
+        cwd, session_started_at, parent_session = _ag_read_trajectory_blob(con, tables)
+        gm_list, gm_by_response, gm_by_step, enum_models, parent_session, session_traj_source, session_agent = _ag_read_gen_metadata(con, tables, parent_session)
+        step_rows, step_ts_map, session_started_at = _ag_read_steps(con, tables, session_started_at)
 
-        cwd: str | None = None
-        session_started_at: datetime | None = None
-        parent_session: str | None = None
-        if "trajectory_metadata_blob" in tables:
-            row = con.execute("SELECT data FROM trajectory_metadata_blob WHERE id='main' LIMIT 1").fetchone()
-            if row and isinstance(row[0], (bytes, bytearray)):
-                for f, w, v in _pb_fields(bytes(row[0])):
-                    if f == 1 and w == 2 and isinstance(v, bytes) and cwd is None:
-                        for wf, ww, wv in _pb_fields(v):
-                            if wf in (1, 2) and ww == 2:
-                                cwd = _uri_to_path(_pb_str(wv))
-                                if cwd:
-                                    break
-                    elif f == 2 and w == 2 and session_started_at is None:
-                        session_started_at = _pb_timestamp(v)
-                    elif f == 5 and w == 2 and parent_session is None:
-                        parent_session = _meta_text(_pb_str(v))
-                    elif f == 7 and w == 2 and cwd is None:
-                        cwd = _uri_to_path(_pb_str(v))
-
-        # Parse gen_metadata: model, effort, usage, response_id, step_indices, subagent/source kv, errors.
-        gm_by_response: dict[str, dict] = {}
-        gm_by_step: dict[int, dict] = {}
-        enum_models: dict[int, tuple[str, str]] = {}
-        gm_list: list[dict] = []
-        session_traj_source: str | None = None
-        session_agent: str | None = None
-        if "gen_metadata" in tables:
-            for gm_idx, blob in con.execute("SELECT idx, data FROM gen_metadata ORDER BY idx"):
-                if not isinstance(blob, (bytes, bytearray)):
-                    continue
-                step_indices: list[int] = []
-                exec_id: str | None = None
-                gen_msgs: list[bytes] = []
-                for f, w, v in _pb_fields(bytes(blob)):
-                    if f == 2 and w == 2 and isinstance(v, bytes):
-                        step_indices.extend(_pb_packed_varints(v))
-                    elif f == 2 and w == 0 and isinstance(v, int):
-                        step_indices.append(v)
-                    elif f == 4 and w == 2:
-                        exec_id = _meta_text(_pb_str(v))
-                    elif f == 1 and w == 2 and isinstance(v, bytes):
-                        gen_msgs.append(v)
-                for msg_pos, msg in enumerate(gen_msgs):
-                    model_enum: int | None = None
-                    raw_model: str | None = None
-                    display_model: str | None = None
-                    usage: dict | None = None
-                    kv: dict[str, str] = {}
-                    errors: list[str] = []
-                    for mf, mw, mv in _pb_fields(msg):
-                        if mf == 3 and mw == 0 and isinstance(mv, int):
-                            model_enum = mv
-                        elif mf == 4 and mw == 2 and isinstance(mv, bytes):
-                            usage = _antigravity_parse_usage_msg(mv)
-                        elif mf == 17 and mw == 2 and isinstance(mv, bytes):
-                            for ef, ew, ev in _pb_fields(mv):
-                                if ef == 3 and ew == 2:
-                                    err_txt = _pb_str(ev)
-                                    if err_txt:
-                                        errors.append(err_txt)
-                        elif mf == 19 and mw == 2:
-                            raw_model = _meta_text(_pb_str(mv))
-                        elif mf == 20 and mw == 2 and isinstance(mv, bytes):
-                            k = v_str = None
-                            for kf, kw, kv_val in _pb_fields(mv):
-                                if kf == 1 and kw == 2:
-                                    k = _pb_str(kv_val)
-                                elif kf == 2 and kw == 2:
-                                    v_str = _pb_str(kv_val)
-                            if k and v_str is not None:
-                                kv[k] = v_str
-                        elif mf == 21 and mw == 2:
-                            display_model = _meta_text(_pb_str(mv))
-                    model, effort = _antigravity_model_and_effort(raw_model, display_model)
-                    if model_enum is not None and model != "unknown":
-                        enum_models[model_enum] = (model, effort)
-                    if kv.get("parent_cascade_id") and not parent_session:
-                        parent_session = _meta_text(kv["parent_cascade_id"])
-                    if kv.get("trajectory_source") and not session_traj_source:
-                        session_traj_source = _meta_text(kv["trajectory_source"])
-                    if kv.get("subagent_type") and not session_agent:
-                        session_agent = _meta_text(kv["subagent_type"])
-                    info = {
-                        "gm_idx": gm_idx,
-                        "msg_pos": msg_pos,
-                        "gm_key": (gm_idx, msg_pos),
-                        "step_indices": step_indices,
-                        "exec_id": exec_id,
-                        "model_enum": model_enum,
-                        "model": model,
-                        "effort": effort,
-                        "usage": usage,
-                        "kv": kv,
-                        "errors": errors,
-                    }
-                    gm_list.append(info)
-                    if usage and usage.get("response_id"):
-                        gm_by_response[usage["response_id"]] = info
-                    for sidx in step_indices:
-                        gm_by_step.setdefault(sidx, info)
-
-        # Parse steps for timestamps, turn boundaries, and step-level ModelUsage (covers step_type 15 & 23).
-        step_rows: list[dict] = []
-        step_ts_map: dict[int, datetime] = {}
-        current_turn: str | None = None
-        if "steps" in tables:
-            for sidx, stype, status, smeta in con.execute("SELECT idx, step_type, status, metadata FROM steps ORDER BY idx"):
-                created_at = completed_at = None
-                step_usage: dict | None = None
-                step_exec_id: str | None = None
-                step_model_enum: int | None = None
-                if isinstance(smeta, (bytes, bytearray)):
-                    for f, w, v in _pb_fields(bytes(smeta)):
-                        if f == 1 and w == 2 and created_at is None:
-                            created_at = _pb_timestamp(v)
-                        elif f in (8, 7, 6) and w == 2 and completed_at is None:
-                            completed_at = _pb_timestamp(v)
-                        elif f == 9 and w == 2 and isinstance(v, bytes):
-                            step_usage = _antigravity_parse_usage_msg(v)
-                        elif f == 11 and w == 0 and isinstance(v, int):
-                            step_model_enum = v
-                        elif f == 12 and w == 2 and step_exec_id is None:
-                            step_exec_id = _meta_text(_pb_str(v))
-                ts = completed_at or created_at
-                if ts is not None:
-                    step_ts_map[sidx] = ts
-                    if session_started_at is None or ts < session_started_at:
-                        session_started_at = ts
-                # USER_INPUT steps: 14 (legacy/CLI) and 101 (App 2.0)
-                if stype in (14, 101):
-                    current_turn = step_exec_id or f"step:{sidx}"
-                step_rows.append({
-                    "idx": sidx,
-                    "step_type": stype,
-                    "status": status,
-                    "ts": ts,
-                    "usage": step_usage,
-                    "exec_id": step_exec_id,
-                    "model_enum": step_model_enum,
-                    "turn_id": current_turn or step_exec_id,
-                })
-
-    # Enrich with conversation_summaries.db / cache metadata
     summary = summaries.get(cascade_id) or summaries.get(default_cid) or {}
-    if not cwd and summary.get("cwd"):
-        cwd = summary["cwd"]
-    if not parent_session and summary.get("parent_session"):
-        parent_session = summary["parent_session"]
+    cwd = cwd or summary.get("cwd")
+    parent_session = parent_session or summary.get("parent_session")
     if parent_session == cascade_id:
         parent_session = None
-    agent = _antigravity_resolve_agent(
-        session_agent=session_agent,
-        summary_agent=summary.get("agent"),
-        parent_session=parent_session,
-        app_dir=app_dir,
-        cids=(cascade_id, default_cid),
+    agent = _antigravity_resolve_agent(session_agent=session_agent, summary_agent=summary.get("agent"), parent_session=parent_session, app_dir=app_dir, cids=(cascade_id, default_cid))
+    origin = _antigravity_origin(trajectory_source=session_traj_source or summary.get("source"), source_int=source_int, app_data_dir=summary.get("app_data_dir"), root=app_dir)
+    meta = dict(
+        project=_project_name(cwd), project_id=cwd or "unknown", cwd=cwd, entrypoint=origin,
+        thread_kind="subagent" if parent_session else "main", agent=agent,
+        parent_session_id=parent_session, session_started_at=session_started_at,
     )
-    origin = _antigravity_origin(
-        trajectory_source=session_traj_source or summary.get("source"),
-        source_int=source_int,
-        app_data_dir=summary.get("app_data_dir"),
-        root=app_dir,
-    )
-    thread_kind = "subagent" if parent_session else "main"
-    project = _project_name(cwd)
-    project_id = cwd or "unknown"
-
     records: list[AttributionRecord] = []
     seen_call_ids: set[str] = set()
     seen_gm_keys: set[tuple[int, int]] = set()
 
     def _emit_usage(usage: dict, ts: datetime, call_id: str, synthetic: bool,
                     model: str, effort: str, turn_id: str | None, kv: dict) -> None:
-        fresh = _nonnegative_int(usage.get("fresh_input"))
-        cache_read = _nonnegative_int(usage.get("cache_read"))
-        output = _nonnegative_int(usage.get("output"))
-        reasoning = _nonnegative_int(usage.get("reasoning"))
-        if fresh + cache_read + output <= 0:
-            return
-        if call_id in seen_call_ids:
+        fresh, cache_read = _nonnegative_int(usage.get("fresh_input")), _nonnegative_int(usage.get("cache_read"))
+        output, reasoning = _nonnegative_int(usage.get("output")), _nonnegative_int(usage.get("reasoning"))
+        if fresh + cache_read + output <= 0 or call_id in seen_call_ids:
             return
         seen_call_ids.add(call_id)
         if not (start <= ts < end):
             return
-        used_claude = str(kv.get("used_claude", "")).lower() == "true"
-        used_non_gemini = str(kv.get("used_non_gemini_model", "")).lower() == "true"
-        provider = _antigravity_provider(model, used_claude=used_claude, used_non_gemini=used_non_gemini)
-        raw_usage = {
-            "input_tokens": fresh,
-            "cache_read_input_tokens": cache_read,
-            "cache_write_input_tokens": 0,
-            "output_tokens": output,
-        }
+        provider = _antigravity_provider(
+            model,
+            used_claude=str(kv.get("used_claude", "")).lower() == "true",
+            used_non_gemini=str(kv.get("used_non_gemini_model", "")).lower() == "true",
+        )
+        raw_usage = {"input_tokens": fresh, "cache_read_input_tokens": cache_read, "cache_write_input_tokens": 0, "output_tokens": output}
         if usage.get("reasoning") is not None:
             raw_usage["reasoning_output_tokens"] = reasoning
         records.append(AttributionRecord(
-            harness="antigravity",
-            provider=provider,
-            timestamp=ts,
-            session_id=cascade_id,
-            call_id=call_id,
-            model=model,
-            effort=effort,
-            project=project,
-            project_id=project_id,
-            cwd=cwd,
-            entrypoint=origin,
-            thread_kind=thread_kind,
-            agent=agent,
-            fresh_input=fresh,
-            cache_read=cache_read,
-            cache_write=0,
-            output=output,
-            reasoning=reasoning,
-            turn_id=turn_id,
+            harness="antigravity", provider=provider, timestamp=ts, session_id=cascade_id,
+            call_id=call_id, model=model, effort=effort, fresh_input=fresh, cache_read=cache_read,
+            cache_write=0, output=output, reasoning=reasoning, turn_id=turn_id,
             turn_confidence="observed" if turn_id else "absent",
-            parent_session_id=parent_session,
-            session_started_at=session_started_at,
-            raw_usage=raw_usage,
-            id_synthetic=synthetic,
+            raw_usage=raw_usage, id_synthetic=synthetic, **meta,
         ))
 
-    # 1. Emit from steps carrying ModelUsage (gives exact timestamp + turn_id; enriched from gen_metadata).
-    for srow in step_rows:
-        usage = srow["usage"]
-        if not usage:
-            continue
-        rid = usage.get("response_id")
-        gm = gm_by_response.get(rid) if rid else None
-        if gm is None:
-            cand = gm_by_step.get(srow["idx"])
-            if cand is not None:
-                cand_rid = (cand.get("usage") or {}).get("response_id")
-                if not rid or not cand_rid or cand_rid == rid:
-                    gm = cand
-        if gm is not None:
-            first_claim = gm["gm_key"] not in seen_gm_keys
-            seen_gm_keys.add(gm["gm_key"])
-            model, effort = gm["model"], gm["effort"]
-            kv = gm["kv"]
-            if gm.get("usage") and (first_claim or (rid and gm["usage"].get("response_id") == rid)):
-                # Merge any missing fields from gen_metadata usage only for the first step claiming this entry
-                for k in ("fresh_input", "cache_read", "output", "reasoning", "response_id"):
-                    if usage.get(k) is None and gm["usage"].get(k) is not None:
-                        usage[k] = gm["usage"][k]
-                rid = usage.get("response_id")
-        else:
-            en = usage.get("model_enum") or srow.get("model_enum")
-            model, effort = enum_models.get(en, ("unknown", "unknown"))
-            kv = {}
-        if model == "unknown" and srow["step_type"] == 23:
-            model = "antigravity-checkpoint"
-        ts = srow["ts"]
-        if ts is None:
-            diagnostics["unparsed_usage_lines"] += 1
-            continue
-        call_id = rid or f"{cascade_id}:step:{srow['idx']}"
-        _emit_usage(usage, ts, call_id, False, model, effort, srow["turn_id"], kv)
-
-    # 2. Emit any gen_metadata entries not linked to a step (e.g. usage recorded only in gen_metadata, or 429 limit errors).
+    _ag_emit_step_rows(step_rows, gm_by_response, gm_by_step, enum_models, seen_gm_keys, cascade_id, diagnostics, _emit_usage)
+    max_step_ts = max(step_ts_map.values()) if step_ts_map else session_started_at
     for gm in gm_list:
-        ts = None
-        for sidx in gm["step_indices"]:
-            if sidx in step_ts_map:
-                ts = step_ts_map[sidx]
-                break
-        if ts is None:
-            last_idx = gm["kv"].get("last_step_index")
-            if last_idx is not None:
-                try:
-                    li = int(last_idx)
-                    if li in step_ts_map:
-                        ts = step_ts_map[li]
-                    else:
-                        earlier = [step_ts_map[k] for k in step_ts_map if k <= li]
-                        if earlier:
-                            ts = max(earlier)
-                except (ValueError, TypeError):
-                    pass
+        ts = _ag_resolve_gm_timestamp(gm, step_ts_map)
         usage_ts = ts if ts is not None else session_started_at
-        err_ts = ts if ts is not None else (max(step_ts_map.values()) if step_ts_map else session_started_at)
         if gm["gm_key"] not in seen_gm_keys and gm["usage"] and usage_ts is not None:
-            usage = gm["usage"]
-            rid = usage.get("response_id")
             suffix = str(gm["gm_idx"]) if gm["msg_pos"] == 0 else f"{gm['gm_idx']}:{gm['msg_pos']}"
-            call_id = rid or f"{cascade_id}:gm:{suffix}"
-            _emit_usage(usage, usage_ts, call_id, False, gm["model"], gm["effort"], gm["exec_id"], gm["kv"])
-        # Check for quota-exhausted (429) rejections without usage.
-        if gm["errors"] and err_ts is not None and start <= err_ts < end:
-            quota = None
-            for err_txt in gm["errors"]:
-                quota = _antigravity_limit_quota(err_txt, event_ts=err_ts)
-                if quota is not None:
-                    break
-            if quota is not None:
-                suffix = str(gm["gm_idx"]) if gm["msg_pos"] == 0 else f"{gm['gm_idx']}:{gm['msg_pos']}"
-                lim_id = f"{cascade_id}:limit:gm:{suffix}"
-                if lim_id not in seen_call_ids:
-                    seen_call_ids.add(lim_id)
-                    kv = gm["kv"]
-                    used_claude = str(kv.get("used_claude", "")).lower() == "true"
-                    used_non_gemini = str(kv.get("used_non_gemini_model", "")).lower() == "true"
-                    records.append(AttributionRecord(
-                        harness="antigravity",
-                        provider=_antigravity_provider(gm["model"], used_claude=used_claude, used_non_gemini=used_non_gemini),
-                        timestamp=err_ts,
-                        session_id=cascade_id,
-                        call_id=lim_id,
-                        model=gm["model"],
-                        effort=gm["effort"],
-                        project=project,
-                        project_id=project_id,
-                        cwd=cwd,
-                        entrypoint=origin,
-                        thread_kind=thread_kind,
-                        agent=agent,
-                        fresh_input=0,
-                        cache_read=0,
-                        cache_write=0,
-                        output=0,
-                        reasoning=0,
-                        turn_id=gm["exec_id"],
-                        turn_confidence="observed" if gm["exec_id"] else "absent",
-                        parent_session_id=parent_session,
-                        session_started_at=session_started_at,
-                        raw_usage={},
-                        id_synthetic=False,
-                        quota=quota,
-                    ))
-
+            _emit_usage(gm["usage"], usage_ts, gm["usage"].get("response_id") or f"{cascade_id}:gm:{suffix}", False, gm["model"], gm["effort"], gm["exec_id"], gm["kv"])
+        _ag_emit_gm_limit(gm, ts if ts is not None else max_step_ts, start, end, cascade_id, seen_call_ids, records, meta)
     return records
+
+
+def _ag_transcript_limit_record(
+    row: dict,
+    ts: datetime | None,
+    start: datetime,
+    end: datetime,
+    cid: str,
+    step_index,
+    seen_ids: set[str],
+    ctx: dict,
+) -> AttributionRecord | None:
+    err_txt = str(row.get("error") or row.get("content") or "")
+    quota = _antigravity_limit_quota(err_txt, event_ts=ts)
+    if quota is None or ts is None or not (start <= ts < end):
+        return None
+    lim_id = f"{cid}:limit:step:{step_index}" if step_index is not None else f"{cid}:limit:{_stable_hash({'ts': ts.isoformat(), 'err': err_txt[:80]})}"
+    if lim_id in seen_ids:
+        return None
+    seen_ids.add(lim_id)
+    model, effort = _antigravity_model_and_effort(row.get("model"))
+    return AttributionRecord(
+        harness="antigravity", provider=_antigravity_provider(model), timestamp=ts,
+        session_id=cid, call_id=lim_id, model=model, effort=effort,
+        project=_project_name(ctx["cwd"]), project_id=ctx["cwd"] or "unknown", cwd=ctx["cwd"],
+        entrypoint=ctx["origin"], thread_kind=ctx["thread_kind"], agent=ctx["agent"],
+        fresh_input=0, cache_read=0, cache_write=0, output=0, reasoning=0,
+        turn_id=ctx["current_turn"], turn_confidence="observed" if ctx["current_turn"] else "absent",
+        parent_session_id=ctx["parent_session"], session_started_at=ctx["session_started_at"],
+        raw_usage={}, id_synthetic=False, quota=quota,
+    )
+
+
+def _ag_transcript_tokens(row: dict, diagnostics: dict) -> tuple[int, int, int, int, int, int | None] | None:
+    fresh = _numeric_token(row.get("input_tokens"))
+    cache_read = _numeric_token(row.get("cache_read_tokens"))
+    cache_write = _numeric_token(row.get("cache_write_tokens"))
+    output = _numeric_token(row.get("output_tokens"))
+    reasoning = _numeric_token(row.get("reasoning_tokens"))
+    if fresh is None and cache_read is None and output is None:
+        diagnostics["unparsed_usage_lines"] += 1
+        return None
+    fi, cr, cw, out, reas = int(fresh or 0), int(cache_read or 0), int(cache_write or 0), int(output or 0), int(reasoning or 0)
+    return (fi, cr, cw, out, reas, reasoning) if (fi + cr + cw + out > 0) else None
+
+
+def _ag_transcript_planner_record(
+    row: dict,
+    ts: datetime | None,
+    start: datetime,
+    end: datetime,
+    cid: str,
+    step_index,
+    seen_ids: set[str],
+    diagnostics: dict,
+    ctx: dict,
+) -> AttributionRecord | None:
+    if not any(k in row for k in ("input_tokens", "cache_read_tokens", "output_tokens", "cache_write_tokens")):
+        return None
+    if ts is None:
+        diagnostics["unparsed_usage_lines"] += 1
+        return None
+    parsed = _ag_transcript_tokens(row, diagnostics)
+    if parsed is None:
+        return None
+    fi, cr, cw, out, reas, reasoning = parsed
+    raw_id = _meta_text(row.get("response_id") or row.get("request_id"))
+    if raw_id:
+        call_id, synthetic = raw_id, False
+    elif step_index is not None:
+        call_id, synthetic = f"{cid}:step:{step_index}", False
+    else:
+        call_id, synthetic = "synthetic:" + _stable_hash({"session": cid, "ts": ts.isoformat(), "in": fi, "cr": cr, "out": out}), True
+    if call_id in seen_ids:
+        return None
+    seen_ids.add(call_id)
+    if not (start <= ts < end):
+        return None
+    model, effort = _antigravity_model_and_effort(row.get("model"), row.get("display_model"))
+    raw_usage = {"input_tokens": fi, "cache_read_input_tokens": cr, "cache_write_input_tokens": cw, "output_tokens": out}
+    if reasoning is not None:
+        raw_usage["reasoning_output_tokens"] = reas
+    return AttributionRecord(
+        harness="antigravity", provider=_antigravity_provider(model), timestamp=ts,
+        session_id=cid, call_id=call_id, model=model, effort=effort,
+        project=_project_name(ctx["cwd"]), project_id=ctx["cwd"] or "unknown", cwd=ctx["cwd"],
+        entrypoint=ctx["origin"], thread_kind=ctx["thread_kind"], agent=ctx["agent"],
+        fresh_input=fi, cache_read=cr, cache_write=cw, output=out, reasoning=reas,
+        turn_id=ctx["current_turn"], turn_confidence="observed" if ctx["current_turn"] else "absent",
+        parent_session_id=ctx["parent_session"], session_started_at=ctx["session_started_at"],
+        raw_usage=raw_usage, id_synthetic=synthetic,
+    )
+
+
+def _ag_transcript_detect_role(row: dict, app_dir: Path | None, summary_agent, ctx: dict) -> None:
+    row_type = row.get("type")
+    if (row_type not in ("SYSTEM_MESSAGE", "USER_INPUT") and row.get("source") != "SYSTEM") or ctx["detected_role"] is not None or ctx["role_rows_checked"] >= 6:
+        return
+    ctx["role_rows_checked"] += 1
+    body = _antigravity_row_text(row.get("content")) or _antigravity_row_text(row.get("message")) or _antigravity_row_text(row.get("text"))
+    if found_role := _antigravity_extract_role_from_text(body):
+        ctx["detected_role"] = found_role
+        if ctx["parent_session"]:
+            ctx["agent"] = _antigravity_resolve_agent(
+                session_agent=None, summary_agent=summary_agent, parent_session=ctx["parent_session"],
+                app_dir=app_dir, cids=(), transcript_role=found_role,
+            )
+
+
+def _ag_transcript_update_meta(row: dict, cid: str, app_dir: Path | None, summary_agent, ctx: dict) -> None:
+    row_origin = _meta_text(row.get("origin"))
+    if row_origin:
+        ctx["origin"] = _antigravity_origin(trajectory_source=row_origin, root=app_dir)
+    row_cwd = _uri_to_path(row.get("cwd"))
+    if row_cwd and not ctx["cwd"]:
+        ctx["cwd"] = row_cwd
+    row_parent = _meta_text(row.get("parent_conversation_id") or row.get("parent_session_id"))
+    if row_parent and row_parent != cid and not ctx["parent_session"]:
+        ctx["parent_session"] = row_parent
+        ctx["thread_kind"] = "subagent"
+        ctx["agent"] = _antigravity_resolve_agent(
+            session_agent=None, summary_agent=summary_agent, parent_session=row_parent,
+            app_dir=app_dir, cids=(), transcript_role=ctx["detected_role"],
+        )
+    _ag_transcript_detect_role(row, app_dir, summary_agent, ctx)
+
+
+def _ag_transcript_init_ctx(path: Path, summaries: dict[str, dict]) -> tuple[Path, str, object, dict]:
+    app_dir = _antigravity_app_dir(path)
+    if path.parent.name == "logs" and path.parent.parent.name == ".system_generated":
+        cid = _meta_text(path.parent.parent.parent.name, default=path.stem)
+    else:
+        cid = _meta_text(path.parent.name, default=path.stem)
+    summary = summaries.get(cid) or {}
+    parent_session = summary.get("parent_session")
+    if parent_session == cid:
+        parent_session = None
+    summary_agent = summary.get("agent")
+    ctx = {
+        "cwd": summary.get("cwd"),
+        "parent_session": parent_session,
+        "detected_role": None,
+        "role_rows_checked": 0,
+        "agent": _antigravity_resolve_agent(session_agent=None, summary_agent=summary_agent, parent_session=parent_session, app_dir=app_dir, cids=()),
+        "origin": _antigravity_origin(trajectory_source=summary.get("source"), app_data_dir=summary.get("app_data_dir"), root=app_dir),
+        "thread_kind": "subagent" if parent_session else "main",
+        "current_turn": None,
+        "session_started_at": None,
+    }
+    return app_dir, cid, summary_agent, ctx
 
 
 def _antigravity_from_transcript(
@@ -3041,192 +3067,27 @@ def _antigravity_from_transcript(
     strict: bool = False,
 ) -> list[AttributionRecord]:
     """Read one Antigravity ``brain/<cid>/.system_generated/logs/transcript.jsonl`` file."""
-    app_dir = _antigravity_app_dir(path)
-    if path.parent.name == "logs" and path.parent.parent.name == ".system_generated":
-        cid = _meta_text(path.parent.parent.parent.name, default=path.stem)
-    else:
-        cid = _meta_text(path.parent.name, default=path.stem)
-    summary = summaries.get(cid) or {}
-    cwd = summary.get("cwd")
-    parent_session = summary.get("parent_session")
-    if parent_session == cid:
-        parent_session = None
-    summary_agent = summary.get("agent")
-    detected_role: str | None = None
-    role_rows_checked = 0
-    agent = _antigravity_resolve_agent(
-        session_agent=None,
-        summary_agent=summary_agent,
-        parent_session=parent_session,
-        app_dir=app_dir,
-        cids=(),
-    )
-    origin = _antigravity_origin(
-        trajectory_source=summary.get("source"),
-        app_data_dir=summary.get("app_data_dir"),
-        root=app_dir,
-    )
-    thread_kind = "subagent" if parent_session else "main"
-
+    app_dir, cid, summary_agent, ctx = _ag_transcript_init_ctx(path, summaries)
     records: list[AttributionRecord] = []
-    current_turn: str | None = None
-    session_started_at: datetime | None = None
     seen_ids: set[str] = set()
     for _, row in _read_json_lines(path, strict=strict):
         if not isinstance(row, dict):
             continue
         ts = parse_iso_timestamp(row.get("created_at") or row.get("timestamp"))
-        if ts is not None and (session_started_at is None or ts < session_started_at):
-            session_started_at = ts
-        # Optional metadata carried by digested/web transcripts
-        row_origin = _meta_text(row.get("origin"))
-        if row_origin:
-            origin = _antigravity_origin(trajectory_source=row_origin, root=app_dir)
-        row_cwd = _uri_to_path(row.get("cwd"))
-        if row_cwd and not cwd:
-            cwd = row_cwd
-        row_parent = _meta_text(row.get("parent_conversation_id") or row.get("parent_session_id"))
-        if row_parent and row_parent != cid and not parent_session:
-            parent_session = row_parent
-            thread_kind = "subagent"
-            agent = _antigravity_resolve_agent(
-                session_agent=None,
-                summary_agent=summary_agent,
-                parent_session=parent_session,
-                app_dir=app_dir,
-                cids=(),
-                transcript_role=detected_role,
-            )
-        row_type = row.get("type")
-        if (row_type in ("SYSTEM_MESSAGE", "USER_INPUT") or row.get("source") == "SYSTEM") and detected_role is None and role_rows_checked < 6:
-            role_rows_checked += 1
-            body = (
-                _antigravity_row_text(row.get("content"))
-                or _antigravity_row_text(row.get("message"))
-                or _antigravity_row_text(row.get("text"))
-            )
-            if found_role := _antigravity_extract_role_from_text(body):
-                detected_role = found_role
-                if parent_session:
-                    agent = _antigravity_resolve_agent(
-                        session_agent=None,
-                        summary_agent=summary_agent,
-                        parent_session=parent_session,
-                        app_dir=app_dir,
-                        cids=(),
-                        transcript_role=detected_role,
-                    )
-        step_index = row.get("step_index")
+        if ts is not None and (ctx["session_started_at"] is None or ts < ctx["session_started_at"]):
+            ctx["session_started_at"] = ts
+        _ag_transcript_update_meta(row, cid, app_dir, summary_agent, ctx)
+        row_type, step_index = row.get("type"), row.get("step_index")
         if row_type == "USER_INPUT" and row.get("source") in ("USER_EXPLICIT", "USER", None):
-            current_turn = _meta_text(row.get("turn_id")) or (f"step:{step_index}" if step_index is not None else None)
-            continue
-        if row_type == "ERROR_MESSAGE":
-            err_txt = str(row.get("error") or row.get("content") or "")
-            quota = _antigravity_limit_quota(err_txt, event_ts=ts)
-            if quota is not None and ts is not None and start <= ts < end:
-                lim_id = f"{cid}:limit:step:{step_index}" if step_index is not None else f"{cid}:limit:{_stable_hash({'ts': ts.isoformat(), 'err': err_txt[:80]})}"
-                if lim_id not in seen_ids:
-                    seen_ids.add(lim_id)
-                    model, effort = _antigravity_model_and_effort(row.get("model"))
-                    records.append(AttributionRecord(
-                        harness="antigravity",
-                        provider=_antigravity_provider(model),
-                        timestamp=ts,
-                        session_id=cid,
-                        call_id=lim_id,
-                        model=model,
-                        effort=effort,
-                        project=_project_name(cwd),
-                        project_id=cwd or "unknown",
-                        cwd=cwd,
-                        entrypoint=origin,
-                        thread_kind=thread_kind,
-                        agent=agent,
-                        fresh_input=0,
-                        cache_read=0,
-                        cache_write=0,
-                        output=0,
-                        reasoning=0,
-                        turn_id=current_turn,
-                        turn_confidence="observed" if current_turn else "absent",
-                        parent_session_id=parent_session,
-                        session_started_at=session_started_at,
-                        raw_usage={},
-                        id_synthetic=False,
-                        quota=quota,
-                    ))
-            continue
-        if row_type != "PLANNER_RESPONSE":
-            continue
-        has_usage = any(k in row for k in ("input_tokens", "cache_read_tokens", "output_tokens", "cache_write_tokens"))
-        if not has_usage:
-            continue
-        if ts is None:
-            diagnostics["unparsed_usage_lines"] += 1
-            continue
-        fresh = _numeric_token(row.get("input_tokens"))
-        cache_read = _numeric_token(row.get("cache_read_tokens"))
-        cache_write = _numeric_token(row.get("cache_write_tokens"))
-        output = _numeric_token(row.get("output_tokens"))
-        reasoning = _numeric_token(row.get("reasoning_tokens"))
-        if fresh is None and cache_read is None and output is None:
-            diagnostics["unparsed_usage_lines"] += 1
-            continue
-        fi = int(fresh or 0)
-        cr = int(cache_read or 0)
-        cw = int(cache_write or 0)
-        out = int(output or 0)
-        reas = int(reasoning or 0)
-        if fi + cr + cw + out <= 0:
-            continue
-        raw_id = _meta_text(row.get("response_id") or row.get("request_id"))
-        if raw_id:
-            call_id, synthetic = raw_id, False
-        elif step_index is not None:
-            call_id, synthetic = f"{cid}:step:{step_index}", False
-        else:
-            call_id = "synthetic:" + _stable_hash({"session": cid, "ts": ts.isoformat(), "in": fi, "cr": cr, "out": out})
-            synthetic = True
-        if call_id in seen_ids:
-            continue
-        seen_ids.add(call_id)
-        if not (start <= ts < end):
-            continue
-        model, effort = _antigravity_model_and_effort(row.get("model"), row.get("display_model"))
-        raw_usage = {
-            "input_tokens": fi,
-            "cache_read_input_tokens": cr,
-            "cache_write_input_tokens": cw,
-            "output_tokens": out,
-        }
-        if reasoning is not None:
-            raw_usage["reasoning_output_tokens"] = reas
-        records.append(AttributionRecord(
-            harness="antigravity",
-            provider=_antigravity_provider(model),
-            timestamp=ts,
-            session_id=cid,
-            call_id=call_id,
-            model=model,
-            effort=effort,
-            project=_project_name(cwd),
-            project_id=cwd or "unknown",
-            cwd=cwd,
-            entrypoint=origin,
-            thread_kind=thread_kind,
-            agent=agent,
-            fresh_input=fi,
-            cache_read=cr,
-            cache_write=cw,
-            output=out,
-            reasoning=reas,
-            turn_id=current_turn,
-            turn_confidence="observed" if current_turn else "absent",
-            parent_session_id=parent_session,
-            session_started_at=session_started_at,
-            raw_usage=raw_usage,
-            id_synthetic=synthetic,
-        ))
+            ctx["current_turn"] = _meta_text(row.get("turn_id")) or (f"step:{step_index}" if step_index is not None else None)
+        elif row_type == "ERROR_MESSAGE":
+            rec = _ag_transcript_limit_record(row, ts, start, end, cid, step_index, seen_ids, ctx)
+            if rec is not None:
+                records.append(rec)
+        elif row_type == "PLANNER_RESPONSE":
+            rec = _ag_transcript_planner_record(row, ts, start, end, cid, step_index, seen_ids, diagnostics, ctx)
+            if rec is not None:
+                records.append(rec)
     return records
 
 
@@ -3262,6 +3123,7 @@ def collect_antigravity(
         elif path.name == "transcript.jsonl":
             records.extend(_antigravity_from_transcript(path, start, end, summaries, diagnostics, strict=strict))
     return sorted(records, key=lambda item: (item.timestamp, item.session_id, item.call_id))
+
 
 
 # --- Standalone Gemini CLI collector (TOKEN-284) ------------------------------------------------------------------------
@@ -3456,6 +3318,7 @@ def collect_gemini(
     return sorted(records, key=lambda item: (item.timestamp, item.session_id, item.call_id))
 
 
+
 # --- Codex Cloud text-free digest schema & importer (TOKEN-267) ---------------------------------------------------------
 
 _CODEX_CLOUD_COUNTERS = (
@@ -3592,3 +3455,24 @@ def collect_codex_cloud_digest(
             id_synthetic=not bool(digest.get("request_id") or digest.get("response_id")),
         ))
     return sorted(records, key=lambda item: (item.timestamp, item.session_id, item.call_id))
+
+
+
+# Shared parser utilities exported for sibling modules (prompt_text, turn_context).
+CODEX_TURN_END = _CODEX_TURN_END
+antigravity_app_dir = _antigravity_app_dir
+antigravity_root_metadata = _antigravity_root_metadata
+codex_event_turn_id = _codex_event_turn_id
+codex_user_event_identity = _codex_user_event_identity
+explicit_turn_id = _explicit_turn_id
+first_text = _first_text
+is_genuine_user_row = _is_genuine_user_row
+mapping = _mapping
+meta_text = _meta_text
+open_sqlite_readonly = _open_sqlite_readonly
+pb_fields = _pb_fields
+pb_packed_varints = _pb_packed_varints
+pb_str = _pb_str
+pb_timestamp = _pb_timestamp
+read_text_lines = _read_text_lines
+uri_to_path = _uri_to_path

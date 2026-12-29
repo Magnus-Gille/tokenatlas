@@ -167,15 +167,8 @@ def _redact_text(text: str) -> str:
     return text
 
 
-def _harness_environment() -> dict[str, str]:
-    # why.harness_root only accepts absolute values.  Match that rule for path
-    # vars so a scheduled run cannot silently resolve a relative path against an
-    # arbitrary cwd.  Cloud URLs and tokens follow cloud_sync.endpoint() rules.
-    result = {"PATH": _path_value()}
-    for name in PATH_VARS:
-        value = os.environ.get(name)
-        if value and Path(value).is_absolute() and all(c not in value for c in "\x00\r\n"):
-            result[name] = value
+def _cloud_env_vars() -> dict[str, str]:
+    out: dict[str, str] = {}
     for name in _CLOUD_URL_VARS:
         raw = os.environ.get(name)
         if not raw or not raw.strip():
@@ -185,19 +178,27 @@ def _harness_environment() -> dict[str, str]:
             continue
         value = raw.strip()
         if _valid_cloud_url(value):
-            result[name] = value
+            out[name] = value
         else:
             print(f"warning: ignoring invalid {name} (must be https:// or loopback http:// with no whitespace)", file=sys.stderr)
     raw_token = os.environ.get("TOKENATLAS_CLOUD_READ_TOKEN")
     if raw_token and raw_token.strip():
         if any(c in raw_token for c in "\x00\r\n"):
             print("warning: ignoring invalid TOKENATLAS_CLOUD_READ_TOKEN (contains control character)", file=sys.stderr)
+        elif _CLOUD_TOKEN_RE.fullmatch(raw_token.strip()):
+            out["TOKENATLAS_CLOUD_READ_TOKEN"] = raw_token.strip()
         else:
-            token = raw_token.strip()
-            if _CLOUD_TOKEN_RE.fullmatch(token):
-                result["TOKENATLAS_CLOUD_READ_TOKEN"] = token
-            else:
-                print("warning: ignoring invalid TOKENATLAS_CLOUD_READ_TOKEN (must be printable ASCII without spaces)", file=sys.stderr)
+            print("warning: ignoring invalid TOKENATLAS_CLOUD_READ_TOKEN (must be printable ASCII without spaces)", file=sys.stderr)
+    return out
+
+
+def _harness_environment() -> dict[str, str]:
+    result = {"PATH": _path_value()}
+    for name in PATH_VARS:
+        value = os.environ.get(name)
+        if value and Path(value).is_absolute() and all(c not in value for c in "\x00\r\n"):
+            result[name] = value
+    result.update(_cloud_env_vars())
     return result
 
 
@@ -862,20 +863,8 @@ def _remove_cron(result, dry_run, cron):
     return result
 
 
-def run(args) -> int:
-    """CLI entry point; prints one JSON receipt and returns a process status."""
-    interval = parse_every(args.every)
-    remotes = _remote_pairs(args.remote)
-    platform = _platform()
-    if args.status:
-        print(json.dumps(dict(status(platform),schema='tokenatlas.schedule/1'), indent=2, sort_keys=True))
-        return 0
-    if args.remove:
-        print(json.dumps(dict(_remove(platform, args.dry_run),schema='tokenatlas.schedule/1'), indent=2, sort_keys=True))
-        return 0
-    backend = _backend(platform, args.dry_run)
-    db = _resolved_db(getattr(args, "db", None))
-    warnings = []
+def _preflight_schedule_warnings(platform: str, backend: str, db: Path) -> list[str]:
+    warnings: list[str] = []
     if platform == "linux" and backend == "cron":
         service, timer, _ = _systemd_paths()
         if any(_owned(path) for path in (service, timer)):
@@ -889,10 +878,9 @@ def run(args) -> int:
             raise ScheduleError("a managed cron schedule exists; run schedule --remove before changing backend")
         if _cron_handwritten(cron):
             warnings.append("Another TokenAtlas collect cron schedule may also be installed; review it to avoid duplicate runs.")
-    cloud_dir = db.parent / "cloud"
     url_set = any(os.environ.get(name, "").strip() for name in _CLOUD_URL_VARS)
     tok_set = bool(os.environ.get("TOKENATLAS_CLOUD_READ_TOKEN", "").strip())
-    if cloud_dir.is_dir() and not (url_set and tok_set):
+    if (db.parent / "cloud").is_dir() and not (url_set and tok_set):
         hint = (
             "cloud sync state exists, but TOKENATLAS_CLOUD_PULL_URL/TOKENATLAS_CLOUD_URL "
             "and TOKENATLAS_CLOUD_READ_TOKEN are not set; scheduled sync-cloud will be skipped "
@@ -900,6 +888,23 @@ def run(args) -> int:
         )
         warnings.append(hint)
         print(f"warning: {hint}", file=sys.stderr)
+    return warnings
+
+
+def run(args) -> int:
+    """CLI entry point; prints one JSON receipt and returns a process status."""
+    interval = parse_every(args.every)
+    remotes = _remote_pairs(args.remote)
+    platform = _platform()
+    if args.status:
+        print(json.dumps(dict(status(platform),schema='tokenatlas.schedule/1'), indent=2, sort_keys=True))
+        return 0
+    if args.remove:
+        print(json.dumps(dict(_remove(platform, args.dry_run),schema='tokenatlas.schedule/1'), indent=2, sort_keys=True))
+        return 0
+    backend = _backend(platform, args.dry_run)
+    db = _resolved_db(getattr(args, "db", None))
+    warnings = _preflight_schedule_warnings(platform, backend, db)
     result = _install(interval, remotes, backend, platform, args.dry_run, db)
     result['warnings'] = [*result.get('warnings', []), *warnings]
     print(json.dumps(dict(result,schema='tokenatlas.schedule/1'), indent=2, sort_keys=True))

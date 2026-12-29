@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from datetime import datetime, timezone
+from typing import Any
 
 from tokenatlas import harnesses, insights, prompts, plan_metadata
 
@@ -34,21 +35,21 @@ _LABELS = {
 }
 
 
-def _plan(value):
+def _plan(value: object) -> str | None:
     """Return a canonical plan string, or ``None`` when no plan is known."""
     return plan_metadata.canonical(value)
 
 
-def canonical_plan(value):
+def canonical_plan(value: object) -> str | None:
     """The canonical plan string (what `apply_profile` stores), or None."""
     return _plan(value)
 
 
-def _own_plan(record):
+def _own_plan(record: dict[str, Any]) -> str | None:
     return plan_metadata.own_plan(record)
 
 
-def _utc(value):
+def _utc(value: str) -> datetime:
     """Parse an aware timestamp as UTC; malformed and naive values are unknown."""
     if not isinstance(value, str):
         return None
@@ -64,7 +65,30 @@ def _utc(value):
         return None
 
 
-def annotate(records):
+def _nearest_codex_plan(indexed_snapshots: dict[Any, Any], record: dict[str, Any]) -> str | None:
+    if record.get("harness") != "codex" or not record.get("session"):
+        return None
+    stamp = _utc(record.get("ts"))
+    indexed = indexed_snapshots.get((record.get("harness"), record.get("session"))) if stamp is not None else None
+    if not indexed:
+        return None
+    times, found = indexed
+    position = bisect_left(times, stamp)
+    candidates = []
+    if position:
+        snapshot_stamp, (snapshot_index, snapshot_plan) = times[position - 1], found[position - 1]
+        candidates.append((snapshot_stamp, snapshot_index, snapshot_plan))
+    if position < len(times):
+        snapshot_stamp, (snapshot_index, snapshot_plan) = times[position], found[position]
+        candidates.append((snapshot_stamp, snapshot_index, snapshot_plan))
+    _, _, plan = min(
+        candidates,
+        key=lambda candidate: (abs((candidate[0] - stamp).total_seconds()), candidate[0] > stamp, candidate[0], candidate[1]),
+    )
+    return plan
+
+
+def annotate(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Return shallow copies of *records* with a canonical ``plan`` field.
 
     A direct quota ``plan_type`` always wins.  Missing Codex plans inherit the
@@ -74,56 +98,25 @@ def annotate(records):
     """
     rows = list(records)
     direct = [_own_plan(record) for record in rows]
-    snapshots = {}
+    snapshots: dict[Any, dict[Any, Any]] = {}
     for index, (record, plan) in enumerate(zip(rows, direct)):
         harness, session = record.get("harness"), record.get("session")
         if plan is None or harness != "codex" or not session:
             continue
         stamp = _utc(record.get("ts"))
-        if stamp is None:
-            continue
-        snapshots.setdefault((harness, session), {}).setdefault(stamp, (index, plan))
-    # Keep one deterministic snapshot per timestamp, then use the two
-    # neighboring timestamps for each lookup instead of scanning a session.
+        if stamp is not None:
+            snapshots.setdefault((harness, session), {}).setdefault(stamp, (index, plan))
     indexed_snapshots = {
         key: (times := sorted(by_time), [by_time[stamp] for stamp in times])
         for key, by_time in snapshots.items()
     }
-
-    output = []
-    for index, (record, own) in enumerate(zip(rows, direct)):
-        plan = own
-        if plan is None and record.get("harness") == "codex" and record.get("session"):
-            stamp = _utc(record.get("ts"))
-            indexed = indexed_snapshots.get((record.get("harness"), record.get("session"))) if stamp is not None else None
-            if indexed:
-                times, found = indexed
-                position = bisect_left(times, stamp)
-                candidates = []
-                if position:
-                    snapshot_stamp, (snapshot_index, snapshot_plan) = times[position - 1], found[position - 1]
-                    candidates.append((snapshot_stamp, snapshot_index, snapshot_plan))
-                if position < len(times):
-                    snapshot_stamp, (snapshot_index, snapshot_plan) = times[position], found[position]
-                    candidates.append((snapshot_stamp, snapshot_index, snapshot_plan))
-                # Earlier wins an equal-distance tie; original position makes
-                # duplicate snapshots at one timestamp deterministic.
-                stamp, _snapshot_index, plan = min(
-                    candidates,
-                    key=lambda candidate: (
-                        abs((candidate[0] - stamp).total_seconds()),
-                        candidate[0] > stamp,
-                        candidate[0],
-                        candidate[1],
-                    ),
-                )
-        copied = dict(record)
-        copied["plan"] = plan or UNKNOWN
-        output.append(copied)
-    return output
+    return [
+        {**record, "plan": (own if own is not None else _nearest_codex_plan(indexed_snapshots, record)) or UNKNOWN}
+        for record, own in zip(rows, direct)
+    ]
 
 
-def apply_profile(records, profile):
+def apply_profile(records: list[dict[str, Any]], profile: dict[str, Any] | None) -> list[dict[str, Any]]:
     """Stamp ``plan_source`` on annotated *records* (copies from `annotate`) and fill a missing plan from the owner's configured plan.
 
     observed: the row has its own or an inherited provider plan; manual: `plan set` supplied it; n/a: the harness has no plan concept; none: neither (stays unknown).
@@ -142,7 +135,7 @@ def apply_profile(records, profile):
     return records
 
 
-def plan_source_of(rows):
+def plan_source_of(rows: list[dict[str, Any]]) -> str:
     """One source for a group of rows, 'mixed', or None when no row carries the key (the plan was never resolved: not 'none')."""
     found = {r["plan_source"] for r in rows if r.get("plan_source")}
     if not found:
@@ -152,7 +145,7 @@ def plan_source_of(rows):
     return next(iter(found)) if len(found) == 1 else "mixed"
 
 
-def label(plan):
+def label(plan: str | None) -> str:
     """Return a public display label while preserving unknown custom names."""
     if not isinstance(plan, str) or not plan.strip():
         return "Unknown"
@@ -160,7 +153,7 @@ def label(plan):
     return _LABELS.get(canonical, plan.strip())
 
 
-def annotate_with_events(records, events=()):
+def annotate_with_events(records: list[dict[str, Any]], events: Any = ()) -> list[dict[str, Any]]:
     """Resolve requests and zero-token quota events against one dated universe.
 
     The same exact Codex harness/session inference applies to both. Events
@@ -179,7 +172,7 @@ def annotate_with_events(records, events=()):
     return annotated[:len(requests)], annotated[len(requests):]
 
 
-def plan_facts(records, table, assigned=None, no_plan_bucket=False):
+def plan_facts(records: list[dict[str, Any]], table: dict[str, Any], assigned: Any = None, no_plan_bucket: bool = False) -> dict[str, Any]:
     """Partition observations by plan and sum complete USD list-price costs.
 
     ``priced`` and ``unpriced`` count requests.  ``turns`` counts distinct

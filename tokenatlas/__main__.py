@@ -191,12 +191,10 @@ def context_lines(ctx,text=None):
     """Up to four indented lines of a stored turn context, unknown parts omitted: title (else the initiating input, else the stored
     preview), place, counts and outcomes, final message."""
     inputs,act,out=ctx.get('inputs') or {},ctx.get('activity') or {},ctx.get('outcomes') or {}
-    lines=[ctx.get('title') or inputs.get('first') or text]
     repo=(ctx.get('repository') or '').rstrip('/').replace(':','/').rsplit('/',1)[-1].removesuffix('.git')
-    place='/'.join(x for x in (repo,ctx.get('branch')) if x)
+    place='/'.join(filter(None,(repo,ctx.get('branch'))))
     cwd=Path(ctx['cwd']).name if ctx.get('cwd') else ''
-    lines.append(' · '.join(x for x in (place,cwd) if x))
-    lines.append(' · '.join(_context_activity_parts(inputs,act,out)))
+    lines=[ctx.get('title') or inputs.get('first') or text,' · '.join(filter(None,(place,cwd))),' · '.join(_context_activity_parts(inputs,act,out))]
     final=ctx.get('final')
     if final:lines.append('final: '+(final if len(final)<=120 else final[:119].rstrip()+'…'))
     return ['    '+x for x in lines if x]
@@ -1848,3 +1846,6 @@ def _main(argv=None):
 
 
 if __name__=='__main__':raise SystemExit(main())
+
+
+sync_cloud = _sync_cloud

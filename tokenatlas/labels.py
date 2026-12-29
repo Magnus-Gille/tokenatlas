@@ -27,12 +27,12 @@ LEGACY = {'measured': 'logged', 'observed': 'logged', 'exact': 'logged', 'comput
 _WORST = ('unknown', 'lower_bound', 'estimate', 'derived', 'logged')  # when several apply, the first of these wins
 
 
-def worst(*labels):
+def worst(*labels: str | None) -> str:
     """The least certain of the given labels (unknown > lower_bound > estimate > derived > logged)."""
     return min(labels, key=_WORST.index)
 
 
-def legacy(value):
+def legacy(value: object) -> str | None:
     return LEGACY[value]
 
 
@@ -69,7 +69,7 @@ FIELDS = {
 }
 
 
-def _top_row(row):
+def _top_row(row: dict) -> dict:
     """Overrides for one top prompt: only where the row differs from the defaults."""
     over = {}
     if row.get('cost') is None:
@@ -127,7 +127,7 @@ PATTERNS = {
 _PATTERNS = {c: [(re.compile(rx), label) for rx, label in rules] for c, rules in PATTERNS.items()}
 
 
-def _session_node(node):
+def _session_node(node: dict) -> dict:
     """A session tree node, per-model block or aggregate: unknown or incomplete cost, and an inferred link."""
     over = {}
     if 'cost' in node:
@@ -146,7 +146,7 @@ def _session_node(node):
     return over
 
 
-def _aggregate(node):
+def _aggregate(node: dict) -> dict:
     """A report aggregate (total, bucket or group): a null total is unknown; counters that are not complete are a floor.
 
     A null per-class counter (for example `reasoning` on Claude) is `unknown` by the same rule and is not repeated on every row."""
@@ -160,7 +160,7 @@ def _aggregate(node):
     return over
 
 
-def _insights_fact(node):
+def _insights_fact(node: dict) -> dict:
     """A fact keeps its legacy `provenance`; its values are labelled from it (lower_bound wins)."""
     over = {}
     values = node.get('values')
@@ -173,20 +173,20 @@ def _insights_fact(node):
     return over
 
 
-def _insights_project(node):
+def _insights_project(node: dict) -> dict:
     if node.get('cost') is None:
         return {'cost': 'unknown', 'cost_usd': 'unknown'}
     return {} if node.get('cost_complete') else {'cost': 'lower_bound', 'cost_usd': 'lower_bound'}
 
 
-def _cache_part(node):
+def _cache_part(node: dict) -> dict:
     """A cache cause or the TTL what-if: costs sum priced requests only."""
     if not node.get('unpriced_requests'):
         return {}
     return {k: 'lower_bound' for k in node if (k.startswith('cost') or k == 'penalty_cost_usd') and k.endswith('usd')}
 
 
-def _cache_root(node):
+def _cache_root(node: dict) -> dict:
     """Cache costs sum priced requests only: with unpriced requests they are a floor."""
     if (node.get('applicable') or {}).get('unpriced_requests'):
         return {k: 'lower_bound' for k in ('total_cost_usd', 'cache_write_cost_usd', 'recache_cost_usd', 'penalty_cost_usd') if k in node}
@@ -203,11 +203,11 @@ NODE_RULES = {
 }
 
 
-def registered(command):
+def registered(command: str) -> dict:
     return command in FIELDS or command in PATTERNS
 
 
-def _pattern(path):
+def _pattern(path: str) -> str:
     body = re.escape(path)
     if body.endswith(r'\.\*'):  # a trailing `.*` covers every leaf below, at any depth
         body = body[:-len(r'\.\*')] + r'(?:\.[^.\[\]]+|\[\])+'
@@ -217,7 +217,7 @@ def _pattern(path):
 _COMPILED = {c: [(_pattern(p), p) for p in fields] for c, fields in FIELDS.items()}
 
 
-def lookup(command, path):
+def lookup(command: str, path: str) -> str | None:
     """The registry entry covering a normalised path, or None."""
     for pattern, raw in _COMPILED.get(command, ()):
         if pattern.match(path):
@@ -228,7 +228,7 @@ def lookup(command, path):
     return None
 
 
-def leaf_paths(data, prefix=''):
+def leaf_paths(data: object, prefix: str = '') -> set:
     """Normalised paths of every numeric leaf (bool excluded) of a result; list indexes become `[]`."""
     if isinstance(data, bool):
         return
@@ -244,7 +244,7 @@ def leaf_paths(data, prefix=''):
             yield from leaf_paths(value, prefix + '[]')
 
 
-def _walk(command, node):
+def _walk(command: str, node: object) -> object:
     if isinstance(node, list):
         return [_walk(command, v) for v in node]
     if not isinstance(node, dict):
@@ -258,7 +258,7 @@ def _walk(command, node):
     return out
 
 
-def annotate(command, data):
+def annotate(command: str, data: object) -> object:
     """A copy of `data` with a top-level `labels` map and sparse per-node `labels` overrides.
 
     Results that are not a labelled analytics payload (errors, receipts) are returned unchanged."""
@@ -277,7 +277,7 @@ def annotate(command, data):
     return out
 
 
-def strip(data):
+def strip(data: object) -> object:
     """Remove every `labels` key added by annotate (for the no-number-change check)."""
     if isinstance(data, dict):
         return {k: strip(v) for k, v in data.items() if k != 'labels'}

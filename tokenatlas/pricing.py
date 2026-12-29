@@ -3,11 +3,14 @@
 Costs are computed at report time from a price table; a missing price or tariff dimension yields an unknown
 (None) part, never a default or zero.  Reasoning tokens are a subset of output and are not priced separately.
 """
+from __future__ import annotations
+
 import json
 import math
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 from tokenatlas import shared
 
@@ -24,11 +27,11 @@ _STANDARD_OTHER = 'service tier not recorded; priced as standard'
 _CACHE_WRITE_5M_ASSUMED = 'cache write TTL not recorded; priced as 5m'
 
 
-def _price(value):
+def _price(value: object) -> bool:
     return value is None or (isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0)
 
 
-def _check_prices(name, where, prices, keys):
+def _check_prices(name: str, where: str, prices: object, keys: tuple[str, ...]) -> None:
     if not isinstance(prices, dict):
         raise ValueError(f'{name}: {where} must be an object')
     for key, value in prices.items():
@@ -38,7 +41,7 @@ def _check_prices(name, where, prices, keys):
             raise ValueError(f'{name}: {where}.{key} must be a number >= 0 or null')
 
 
-def load_prices(path=None):
+def load_prices(path: str | Path | None = None) -> dict[str, Any]:
     """The packaged table by default; ValueError naming the model on any schema violation."""
     table = json.loads(Path(path or PACKAGED).read_text())
     if not isinstance(table, dict) or table.get('schema') != 1:
@@ -77,7 +80,7 @@ def load_prices(path=None):
     return table
 
 
-def _find(table, provider, model):
+def _find(table: dict[str, Any], provider: str, model: str) -> dict[str, Any] | None:
     memo = shared.memo('find')
     if memo is None:
         return _find_uncached(table, provider, model)
@@ -88,7 +91,7 @@ def _find(table, provider, model):
     return hit[1]
 
 
-def _find_uncached(table, provider, model):
+def _find_uncached(table: dict[str, Any], provider: str, model: str) -> dict[str, Any] | None:
     provider = (table.get('provider_aliases') or {}).get(provider, provider)
     for entry in table.get('models', ()):
         if entry['provider'] == provider and (entry['model'] == model or model in (entry.get('aliases') or ())):
@@ -96,14 +99,14 @@ def _find_uncached(table, provider, model):
     return provider, None
 
 
-def canonical_provider(provider, table):
+def canonical_provider(provider: str | None, table: dict[str, Any]) -> str:
     """Canonical provider name via a price table's ``provider_aliases`` (``'unknown'`` when empty/missing)."""
     if not isinstance(provider, str) or not provider:
         return 'unknown'
     return (table.get('provider_aliases') or {}).get(provider, provider)
 
 
-def is_local_provider(provider, table):
+def is_local_provider(provider: str | None, table: dict[str, Any]) -> bool:
     """Whether *provider* is local according to a price table, after aliases."""
     if not isinstance(provider, str):
         return False
@@ -111,11 +114,11 @@ def is_local_provider(provider, table):
     return canonical in (table.get('local_providers') or ())
 
 
-def _finite_rate(value):
+def _finite_rate(value: object) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
 
 
-def _reference_long_context(entry):
+def _reference_long_context(entry: dict[str, Any]) -> dict[str, Any] | None:
     """The standard input/output long-context rates needed by a no-cache reference."""
     long = entry.get('long_context')
     if long is None:
@@ -130,7 +133,7 @@ def _reference_long_context(entry):
                 output=long.get('output') if _finite_rate(long.get('output')) else None)
 
 
-def reference_rate_card(table):
+def reference_rate_card(table: dict[str, Any]) -> list[dict[str, Any]]:
     """Compact public cards for non-free hosted USD models.
 
     These are for an explicit offline what-if: all input classes are charged at
@@ -151,13 +154,14 @@ def reference_rate_card(table):
     return cards
 
 
-def token_volume(obs):
+def token_volume(obs: dict[str, Any]) -> int | None:
     """All counted tokens of a request (reasoning is a subset of output and not added again); unknown classes count as 0."""
     tokens = obs.get('tokens') or {}
     return sum(tokens.get(k) or 0 for k in _CLASSES)
 
 
-def _result(status, parts=None, cost=None, currency=None, assumptions=(), reason=None, ref=None, explicit=False):
+def _result(status: str, parts: dict[str, Any] | None = None, cost: float | None = None, currency: str | None = None,
+            assumptions: tuple[str, ...] | list[str] = (), reason: str | None = None, ref: str | None = None, explicit: bool = False) -> dict[str, Any]:
     if explicit:
         return {**_result(status, parts, cost, currency, assumptions, reason, ref), 'explicit_unpriced': True}
     return {'cost': cost, 'currency': currency, 'status': status,
@@ -165,7 +169,7 @@ def _result(status, parts=None, cost=None, currency=None, assumptions=(), reason
             'assumptions': list(assumptions), 'reason': reason, 'price_ref': ref}
 
 
-def _times(count, price):
+def _times(count: int | None, price: float | None) -> float | None:
     """Tokens x price per million; zero tokens cost nothing whatever the price, unknown stays unknown."""
     if count is None:
         return None
@@ -174,7 +178,7 @@ def _times(count, price):
     return None if price is None else count * price / 1e6
 
 
-def _rates(obs, table, long_context=True, modifiers=True):
+def _rates(obs: dict[str, Any], table: dict[str, Any], long_context: bool = True, modifiers: bool = True) -> dict[str, Any]:
     """(early result, None) when the observation is decided before any token maths, else (None, rates) with the selected
     prices, multiplier, assumptions and reasons; shared by price_observation and unit_prices. long_context=False never switches to the
     long-context prices (long_context='always' forces them, for pricing a group whose members all exceed the threshold) and modifiers=False never switches to a fast/priority/flex tier's (what-if costs for cost facts; the rest is unchanged)."""
@@ -201,7 +205,7 @@ def _rates(obs, table, long_context=True, modifiers=True):
     prices = {k: entry.get(k) for k in PRICE_KEYS}
     assumptions, reasons, multiplier = [], [], 1.0
 
-    def unpriced(reason):
+    def unpriced(reason: str) -> dict[str, Any]:
         return _result('unpriced', reason=reason, currency=currency, assumptions=assumptions, ref=ref), None
 
     # Long context replaces the whole price set once the request's total input exceeds the threshold.
@@ -265,31 +269,30 @@ def _rates(obs, table, long_context=True, modifiers=True):
                       currency=currency, ref=ref, tokens=tokens, raw=raw, long=long_applies, has_long=bool(long), modifier=modifier)
 
 
-def _parts(r):
-    """(parts, hour): per-class costs from _rates, and the 1-hour cache-write tokens when the 5m/1h split is known (else 0)."""
+def _cache_write_part(r: dict[str, Any]) -> tuple[float | None, int, str]:
     prices, tokens, raw, reasons, assumptions = r['prices'], r['tokens'], r['raw'], r['reasons'], r['assumptions']
-    write, hour, write_ttl_mode = tokens.get('cache_write'), 0, 'flat'
-    split = raw.get('cache_creation')
-    split = split if isinstance(split, dict) else {}
+    write = tokens.get('cache_write')
+    split = raw.get('cache_creation') if isinstance(raw.get('cache_creation'), dict) else {}
     five, hr = split.get('ephemeral_5m_input_tokens'), split.get('ephemeral_1h_input_tokens')
     has_ttl_prices = prices['cache_write_5m'] is not None or prices['cache_write_1h'] is not None
     if r['claude'] or (five is not None and hr is not None and has_ttl_prices):
-        write_ttl_mode = 'split'
         if five is not None and hr is not None and write is not None and five + hr == write:
             pair = (_times(five, prices['cache_write_5m']), _times(hr, prices['cache_write_1h']))
-            write_part, hour = (None if None in pair else sum(pair)), hr
-        else:
-            write_part = 0.0 if write == 0 else None
-            if write:
-                reasons.append('cache write TTL unknown')
-    elif prices['cache_write'] is None and prices['cache_write_5m'] is not None:
-        write_ttl_mode = '5m'
-        write_part = _times(write, prices['cache_write_5m'])
+            return (None if None in pair else sum(pair)), hr, 'split'
+        if write:
+            reasons.append('cache write TTL unknown')
+        return (0.0 if write == 0 else None), 0, 'split'
+    if prices['cache_write'] is None and prices['cache_write_5m'] is not None:
         if write:
             assumptions.append(_CACHE_WRITE_5M_ASSUMED)
-    else:
-        write_part = _times(write, prices['cache_write'])
-    r['write_ttl_mode'] = write_ttl_mode
+        return _times(write, prices['cache_write_5m']), 0, '5m'
+    return _times(write, prices['cache_write']), 0, 'flat'
+
+
+def _parts(r: dict[str, Any]) -> dict[str, Any]:
+    """(parts, hour): per-class costs from _rates, and the 1-hour cache-write tokens when the 5m/1h split is known (else 0)."""
+    prices, tokens = r['prices'], r['tokens']
+    write_part, hour, r['write_ttl_mode'] = _cache_write_part(r)
     parts = {'input': _times(tokens.get('fresh_input'), prices['input']), 'cache_write': write_part,
              'cache_read': _times(tokens.get('cache_read'), prices['cache_read']),
              'output': _times(tokens.get('output'), prices['output'])}
@@ -298,7 +301,7 @@ def _parts(r):
     return parts, hour
 
 
-def price_observation(obs, table, long_context=True, modifiers=True, tier=None):
+def price_observation(obs: dict[str, Any], table: dict[str, Any], long_context: bool = True, modifiers: bool = True, tier: str | None = None) -> dict[str, Any]:
     """tier, when a dict, receives {'long': bool, 'has_long': bool, 'modifier': label or None}: the long-context / speed / service-tier price
     set used, and whether the model has a long-context tier at all. Inside shared.scope() the default pricing of a request is computed
     once per request object and table (TOKEN-189); each call gets its own copy."""
@@ -315,7 +318,7 @@ def price_observation(obs, table, long_context=True, modifiers=True, tier=None):
     return _price_observation(obs, table, long_context, modifiers, tier)
 
 
-def _price_observation(obs, table, long_context, modifiers, tier):
+def _price_observation(obs: dict[str, Any], table: dict[str, Any], long_context: bool, modifiers: bool, tier: str | None) -> dict[str, Any]:
     early, r = _rates(obs, table, long_context, modifiers)
     if early:
         return early
@@ -331,7 +334,7 @@ def _price_observation(obs, table, long_context, modifiers, tier):
     return _result('assumed' if assumptions else 'priced', parts, sum(parts.values()), r['currency'], assumptions, None, r['ref'])
 
 
-def price_vector(obs, table):
+def price_vector(obs: dict[str, Any], table: dict[str, Any]) -> tuple[list[float] | None, float | None]:
     """(unit prices, cw1h) or (None, 0) when price_observation's cost is None. Unit prices are USD per token,
     [input, cache_write_5m, cache_write_1h, cache_read, output], multiplier applied; cost =
     fresh*in + (write-cw1h)*cw5m + cw1h*cw1h + read*cr + out*out, where cw1h is the 1-hour write tokens when the 5m/1h split is known."""
@@ -345,7 +348,7 @@ def price_vector(obs, table):
     return (None if unit is None else list(unit)), hour
 
 
-def _price_vector(obs, table):
+def _price_vector(obs: dict[str, Any], table: dict[str, Any]) -> tuple[list[float] | None, float | None]:
     early, r = _rates(obs, table)
     if early:
         return ([0.0] * 5, 0) if early['status'] == 'free' and early.get('currency') in (None, 'USD') else (None, 0)
@@ -365,11 +368,11 @@ def _price_vector(obs, table):
     return [(v or 0.0) * m / 1e6 for v in (p['input'], w5, w1, p['cache_read'], p['output'])], hour
 
 
-def unit_prices(obs, table):
+def unit_prices(obs: dict[str, Any], table: dict[str, Any]) -> list[float] | None:
     return price_vector(obs, table)[0]
 
 
-def diagnostics(records, table, *, now=None, days=30, threshold=0.10, max_age_days=30):
+def diagnostics(records: list[dict[str, Any]], table: dict[str, Any], *, now: datetime | None = None, days: int = 30, threshold: float = 0.10, max_age_days: int = 30) -> dict[str, Any]:
     """Price-coverage diagnostics for ``doctor`` over the requests of the last *days* days.
 
     Only requests whose model the table does not know ("no list price") count towards the warning: local models,
@@ -425,7 +428,7 @@ def diagnostics(records, table, *, now=None, days=30, threshold=0.10, max_age_da
                 largest_unpriced_models=largest, warnings=warnings)
 
 
-def summarize_costs(observations, table, key=lambda o: (o['provider'], o['model'])):
+def summarize_costs(observations: list[dict[str, Any]], table: dict[str, Any], key: Any = lambda o: (o['provider'], o['model'])) -> dict[str, Any]:
     """Per group: token totals, cost per currency, status counts, coverage and the price refs used."""
     groups = {}
     for obs in observations:

@@ -17,6 +17,10 @@ templates hold placeholders in [BRACKETS] for the user to fill in; no prompt tex
 ever interpolated, only the aggregate numbers and public model names of the facts. No model calls, no network, nothing is executed:
 copying the text is the endpoint.
 """
+from __future__ import annotations
+
+from typing import Any
+
 from tokenatlas import insights
 
 SCHEMA = 1
@@ -28,11 +32,11 @@ THRESHOLDS = dict(min_big_turns=MIN_BIG_TURNS, big_turn_share=BIG_TURN_SHARE, mi
 RULES = ('split_big_turns', 'compare_fast_tier', 'compare_models')
 
 
-def _facts(result):
+def _facts(result: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {f['id']: f for f in result['facts']}
 
 
-def _split_big_turns(f):
+def _split_big_turns(f: dict[str, Any]) -> dict[str, Any] | None:
     v = f['values']
     if v['count'] < MIN_BIG_TURNS or v['share'] < BIG_TURN_SHARE:
         return None
@@ -41,7 +45,7 @@ def _split_big_turns(f):
                 evidence=[dict(fact='big_turns', key=k, value=v[k]) for k in ('count', 'turns', 'threshold', 'cost', 'attributed_cost', 'share')])
 
 
-def _compare_fast_tier(f):
+def _compare_fast_tier(f: dict[str, Any]) -> dict[str, Any] | None:
     v = f['values']
     if v['requests'] < MIN_TIER_REQUESTS or v['extra'] < MIN_TIER_EXTRA_USD:
         return None
@@ -50,7 +54,7 @@ def _compare_fast_tier(f):
                 evidence=[dict(fact='premium_tiers', key=k, value=v[k]) for k in ('requests', 'tiers', 'actual', 'standard', 'extra')])
 
 
-def _compare_models(f):
+def _compare_models(f: dict[str, Any]) -> dict[str, Any] | None:
     best = None
     for m in f['values']['models']:
         if m['share'] < MIN_SHARE or m['cost'] < MIN_MODEL_COST_USD:
@@ -74,7 +78,7 @@ def _compare_models(f):
 _BUILDERS = {'split_big_turns': ('big_turns', _split_big_turns), 'compare_fast_tier': ('premium_tiers', _compare_fast_tier), 'compare_models': ('price_comparison', _compare_models)}
 
 
-def _text(value, key):
+def _text(value: Any, key: str) -> str:
     """The same formatting the page applies: `_usd` money, `_pct` share of 1, everything else a plain number or text."""
     if key.endswith('_usd'):
         return insights._usd_text(value)
@@ -83,13 +87,13 @@ def _text(value, key):
     return insights._num(value)
 
 
-def render(action, field):
+def render(action: dict[str, Any], field: str) -> str:
     """English text of one action field (title, why, experiment, prompt) with its numbers filled in."""
     params = {k: _text(v, k) for k, v in action['params'].items()}
     return insights.say(f"nx_{action['id']}_{field}", params)
 
 
-def build(result):
+def build(result: dict[str, Any]) -> dict[str, Any]:
     """Actions for one cost_facts result. Empty, unpriced or thin data yields `actions: []` and says why in `reason`."""
     facts = _facts(result)
     found = []
@@ -112,14 +116,14 @@ def build(result):
                 static_window=True, actions=found, reason=reason)
 
 
-def with_text(built):
+def with_text(built: dict[str, Any]) -> dict[str, Any]:
     """Add the rendered English texts to each action (CLI output); the report keeps keys and params and renders them in its own languages."""
     out = dict(built)
     out['actions'] = [dict(a, text={f: render(a, f) for f in ('title', 'why', 'experiment', 'prompt')}) for a in built['actions']]
     return out
 
 
-def render_text(built):
+def render_text(built: dict[str, Any]) -> str:
     w = built['window']
     span = f"{w['start'] or 'the first request'} to {w['end'] or 'the last request'}" if w['start'] or w['end'] else 'all history'
     out = ['Next actions: experiments to try, derived from your cost facts (no model call, no verdict, no savings estimate)',

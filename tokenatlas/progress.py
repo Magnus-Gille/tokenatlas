@@ -1,19 +1,22 @@
 """Progress on stderr for slow commands: one live line (spinner, step, count, elapsed) on a terminal, plain lines with TOKENATLAS_PROGRESS=1,
 nothing when stderr is not a terminal or TOKENATLAS_PROGRESS=0. Never writes to stdout. Deep code reports through the module-level
 current() instance (a no-op until `start()`), so no parameter is threaded through the call chain."""
+from __future__ import annotations
+
 import contextlib
 import os
 import shutil
 import sys
 import threading
 import time
+from typing import Any
 
 SPIN,TICK,CROSS=('⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏','✓','✗')
 ASCII=('|/-\\','ok','x')
 INTERVAL=0.1  # seconds between redraws of the live line
 
 
-def _encodes(stream,text):
+def _encodes(stream: Any, text: str) -> bool:
     try:text.encode(getattr(stream,'encoding',None) or 'ascii')
     except (UnicodeEncodeError,LookupError):return False
     return True
@@ -21,13 +24,13 @@ def _encodes(stream,text):
 
 class Step:
     """Handle of a running step; set .failed (collect's exit codes) to end it as failed without an exception."""
-    def __init__(self,label,start,depth,estimate=None):
+    def __init__(self, label: str, start: float, depth: int, estimate: float | None = None) -> None:
         self.label,self.start,self.depth,self.failed=label,start,depth,False
         self.estimate=estimate
         self.count_done=self.count_total=None
 
 
-def _format_eta(seconds):
+def _format_eta(seconds: float | None) -> str:
     """Compact human-readable ETA (seconds or minutes+seconds); empty when unknown or negative."""
     if seconds is None or seconds<0:return ''
     if seconds<60:return f'ETA {seconds:.1f} s'
@@ -36,7 +39,7 @@ def _format_eta(seconds):
 
 
 class Progress:
-    def __init__(self,stream,mode,ascii=False,clock=time.monotonic,interval=INTERVAL,width=None):
+    def __init__(self, stream: Any, mode: str, ascii: bool = False, clock: Any = time.monotonic, interval: float = INTERVAL, width: int | None = None) -> None:
         """mode: 'live' (animated line, finished steps kept), 'plain' (a line at step start and end) or 'off'."""
         self.stream,self.mode,self.clock,self.interval=stream,mode,clock,interval
         self.spin,self.tick,self.cross=ASCII if ascii else (SPIN,TICK,CROSS)
@@ -46,7 +49,7 @@ class Progress:
         self.thread,self.stop_event=None,threading.Event()
 
     @classmethod
-    def for_stream(cls,stream,env=None,**kw):
+    def for_stream(cls, stream: Any, env: dict[str, str] | None = None, **kw: Any) -> Progress:
         """Mode from TOKENATLAS_PROGRESS (1 plain, 0 off) else live on a terminal and off elsewhere; ASCII when the stream cannot encode the glyphs."""
         value=(os.environ if env is None else env).get('TOKENATLAS_PROGRESS','').strip()
         try:tty=bool(stream.isatty())
@@ -55,14 +58,14 @@ class Progress:
         return cls(stream,mode,ascii=not _encodes(stream,SPIN+TICK+CROSS),**kw)
 
     # drawing (always under the lock)
-    def _write(self,text):
+    def _write(self, text: str) -> None:
         try:self.stream.write(text);self.stream.flush()
         except (OSError,ValueError):self.mode='off'  # a closed or broken stderr must never break the command
 
-    def _clear(self):
+    def _clear(self) -> None:
         if self.drawn:self._write('\r'+' '*min(self.drawn,self._fit())+'\r');self.drawn=0  # never wider than the terminal now: a wrapped blank leaves rows behind
 
-    def _eta(self,step,elapsed):
+    def _eta(self, step: Any, elapsed: float) -> str:
         """Estimated seconds remaining from count ratio, else from an explicit prior-duration estimate; None when unknown."""
         if step.count_done is not None and step.count_total is not None and 0<step.count_done<step.count_total and elapsed>0:
             return elapsed*(step.count_total-step.count_done)/step.count_done
@@ -71,7 +74,7 @@ class Progress:
             return remaining if remaining>0 else None
         return None
 
-    def _draw(self):
+    def _draw(self) -> None:
         if self.mode!='live' or not self.steps or self.paused:return
         step=self.steps[-1]
         outer=self.steps[0].label if len(self.steps)>1 else ''
@@ -83,22 +86,22 @@ class Progress:
         cols=self._fit();line=line[:cols]
         self._write('\r'+line+' '*max(min(self.drawn,cols)-len(line),0));self.drawn=len(line)
 
-    def _fit(self):
+    def _fit(self) -> str:
         """Characters a line may take without wrapping: one less than the terminal width (at least 1)."""
         return max((self.width or self._columns())-1,1)
 
-    def _columns(self):
+    def _columns(self) -> int:
         """Width of the terminal this stream is on (stdout may be piped while stderr is a narrow terminal); else the shutil fallback."""
         try:return os.get_terminal_size(self.stream.fileno()).columns
         except (AttributeError,ValueError,OSError):return shutil.get_terminal_size((80,24)).columns
 
-    def _run(self):
+    def _run(self) -> None:
         while not self.stop_event.wait(self.interval):
             with self.lock:self._draw()
 
     # API
     @contextlib.contextmanager
-    def step(self,label,estimate=None):
+    def step(self, label: str, estimate: float | None = None) -> Any:
         """A phase. Top-level steps leave a '✓ label (12.3 s)' line (or '✗' when the body raised); a step inside another only renames the live line."""
         with self.lock:
             step=Step(label,self.clock(),len(self.steps),estimate=estimate);self.steps.append(step);self.count_text=self.note_text=''
@@ -115,43 +118,43 @@ class Progress:
                     self._clear();self._write(f'{self.cross if step.failed else self.tick} {label} ({self.clock()-step.start:.1f} s)\n' if self.mode=='live'
                                               else f'{label} {"failed" if step.failed else "done"} ({self.clock()-step.start:.1f} s)\n')
 
-    def count(self,done,total,unit='files'):
+    def count(self, done: int, total: int, unit: str = 'files') -> None:
         with self.lock:
             self.count_text=f'{done:,}/{total:,} {unit}'
             if self.steps:
                 self.steps[-1].count_done=done
                 self.steps[-1].count_total=total
 
-    def note(self,text):
+    def note(self, text: str) -> None:
         with self.lock:self.note_text=str(text or '')
 
     @contextlib.contextmanager
-    def suspend(self):
+    def suspend(self) -> Any:
         """Hold the live line off the screen while something else (collect's stdout log lines) prints."""
         with self.lock:self.paused+=1;self._clear()
         try:yield  # the lock is not held here: the redraw thread just skips while paused
         finally:
             with self.lock:self.paused-=1
 
-    def close(self):
+    def close(self) -> None:
         """Stop the redraw thread and clear the live line (idempotent); steps still open end without a line."""
         self.stop_event.set()
         thread,self.thread=self.thread,None
         if thread is not None and thread is not threading.current_thread():thread.join(2)
         with self.lock:self._clear();self.mode='off' if self.mode=='live' else self.mode
 
-    def __enter__(self):return self
-    def __exit__(self,*_):self.close()
+    def __enter__(self) -> Progress: return self
+    def __exit__(self, *_: Any) -> None: self.close()
 
 
 NOOP=Progress(None,'off')
 _current=NOOP
 
 
-def current():return _current
+def current() -> Progress: return _current
 
 
-def start(stream=None,**kw):
+def start(stream: Any = None, **kw: Any) -> bool:
     """Make a Progress for stderr the current one unless one is active; True when this call started it (and so should stop it)."""
     global _current
     if _current is not NOOP:return False
@@ -159,19 +162,19 @@ def start(stream=None,**kw):
     return True
 
 
-def stop():
+def stop() -> None:
     """Close the current Progress (clearing its line) and fall back to the no-op one."""
     global _current
     prog,_current=_current,NOOP
     prog.close()
 
 
-def finish():
+def finish() -> None:
     """Close the live line before a result is printed to stdout; the rest of the command runs silently."""
     if _current.mode=='live':stop()
 
 
-def step(label,estimate=None):return _current.step(label,estimate=estimate)
-def count(done,total,unit='files'):_current.count(done,total,unit)
-def note(text):_current.note(text)
-def suspend():return _current.suspend()
+def step(label: str, estimate: float | None = None) -> Any: return _current.step(label, estimate=estimate)
+def count(done: int, total: int, unit: str = 'files') -> None: _current.count(done, total, unit)
+def note(text: str) -> None: _current.note(text)
+def suspend() -> Any: return _current.suspend()
