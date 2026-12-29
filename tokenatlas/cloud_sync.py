@@ -29,7 +29,6 @@ import urllib.request
 from pathlib import Path
 
 INT_LIMIT = 2 ** 53  # the protocol's integer range (seq, generation); anything larger would not survive a JSON number or SQLite binding
-DEFAULT_DB_NAME = "history.sqlite3"
 PAGE_LIMIT = 1000
 MAX_PAGES = 200  # a runaway server cannot keep one invocation busy forever
 MAX_PAGE_BYTES = 8 * 1024 * 1024

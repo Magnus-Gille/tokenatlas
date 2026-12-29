@@ -15,6 +15,11 @@ Capability flags
   resume                 True when `tokenatlas` can print a resume command for a session
 """
 
+from __future__ import annotations
+
+from collections.abc import Iterable
+from typing import Any
+
 HARNESSES = {
     'claude': dict(label='Claude Code', agent='Claude', source_type='transcript', revision=3, resume=['claude', '--resume'],
                    interrupt_logged=True, plan_meter=True, plan_source='manual', credits='not_applicable', cache_model='explicit_ttl',
@@ -53,23 +58,23 @@ CAPABILITY_KEYS = ('interrupt_logged', 'plan_meter', 'plan_source', 'credits', '
 CAPABILITY_COMMANDS = frozenset(('usage', 'top', 'overhead', 'cache', 'doctor'))
 
 
-def capabilities(names=None, resume=True):
+def capabilities(names: Iterable[str] | None = None, resume: bool = True) -> dict[str, dict[str, Any]]:
     """{harness: {flag: value}} for `names` (default: all), JSON-ready. `resume=False` leaves that flag out (a shared report carries no commands)."""
     return {h: {**{k: HARNESSES[h].get(k) for k in CAPABILITY_KEYS if k != 'resume'}, **({'resume': True} if resume else {})}
             for h in (names or NAMES) if h in HARNESSES}
 
 
-def supports(harness, flag):
+def supports(harness: str, flag: str) -> bool:
     """True when `harness` supports `flag` (a None / 'n/a' / 'not_applicable' value is unsupported)."""
     value = HARNESSES.get(harness, {}).get(flag)
     return value not in (None, False, 'n/a', 'not_applicable', 'none')
 
 
-def plan_meter_names():
+def plan_meter_names() -> tuple[str, ...]:
     """Harnesses whose plan quota windows can be read (Claude, Codex, Antigravity)."""
     return tuple(h for h in NAMES if HARNESSES[h].get('plan_meter'))
 
 
-def meter_note(harness):
+def meter_note(harness: str) -> str:
     """Why a harness has no plan meter row (or how one would appear), for the usage view; a generic line for an unknown harness."""
     return METER_NOTES.get(harness) or ('no readings yet' if HARNESSES.get(harness, {}).get('plan_meter') else _NO_VENDOR_METER)

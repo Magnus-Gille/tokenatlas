@@ -64,24 +64,60 @@ test_x.py:4: unused variable 'y' (60% confidence)
 
 
 class BundleTests(unittest.TestCase):
-    def setUp(self):
-        self.docs = produce.build(
+    @classmethod
+    def setUpClass(cls):
+        cls.docs = produce.build(
             ROOT, NOW, 123, 1, SHA,
             coverage_report=fake_coverage(produce.package_files(ROOT)), tests_ok=True,
             vulture_text=VULTURE, versions={'coverage': '7.18.1', 'vulture': '2.16'})
 
     def test_five_metrics_with_registered_slot_refs(self):
-        slots = json.loads((ROOT / 'docs/code-health/slots.json').read_text())['slots']
+        all_slots = json.loads((ROOT / 'docs/code-health/slots.json').read_text())['slots']
+        core_slots = [s for s in all_slots if not s.get('custom')]
+        custom_slots = [s for s in all_slots if s.get('custom')]
         metrics = self.docs['snapshots/objective.json']['metrics']
-        self.assertEqual({s['metric'] for s in slots}, set(metrics))
-        for slot in slots:
+        custom = self.docs['snapshots/objective.json']['custom_metrics']
+        self.assertEqual({s['metric'] for s in core_slots}, set(metrics))
+        self.assertEqual({s['metric'] for s in custom_slots}, set(custom))
+        for slot in core_slots:
             self.assertEqual(metrics[slot['metric']]['slot_ref'], slot['slot_ref'])
+        for slot in custom_slots:
+            m = custom[slot['metric']]
+            self.assertEqual(m['slot_ref'], slot['slot_ref'])
+            self.assertEqual(m['unit'], slot['unit'])
+            self.assertEqual(m['status'], 'measured')
+            self.assertEqual(m['source']['run_ref'], 'ref:github-run-123-attempt-1')
+            for key in ('language', 'platform', 'scope_version'):
+                self.assertEqual(m['source'][key], slot[key], slot['metric'])
         for name, metric in metrics.items():
             if metric['source'] is None:
                 continue
-            reg = next(s for s in slots if s['metric'] == name)
+            reg = next(s for s in core_slots if s['metric'] == name)
             for key in ('language', 'platform', 'scope_version'):
                 self.assertEqual(metric['source'][key], reg[key], name)
+
+    def test_custom_metrics_match_heimdall_contract(self):
+        custom = self.docs['snapshots/objective.json']['custom_metrics']
+        self.assertEqual(set(custom), {
+            'silent_except_count', 'type_annotation_coverage',
+            'module_boundary_debt', 'non_python_surface_health',
+        })
+        allowed_payload_keys = {'value', 'denominator', 'baseline', 'threshold', 'details'}
+        for name, metric in custom.items():
+            self.assertEqual(set(metric), {
+                'observed_at', 'source', 'population', 'unit', 'status', 'payload', 'reason', 'slot_ref',
+            }, name)
+            payload = metric['payload']
+            self.assertLessEqual(set(payload), allowed_payload_keys, name)
+            self.assertIsInstance(payload['value'], (int, float), name)
+            if 'details' in payload:
+                self.assertLessEqual(len(payload['details']), 6, name)
+                for k, v in payload['details'].items():
+                    self.assertRegex(k, r'^[a-z][a-z0-9_]{0,39}$', (name, k))
+                    self.assertIsInstance(v, (int, float, bool), (name, k))
+        self.assertGreater(custom['type_annotation_coverage']['payload']['denominator'], 100)
+        self.assertGreater(custom['non_python_surface_health']['payload']['details']['report_js_lines'], 500)
+        self.assertGreater(custom['non_python_surface_health']['payload']['details']['worker_ts_lines'], 500)
 
     def test_every_ref_resolves_in_evidence_index(self):
         refs = self.docs['evidence-index.json']['refs']
@@ -159,7 +195,8 @@ class BundleTests(unittest.TestCase):
             produce.write(tmp, self.docs)
             files = sorted(p.relative_to(tmp).as_posix() for p in Path(tmp).rglob('*') if p.is_file())
         self.assertEqual(files, ['evidence-index.json', 'evidence/complexity.json',
-                                 'evidence/coverage.json', 'evidence/not-collected.json',
+                                 'evidence/coverage.json', 'evidence/custom-metrics.json',
+                                 'evidence/not-collected.json',
                                  'evidence/unused-candidates.json', 'manifest.json',
                                  'snapshots/objective.json'])
 

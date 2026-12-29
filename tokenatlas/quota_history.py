@@ -32,14 +32,6 @@ def _time(value):
     return quota_status._time(value)
 
 
-def _round_minute(dt: datetime) -> datetime:
-    """Round an aware datetime to the nearest UTC minute so jittered reset timestamps merge."""
-    utc = dt.astimezone(timezone.utc)
-    secs = utc.second + utc.microsecond / 1_000_000.0
-    base = utc.replace(second=0, microsecond=0)
-    return base + timedelta(minutes=1) if secs >= 30.0 else base
-
-
 def _share(part, whole):
     return None if not whole else part / whole
 

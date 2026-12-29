@@ -23,7 +23,7 @@ import stat
 import sys
 import tempfile
 import time
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from tokenatlas import energy, __version__
@@ -802,7 +802,7 @@ def render(payload, cache, now):
     if quota:parts.append(' '.join(quota))
     try:
         parts += totals_segments(cache, now)
-    except Exception:
+    except (KeyError, TypeError, ValueError, AttributeError):
         pass  # no totals rather than a failed status line
     return ' | '.join(parts)
 
@@ -1168,6 +1168,6 @@ def run(argv, db=None, stdin=None, now=None):
         try:
             sys.stdout.flush()
             record_quota(payload, db if db is not None else default_db(), now)
-        except Exception:
+        except (OSError, ValueError, TypeError, KeyError):
             pass  # no snapshot rather than a failed status line
     return 0

@@ -5,7 +5,6 @@ No process arguments, environment or unrelated process inventory is inspected.
 """
 import ctypes
 from ctypes import wintypes
-import os
 from pathlib import Path
 import signal
 import subprocess

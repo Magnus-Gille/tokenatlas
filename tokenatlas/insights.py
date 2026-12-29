@@ -608,10 +608,6 @@ def _pct(x):
     return f'{100 * x:.1f}%'
 
 
-def _signed(x):
-    return ('+' if x >= 0 else '-') + _usd_text(abs(x))
-
-
 def _prq(n):
     return f"{n:,} priced request" + ('' if n == 1 else 's')
 
