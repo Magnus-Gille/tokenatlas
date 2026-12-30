@@ -301,16 +301,13 @@ def _parts(r: dict[str, Any]) -> dict[str, Any]:
     return parts, hour
 
 
-def price_observation(obs: dict[str, Any], table: dict[str, Any], long_context: bool = True, modifiers: bool = True, tier: str | None = None) -> dict[str, Any]:
+def price_observation(obs: dict[str, Any], table: dict[str, Any], long_context: bool = True, modifiers: bool = True, tier: dict[str, Any] | None = None) -> dict[str, Any]:
     """tier, when a dict, receives {'long': bool, 'has_long': bool, 'modifier': label or None}: the long-context / speed / service-tier price
     set used, and whether the model has a long-context tier at all. Inside shared.scope() the default pricing of a request is computed
     once per request object and table (TOKEN-189); each call gets its own copy."""
     memo = shared.memo('price') if long_context is True and modifiers is True else None
     if memo is not None:
-        hit = memo.get(id(obs))
-        if hit is None or hit[0] is not obs or hit[1] is not table:
-            found = {}
-            hit = memo[id(obs)] = (obs, table, _price_observation(obs, table, True, True, found), found)
+        hit = _priced(memo, obs, table)
         if tier is not None:
             tier.update(hit[3])
         res = hit[2]
@@ -318,13 +315,26 @@ def price_observation(obs: dict[str, Any], table: dict[str, Any], long_context: 
     return _price_observation(obs, table, long_context, modifiers, tier)
 
 
-def _price_observation(obs: dict[str, Any], table: dict[str, Any], long_context: bool, modifiers: bool, tier: str | None) -> dict[str, Any]:
-    early, r = _rates(obs, table, long_context, modifiers)
-    if early:
-        return early
-    if tier is not None:
-        tier.update(long=r['long'], has_long=r['has_long'], modifier=r['modifier'])
-    parts, _ = _parts(r)
+def _priced(memo: dict[int, Any], obs: dict[str, Any], table: dict[str, Any]) -> tuple[Any, ...]:
+    """(obs, table, price_observation result, tier info, price_vector result) for the default pricing, from the scope's memo or computed
+    once: the rates of a request are selected once for both the cost and the unit prices (TOKEN-204)."""
+    hit = memo.get(id(obs))
+    if hit is None or hit[0] is not obs or hit[1] is not table:
+        found: dict[str, Any] = {}
+        early, r = _rates(obs, table)
+        if early:
+            res = early
+            vector = ([0.0] * 5, 0) if early['status'] == 'free' and early.get('currency') in (None, 'USD') else (None, 0)
+        else:
+            found.update(long=r['long'], has_long=r['has_long'], modifier=r['modifier'])
+            parts, hour = _parts(r)
+            res = _finish(r, parts)
+            vector = (None, 0) if r['currency'] != 'USD' or None in parts.values() else (_unit_prices(r), hour)
+        hit = memo[id(obs)] = (obs, table, res, found, vector)
+    return hit
+
+
+def _finish(r: dict[str, Any], parts: dict[str, float | None]) -> dict[str, Any]:
     reasons, assumptions = r['reasons'], r['assumptions']
     missing = [k for k, v in parts.items() if v is None]
     if missing:
@@ -334,18 +344,37 @@ def _price_observation(obs: dict[str, Any], table: dict[str, Any], long_context:
     return _result('assumed' if assumptions else 'priced', parts, sum(parts.values()), r['currency'], assumptions, None, r['ref'])
 
 
+def _price_observation(obs: dict[str, Any], table: dict[str, Any], long_context: bool, modifiers: bool, tier: dict[str, Any] | None) -> dict[str, Any]:
+    early, r = _rates(obs, table, long_context, modifiers)
+    if early:
+        return early
+    if tier is not None:
+        tier.update(long=r['long'], has_long=r['has_long'], modifier=r['modifier'])
+    parts, _ = _parts(r)
+    return _finish(r, parts)
+
+
 def price_vector(obs: dict[str, Any], table: dict[str, Any]) -> tuple[list[float] | None, float | None]:
     """(unit prices, cw1h) or (None, 0) when price_observation's cost is None. Unit prices are USD per token,
     [input, cache_write_5m, cache_write_1h, cache_read, output], multiplier applied; cost =
     fresh*in + (write-cw1h)*cw5m + cw1h*cw1h + read*cr + out*out, where cw1h is the 1-hour write tokens when the 5m/1h split is known."""
-    memo = shared.memo('price_vector')
+    memo = shared.memo('price')
     if memo is None:
         return _price_vector(obs, table)
-    hit = memo.get(id(obs))
-    if hit is None or hit[0] is not obs or hit[1] is not table:
-        hit = memo[id(obs)] = (obs, table, _price_vector(obs, table))
-    unit, hour = hit[2]
+    unit, hour = _priced(memo, obs, table)[4]
     return (None if unit is None else list(unit)), hour
+
+
+def _unit_prices(r: dict[str, Any]) -> list[float]:
+    p, m = r['prices'], r['multiplier']
+    mode = r.get('write_ttl_mode')
+    if mode == 'split':
+        w5, w1 = p['cache_write_5m'], p['cache_write_1h']
+    elif mode == '5m':
+        w5 = w1 = p['cache_write_5m']
+    else:
+        w5 = w1 = p['cache_write']
+    return [(v or 0.0) * m / 1e6 for v in (p['input'], w5, w1, p['cache_read'], p['output'])]
 
 
 def _price_vector(obs: dict[str, Any], table: dict[str, Any]) -> tuple[list[float] | None, float | None]:
@@ -356,16 +385,7 @@ def _price_vector(obs: dict[str, Any], table: dict[str, Any]) -> tuple[list[floa
     parts, hour = _parts(r)
     if None in parts.values():
         return None, 0
-    p, m = r['prices'], r['multiplier']
-    mode = r.get('write_ttl_mode')
-    if mode == 'split':
-        w5, w1 = p['cache_write_5m'], p['cache_write_1h']
-    elif mode == '5m':
-        w5 = w1 = p['cache_write_5m']
-    else:
-        w5 = w1 = p['cache_write']
-    # A price may be None only where its token count is zero (then it contributes nothing).
-    return [(v or 0.0) * m / 1e6 for v in (p['input'], w5, w1, p['cache_read'], p['output'])], hour
+    return _unit_prices(r), hour
 
 
 def unit_prices(obs: dict[str, Any], table: dict[str, Any]) -> list[float] | None:

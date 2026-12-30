@@ -90,3 +90,20 @@ It now converts each participant's request span once, keeps the participants act
 Both were measured in the same container, one after the other, so only the ratio (about 3x) carries over to another machine. `test_scaling.py` guards it by counting epoch conversions (122,000 before, under 20,000 allowed).
 
 The 90 s goal is still not met. The profile is now flat: loading and decoding rows (about 7 %), `build_report` row work, `price_observation` (about 3 calls per request, each copying the memoised result), `cost_facts` (per-record price and tier classification repeated for the 30-day window, the whole history and `top`), subscription annotation and credit resolution. A persisted per-revision cache of cost, window and credit vector would remove only part of that and adds invalidation risk (price table, plan annotation, project roots), so it was not started. Cheaper next steps, in order: a read-only price accessor that does not copy the memoised result, computing `_rates` once for both memos, and sharing the per-record cost-fact classification between the three `cost_facts` calls.
+
+## TOKEN-204: three cheap steps, measured on a mixed synthetic history
+
+A synthetic Claude history of 200,000 requests (10,000 sessions of 20 requests, 12 projects, four models, 5m/1h cache writes; four cores) as one process, `top` then `report --html --private`, same scope as `collect`:
+
+| | top | report |
+|---|---|---|
+| before | 7.3-7.5 s | 16.0-16.5 s |
+| after | 6.6 s | 14.9-15.6 s |
+
+So about 1.5 s of 23.5 s (6 %). The decoded report payload and the `top` output are identical to master apart from timestamps. The changes:
+
+- `pricing._priced` selects a request's rates once for both `price_observation` and `price_vector` (the scope's memo used to compute them twice).
+- `cache_spend._by_harness` buckets the records in one pass instead of three passes per harness.
+- `prompts.top_prompts` ranks every turn on its sort key and builds the full description only for the `k` it returns (`heapq.nsmallest`, position as tie-break, so it equals the head of the full stable sort).
+
+The profile stays flat after this: no remaining step is above about 15 % of a run, so 90 s on the 700k history is not reachable with more steps like these. What is left is structural (load and decode of rows, `build_report` row work, `messages_trend`, `compact_rows`/`encode_columns`), i.e. the persisted derived-value cache or splitting work over processes, both of which need a decision.
