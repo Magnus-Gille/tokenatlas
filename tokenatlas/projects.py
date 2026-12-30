@@ -285,13 +285,13 @@ def locate(cwd: Any, home: str | None = None) -> dict[str, Any] | None:
         if not container:
             return None
         grandparent, base, container_dir, wt_name = container
-        sibling_repo = os.path.join(grandparent, base)
-        if sibling_repo == cwd or not os.path.isdir(sibling_repo):
+        sibling_repo = os.path.normpath(os.path.join(grandparent, base))
+        if sibling_repo == os.path.normpath(cwd) or not os.path.isdir(sibling_repo):
             return None
         located = locate(sibling_repo, home=home)
         if not located:
             return None
-        return dict(root=located['root'], remote=located['remote'], worktree=os.path.join(container_dir, wt_name))
+        return dict(root=located['root'], remote=located['remote'], worktree=os.path.normpath(os.path.join(container_dir, wt_name)))
     home = os.path.realpath(home or os.path.expanduser('~'))
     current = os.path.normpath(cwd)
     for _ in range(MAX_DEPTH):
