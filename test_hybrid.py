@@ -148,6 +148,140 @@ class HybridNetSavingsTests(unittest.TestCase):
             self.assertEqual(proc_txt.returncode, 0, proc_txt.stderr)
             self.assertIn('Hybrid L1 + local delegation net savings', proc_txt.stdout)
 
+    def test_cli_hybrid_respects_days_start_and_end(self) -> None:
+        """Regression test for TOKEN-318: --days/--start/--end must filter local sessions."""
+        from datetime import datetime, timedelta, timezone
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        old_start = (now - timedelta(days=45, minutes=10)).isoformat()
+        old_end = (now - timedelta(days=45)).isoformat()
+        new_start = (now - timedelta(hours=2, minutes=10)).isoformat()
+        new_end = (now - timedelta(hours=2)).isoformat()
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            for sid, s_ts, e_ts in (('v-old', old_start, old_end), ('v-new', new_start, new_end)):
+                d = base / 'logs' / 'session' / 'unified' / sid
+                d.mkdir(parents=True, exist_ok=True)
+                (d / 'meta.json').write_text(json.dumps({
+                    'session_id': sid,
+                    'start_time': s_ts,
+                    'end_time': e_ts,
+                    'environment': {'working_directory': '/tmp/proj-window'},
+                    'config': {'active_model': 'muse-glimmer-1.5-30b'},
+                    'runtime': 'local',
+                    'token_usage': {'input_tokens': 100_000, 'cached_input_tokens': 90_000, 'output_tokens': 1_000, 'total_tokens': 101_000},
+                }), encoding='utf-8')
+            db = base / 'h.sqlite3'
+            with History(db) as h:
+                h.refresh('mistral-vibe', base / 'logs' / 'session')
+            env = {**os.environ, 'HOME': str(base)}
+
+            # --days 1 must exclude the 45-day-old session
+            p_days = subprocess.run(
+                [sys.executable, '-m', 'tokenatlas', '--db', str(db), 'hybrid', '--days', '1', '--json'],
+                cwd=ROOT, env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(p_days.returncode, 0, p_days.stderr)
+            d_days = json.loads(p_days.stdout)
+            self.assertEqual(d_days['totals']['local']['sessions'], 1)
+            self.assertEqual(d_days['tasks'][0]['local']['session_ids'], ['v-new'])
+
+            # --start must exclude the 45-day-old session
+            cutoff = (now - timedelta(days=1)).isoformat()
+            p_start = subprocess.run(
+                [sys.executable, '-m', 'tokenatlas', '--db', str(db), 'hybrid', '--start', cutoff, '--json'],
+                cwd=ROOT, env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(p_start.returncode, 0, p_start.stderr)
+            d_start = json.loads(p_start.stdout)
+            self.assertEqual(d_start['totals']['local']['sessions'], 1)
+            self.assertEqual(d_start['tasks'][0]['local']['session_ids'], ['v-new'])
+
+            # --end before the new session must keep only the old session
+            p_end = subprocess.run(
+                [sys.executable, '-m', 'tokenatlas', '--db', str(db), 'hybrid', '--end', cutoff, '--json'],
+                cwd=ROOT, env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(p_end.returncode, 0, p_end.stderr)
+            d_end = json.loads(p_end.stdout)
+            self.assertEqual(d_end['totals']['local']['sessions'], 1)
+            self.assertEqual(d_end['tasks'][0]['local']['session_ids'], ['v-old'])
+
+    def test_sibling_worktree_container_rolls_up_and_pairs_with_l1(self) -> None:
+        """Regression test for TOKEN-318: <repo>-worktrees/<branch> rolls up to <repo> and pairs with L1."""
+        from tokenatlas import projects
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repos = base / 'repos'
+            repo = repos / 'gille-inference'
+            (repo / '.git').mkdir(parents=True)
+            (repo / '.git' / 'config').write_text(
+                '[remote "origin"]\n\turl = https://github.com/Magnus-Gille/gille-inference.git\n',
+                encoding='utf-8',
+            )
+            # Deleted worktree under sibling <repo>-worktrees/<branch> container
+            wt_cwd = str(repos / 'gille-inference-worktrees' / 'dogfood-infer-769-tailscale')
+            located = projects.locate(wt_cwd)
+            self.assertIsNotNone(located)
+            assert located is not None
+            self.assertEqual(located['root'], str(repo))
+            self.assertEqual(located['remote'], 'github.com/Magnus-Gille/gille-inference')
+            self.assertEqual(located['worktree'], wt_cwd)
+
+            # Resolver fallback also works without project_roots entry for the worktree, even with duplicate repo names
+            roots = {
+                'm1': {
+                    str(repo): {'root': str(repo), 'remote': 'github.com/Magnus-Gille/gille-inference', 'worktree': None},
+                    '/tmp/other/gille-inference': {'root': '/tmp/other/gille-inference', 'remote': None, 'worktree': None},
+                }
+            }
+            res = projects.Resolver(roots, [('m1', str(repo)), ('m1', wt_cwd)])
+            pid, _label, second = res.resolve('m1', wt_cwd)
+            self.assertEqual(pid, 'git:github.com/Magnus-Gille/gille-inference')
+            self.assertEqual(second, 'dogfood-infer-769-tailscale')
+
+            # End-to-end CLI: mistral-vibe in deleted worktree pairs with Claude L1 in parent repo
+            vibe_dir = base / 'vibe' / 'logs' / 'session' / 'unified' / 'v-wt-1'
+            vibe_dir.mkdir(parents=True)
+            (vibe_dir / 'meta.json').write_text(json.dumps({
+                'session_id': 'v-wt-1',
+                'start_time': '2026-12-30T14:05:00+00:00',
+                'end_time': '2026-12-30T14:30:00+00:00',
+                'environment': {'working_directory': wt_cwd},
+                'config': {'active_model': 'muse-glimmer-1.5-30b'},
+                'runtime': 'local',
+                'token_usage': {'input_tokens': 2_000_000, 'cached_input_tokens': 1_900_000, 'output_tokens': 20_000, 'total_tokens': 2_020_000},
+            }), encoding='utf-8')
+            claude_proj = base / 'claude' / 'projects' / 'gi'
+            claude_proj.mkdir(parents=True)
+            (claude_proj / 'l1.jsonl').write_text(json.dumps({
+                'type': 'assistant', 'uuid': 'u1', 'requestId': 'req1', 'sessionId': 'c-l1',
+                'cwd': str(repo), 'timestamp': '2026-12-30T14:15:00Z',
+                'message': {
+                    'id': 'm1', 'model': 'claude-sonnet-4-5', 'role': 'assistant', 'stop_reason': 'end_turn',
+                    'usage': {'input_tokens': 50_000, 'cache_read_input_tokens': 0, 'cache_creation_input_tokens': 0, 'output_tokens': 2_000},
+                },
+            }) + '\n', encoding='utf-8')
+            db = base / 'h.sqlite3'
+            with History(db) as h:
+                h.refresh('mistral-vibe', base / 'vibe' / 'logs' / 'session')
+                h.refresh('claude', base / 'claude' / 'projects')
+                h.update_project_roots()
+            env = {**os.environ, 'HOME': str(base)}
+            proc = subprocess.run(
+                [sys.executable, '-m', 'tokenatlas', '--db', str(db), 'hybrid',
+                 '--start', '2026-12-30T11:00:00Z', '--project', 'gille-inference', '--json'],
+                cwd=ROOT, env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            payload = json.loads(proc.stdout)
+            self.assertEqual(len(payload['tasks']), 1)
+            task = payload['tasks'][0]
+            self.assertEqual(task['project_id'], 'git:github.com/Magnus-Gille/gille-inference')
+            self.assertEqual(task['l1_overhead']['requests'], 1)
+            self.assertAlmostEqual(task['l1_overhead']['cost_usd'], 0.18, places=4)
+            self.assertAlmostEqual(task['local']['avoided_cloud_usd'], 1.17, places=4)
+            self.assertAlmostEqual(task['net_savings']['usd'], 0.99, places=4)
+
 
 if __name__ == '__main__':
     unittest.main()

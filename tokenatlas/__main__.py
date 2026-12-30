@@ -927,6 +927,7 @@ _ARG_VALIDATORS={
     'insights':_validate_insights_args,
     'outcomes':_validate_days,
     'actions':_validate_days,
+    'hybrid':_validate_days,
     'cache':_validate_cache_args,
     'usage':_validate_usage_activity_args,
     'activity':_validate_usage_activity_args,
@@ -958,7 +959,7 @@ def _resolve_report_options(args):
 
 
 def _resolve_window_args(args):
-    if args.command not in ('report','top','insights','cache','outcomes','actions','usage','activity'):
+    if args.command not in ('report','top','insights','cache','outcomes','actions','usage','activity','hybrid'):
         return None,None,None
     max_age=_resolve_report_options(args) if args.command=='report' else None
     start,end=_parse_window_bound(args,'start'),_parse_window_bound(args,'end')
@@ -1301,10 +1302,11 @@ def _cmd_hybrid(args, history, start, end, done):
     table=shared.call(pricing.load_prices,args.prices)
     profile=usage_profiles.load(args.db)
     with progress.step('Read history'):everything,_events=_plan_history(history)
+    project=_project_arg(history,getattr(args,'project',None))
     with progress.step('Hybrid net savings'):
         result=_hybrid.build(
             everything, table, start=start, end=end,
-            project=getattr(args,'project',None),
+            project=project,
             ref_model=getattr(args,'ref_model',None),
             pad_minutes=getattr(args,'pad_minutes',_hybrid.DEFAULT_PAD_MINUTES),
             extra_local_providers=profile.get('local_providers'),
@@ -1834,7 +1836,7 @@ def _run_standalone_command(args, done):
 
 
 def _is_read_only_command(args):
-    if args.command in ('report','insights','cache','outcomes','actions','usage','activity','session','doctor'):return True
+    if args.command in ('report','insights','cache','outcomes','actions','usage','activity','session','doctor','hybrid'):return True
     if args.command=='top' and not args.keep_text and not args.forget_text:return True
     return args.command=='quota' and args.quota in ('show','history')
 
@@ -1847,7 +1849,7 @@ def _check_history_preconditions(args):
     if args.command=='import' and not args.snapshot.expanduser().is_file():raise NotFound(f'snapshot not found: {args.snapshot}')
 
 
-_SLOW_COMMANDS=frozenset(('refresh','sync-cloud','open','report','top','insights','cache','usage','activity','session','rate','outcomes','actions','import','import-emissions','snapshot','collect','overhead'))
+_SLOW_COMMANDS=frozenset(('refresh','sync-cloud','open','report','top','insights','cache','usage','activity','session','rate','outcomes','actions','hybrid','import','import-emissions','snapshot','collect','overhead'))
 
 
 def _run_with_progress(args, done):
