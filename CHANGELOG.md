@@ -4,13 +4,13 @@ All notable changes to this project are documented in this file. The project fol
 
 ## [Unreleased]
 
-### Fixed
-
-- Report: the answer card now separates the unit from the big total ("231.4M tokens", it read "231.4Mtokens"), the window toggles (Last 30 days / All history) no longer wrap to two lines, and the median input size per request is rounded to a whole token count.
-- `scripts/demo.py` builds the demo with the clock frozen at the end of its September data, so the report's "last 30 days" sections (Cost facts, Cost per outcome, Next actions) show data instead of "No rated units"; the "generated N ago" chip still reads the real time.
+## [1.40.0] - 2026-12-30
 
 ### Added
 
+- `mistral-vibe` harness importer (`~/.vibe/logs/session/unified/*/meta.json` and `$VIBE_HOME`, content-blind, normalizes `cached_input_tokens`, prices `local` provider at `$0`, reported in `tokenatlas doctor`) and `tokenatlas hybrid` net-savings CLI/module (`--days`, `--start`, `--end`, `--project`, `--ref-model`, `--pad-minutes`, `--json`) pairing local delegation work with concurrent L1 cloud overhead in the same repository (TOKEN-317, TOKEN-318).
+- `tokenatlas doctor`: read-only report of Codex forks booked on their parent session (TOKEN-222).
+- Heimdall Code Health producer workflow and 4 repo-specific code-quality metrics (`TOKEN-306`, `TOKEN-307`, `TOKEN-312`) plus `ruff` + `mypy` CI checks (TOKEN-313, TOKEN-314, TOKEN-315, TOKEN-316).
 - `tokenatlas actions` and a "Next actions" report section: three rules (`split_big_turns`, `compare_fast_tier`, `compare_models`) that turn cost facts into evidence-linked, copy-ready experiments in Swedish and English, deterministic and with explicit thresholds; no savings estimates, no private text in prompts. New `actions` view section (TOKEN-106).
 - `tokenatlas outcomes` and a "Cost per outcome" report section plus a `rated_outcomes` insights fact: cost and count per rated outcome across all sessions, the share of rated cost that was redo or wrong, cost per pass, per model and harness, always with the coverage of the rated sample (TOKEN-95). Turn cards show the worst outcome rated among their threads. New `outcomes` view section (`outcomes_known` marker keeps older saved views showing it).
 - `quota show` flags Claude automatic-budget points whose window overlaps Anthropic's holiday "2x" limits (21 Dec 2026 to 3 Jan 2027 US Pacific time, per third-party reports; unconfirmed which limits changed) and keeps them in the budget; bumps `CACHE_VERSION` to `4` (TOKEN-305).
@@ -21,8 +21,18 @@ All notable changes to this project are documented in this file. The project fol
 - Optional order-of-magnitude US-grid water and CO2e reference estimates inside the energy card's collapsed "How it is computed" disclosure and as additive `environmental_reference` fields on the `energy` insight fact and report payload: direct water `0.3–1.1 L/kWh`, indirect water `2.0–3.8 L/kWh` (reported separately and NOT summed), and location-based CO2e `0.45–0.52 kg/kWh`, with explicit US-grid, datacenter, and hydropower caveats (TOKEN-247).
 - Zero-cache-read sensitivity scenario (`no_cache_mid_mwh` / `no_cache_energy_wh`, OpenAI-style boundary where cache-read tokens carry zero energy) alongside the unchanged default estimate in `energy.py`, `insights.py`, and the energy card disclosure, plus a cross-study constant comparison table (OpenAI 2026, Google 2025, Oviedo 2025–2026, Samsi 2023) in `docs/energy-constants.md` (TOKEN-233, TOKEN-245).
 
+### Changed
+
+- `tokenatlas collect` performance improvements: price records once, one-pass cache analysis, and top-k prompt selection (TOKEN-204).
+- Cached `tokenatlas quota show --used --harness claude` reads only its active window instead of scanning full history (TOKEN-309).
+
 ### Fixed
 
+- Sibling git worktree containers (`<repo>-worktrees/<branch>`) now roll up to their parent repository in both `projects.locate` (even for deleted worktrees) and `projects.Resolver`, and `tokenatlas hybrid` honors `--days`/`--start`/`--end`/`--project` filters consistently (TOKEN-318).
+- Report: the answer card now separates the unit from the big total ("231.4M tokens", it read "231.4Mtokens"), the window toggles (Last 30 days / All history) no longer wrap to two lines, and the median input size per request is rounded to a whole token count.
+- `scripts/demo.py` builds the demo with the clock frozen at the end of its September data, so the report's "last 30 days" sections (Cost facts, Cost per outcome, Next actions) show data instead of "No rated units"; the "generated N ago" chip still reads the real time.
+- Second `tokenatlas quota show` now returns the same answer as the first when an automatic budget is cached (TOKEN-308).
+- `cloud-ingest`: make operator erase atomic with migration `0003`/`0004` follow-ups (TOKEN-222).
 - `quota show --used` without `--resets` now warns, when the trailing window logs more than the budget predicts, that the window is approximate and may span the previous reset, and tells you to rerun with `--resets` (TOKEN-304).
 - Add conservative median-centered outlier trimming (`AUTO_TRIM_FACTOR = sqrt(AUTO_MAX_SPREAD)`, `AUTO_TRIM_MIN_POINTS = 6`, `AUTO_TRIM_MIN_KEPT_SHARE = 0.6`) to `budget.derive_auto()` when more than 60% of points form a tight cluster and dropped points do not form `AUTO_MIN_WINDOWS` newer windows, surfacing excluded outliers in `quota show`; prevents isolated cloud-blind lows or reset-skewed highs from disabling Claude auto-budgets while keeping `>= AUTO_MIN_WINDOWS` newer windows protected for real plan changes; bumps `CACHE_VERSION` to `3` (TOKEN-218).
 - Add `claude-opus-5-6` and `claude-sonnet-5-6` list prices to `tokenatlas/prices.json` (matching 5.5 rates: `$4/$20/$0.20` and `$2/$10/$0.10` per 1M tokens) so recent Claude Desktop and cloud requests are no longer left unpriced (TOKEN-218).
