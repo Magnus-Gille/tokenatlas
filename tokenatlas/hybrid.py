@@ -112,20 +112,19 @@ def _group_local_sessions(
         sess = str(r.get('session') or 'unknown')
         key = (proj, sess)
         g = by_session.get(key)
+        started = _parse_ts(r.get('session_started_at'))
         if g is None:
-            started = _parse_ts(r.get('session_started_at')) or ts
             g = by_session[key] = {
                 'project_id': proj,
                 'project_label': str(r.get('project_label') or proj),
                 'session': sess,
                 'harness': str(r.get('harness') or 'unknown'),
                 'models': set(),
-                'start': started,
+                'start': started or ts,
                 'end': ts,
                 'requests': 0,
                 'tokens': dict.fromkeys(TOKEN_CLASSES, 0),
             }
-        started = _parse_ts(r.get('session_started_at'))
         if started is not None and started < g['start']:
             g['start'] = started
         if ts < g['start']:
