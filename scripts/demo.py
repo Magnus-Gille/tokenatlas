@@ -8,6 +8,7 @@ read (Claude Code, Codex, Pi, OpenCode, Antigravity), then the real `python3 -m 
 user logs or state are read. Stdlib only; Playwright is used only for the PNGs (skipped with --no-screens).
 """
 import argparse
+import atexit
 import base64
 import gzip
 import html
@@ -295,6 +296,7 @@ def mark_demo(path):
     def mark(m):
         data = json.loads(gzip.decompress(base64.b64decode(m.group(2))).decode('utf-8'))
         data['demo'] = True
+        data['generated_at'] = datetime.now(timezone.utc).isoformat()  # the build clock is frozen (DEMO_NOW); the 'generated N ago' chip should read the real time
         return m.group(1) + pack(data) + m.group(3)
     marked, n = pattern.subn(mark, page, count=1)
     if n != 1:
@@ -786,7 +788,36 @@ def outcomes(path, agent_ids):
 
 # ----- Run the CLI -----------------------------------------------------------------------------------------
 
+# The synthetic history ends on 29 September 2026. The report's "last 30 days" windows (Cost facts, Cost per outcome, Next actions)
+# are relative to the wall clock, so on any later day they were empty in the demo. The CLI subprocesses therefore run with a clock
+# frozen at DEMO_NOW through a throwaway sitecustomize; nothing in the product itself reads this.
+DEMO_NOW = '2026-09-30T08:00:00+00:00'
+_CLOCK_SHIM = f"""import datetime as _d
+_real = _d.datetime
+_now = _real.fromisoformat({DEMO_NOW!r})
+class _Frozen(_real):
+    @classmethod
+    def now(cls, tz=None):
+        return _now.astimezone(tz) if tz else _now.replace(tzinfo=None)
+    @classmethod
+    def utcnow(cls):
+        return _now.replace(tzinfo=None)
+_d.datetime = _Frozen
+"""
+_clock_dir = []
+
+
+def frozen_clock_dir():
+    if not _clock_dir:
+        d = Path(tempfile.mkdtemp(prefix='tokenatlas-demo-clock-'))
+        (d / 'sitecustomize.py').write_text(_CLOCK_SHIM)
+        atexit.register(shutil.rmtree, d, ignore_errors=True)
+        _clock_dir.append(d)
+    return str(_clock_dir[0])
+
+
 def cli(env, db, *args):
+    env = {**env, 'PYTHONPATH': frozen_clock_dir()}
     proc = subprocess.run([sys.executable, '-m', 'tokenatlas', '--db', str(db), *args], cwd=ROOT, env=env,
                           capture_output=True, text=True)
     if proc.returncode:
