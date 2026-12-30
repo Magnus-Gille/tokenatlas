@@ -1076,8 +1076,23 @@ def _cmd_quota_show_with_history(args, done):
         cached_auto=budget.load_auto_cache(auto_cpath,auto_key) if auto_cpath else None
         def cached_records():
             if 'records' not in cache:
-                # Always the whole history: a narrowed window changed plan inference, repricing and rolling windows, so a cached second run answered differently (TOKEN-308).
                 with progress.step('Read history'):cache['records'],cache['events']=_plan_history(history)
+            return cache['records']
+        def window_records():
+            # A Claude `--used` comparison with nothing to reprice (budget.window_read_is_enough, decided by budget.run on the readings it will reprice) is answered from
+            # its own window; the other cases need older rows (plan, repricing, meter) and read the whole history (TOKEN-308, TOKEN-309). Claude cost needs neither the
+            # limit events nor the plan annotation, so only the rows are read.
+            if 'records' in cache:return cache['records']
+            try:
+                span=timedelta(minutes=budget.window_minutes(args.window))
+                end_dt=budget.parse_time(args.at,'--at') if getattr(args,'at',None) else now_utc
+                if getattr(args,'resets',None):
+                    r_dt=budget.parse_time(args.resets,'--resets')
+                    lo,hi=r_dt-span-timedelta(minutes=5),max(end_dt,r_dt)+timedelta(minutes=5)
+                else:lo,hi=end_dt-span-timedelta(minutes=5),end_dt+timedelta(minutes=5)
+            except (ValueError,OverflowError):return cached_records()  # bad or extreme input: the full read gives the same message or answer as the first run
+            with progress.step('Read window'):
+                cache['records']=history.records(start=lo,end=hi,harness=args.harness);cache['events']=[]
             return cache['records']
         def automatic(keep):
             if cached_auto is not None and keep==args.keep:
@@ -1126,7 +1141,7 @@ def _cmd_quota_show_with_history(args, done):
                 bucket=reading.get('bucket'),
                 now=now_utc,
             )
-        return budget.run(args,args.db,cached_records,lambda:table_cached,_printing(done),automatic,over_cap,vendor_meter_fn=vendor_meter) or 0
+        return budget.run(args,args.db,cached_records,lambda:table_cached,_printing(done),automatic,over_cap,vendor_meter_fn=vendor_meter,window_records_fn=window_records) or 0
 
 
 def _cmd_quota(args, done):
