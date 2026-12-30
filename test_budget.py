@@ -1194,7 +1194,7 @@ class SecondQuotaShowTests(unittest.TestCase):
         unit = cost_of([rec('u', self.NOW, harness=harness)])
         return round(1_000_000 * x / unit)
 
-    def run_twice(self, recs, args, dbname='h.sqlite3', setup=None):
+    def run_twice(self, recs, args, dbname='h.sqlite3', setup=None, warm=False, expect=0):
         outs = []
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
@@ -1213,24 +1213,45 @@ class SecondQuotaShowTests(unittest.TestCase):
                 h.connection.commit()
             if setup:
                 setup(db)
-            for _ in range(2):
+            import tokenatlas.__main__ as cli
+            real, self.full_reads, self.event_reads = cli._plan_history, [], []
+            frozen = datetime.now(UTC)  # one cache hour for every run, whatever the clock does between them
+
+            class Frozen(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return frozen if tz else frozen.replace(tzinfo=None)
+            real_events = History.limit_events
+            for i in range(3 if warm else 2):
+                shown = args if (i or not warm) else []
                 out, err = io.StringIO(), io.StringIO()
-                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), patch.dict(os.environ, {'HOME': str(tmp), 'XDG_STATE_HOME': str(tmp / 'xdg')}):
+                reads, events = [], []
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), patch.dict(os.environ, {'HOME': str(tmp), 'XDG_STATE_HOME': str(tmp / 'xdg')}), \
+                        patch.object(cli, '_plan_history', lambda h, _r=reads: (_r.append(1), real(h))[1]), patch.object(cli, 'datetime', Frozen), \
+                        patch.object(History, 'limit_events', lambda h, _e=events: (_e.append(1), real_events(h))[1]):
                     try:
-                        code = main(['--db', str(db), 'quota', 'show', *args, '--json'])
+                        code = main(['--db', str(db), 'quota', 'show', *shown, '--json'])
                     except SystemExit as exc:
                         code = exc.code
+                self.full_reads.append(len(reads))
+                self.event_reads.append(len(events))
                 outs.append((code, out.getvalue(), err.getvalue()))
             head = db.read_bytes()[:16]
             cached = budget.cache_path_for(db).is_file() and budget.cache_path_for(db) != db
-        self.assertEqual(outs[0][0], 0, outs[0])
+        if warm:  # a plain `quota show` first warms the cache; the two comparisons after it are what is compared
+            outs, self.full_reads, self.event_reads = outs[1:], self.full_reads[1:], self.event_reads[1:]
+        self.assertEqual(outs[0][0], expect, outs[0])
         if db.name != budget.CACHE_FILE:
             self.assertTrue(cached, 'run 1 must write the cache, or run 2 is not a cache hit')
-        self.assertEqual(json.loads(outs[0][1])['automatic'] != [], True, 'the history must give an automatic budget, or the cache is not used')
+        if expect == 0:
+            self.assertEqual(json.loads(outs[0][1])['automatic'] != [], True, 'the history must give an automatic budget, or the cache is not used')
         return outs, head
 
-    def assertSame(self, outs):
-        self.assertEqual(outs[1][0], 0, outs[1])
+    def assertSame(self, outs, expect=0):
+        self.assertEqual(outs[1][0], expect, outs[1])
+        if expect:
+            self.assertEqual(outs[0][1:], outs[1][1:])  # the same usage error both times
+            return
         def stable(x):  # the time the command ran is not part of the answer
             if isinstance(x, dict):
                 return {k: stable(v) for k, v in x.items() if k not in ('taken_at', 'set_at')}
@@ -1275,6 +1296,115 @@ class SecondQuotaShowTests(unittest.TestCase):
             out = io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()), patch.dict(os.environ, {'HOME': tmp, 'XDG_STATE_HOME': str(Path(tmp) / 'xdg')}):
                 self.assertEqual(main(['--db', str(db), 'quota', 'show', '--json']), 0)
+
+    CLAUDE = ['--harness', 'claude', '--window', '7d', '--used', '30%']
+
+    def test_a_plain_quota_show_first_does_not_change_the_comparisons_after_it(self):
+        recs = [rec('p', self.NOW - 10 * self.D, harness='codex', out=1000), rec('n', self.NOW - timedelta(hours=2), harness='codex', plan=None, out=self.usd(30))]
+        outs, _ = self.run_twice(recs, self.CODEX + ['--plan', 'pro'], warm=True)
+        self.assertSame(outs)
+        self.assertAlmostEqual(json.loads(outs[0][1])['gap']['cost_seen_usd'], 30.0, places=1)
+
+    def test_a_claude_comparison_with_nothing_to_reprice_reads_only_its_window_and_answers_the_same(self):
+        # TOKEN-309: rows far outside the window change nothing for Claude, so the cached run need not decode the whole history.
+        recs = [rec('in', self.NOW - timedelta(hours=3), out=self.usd(12, 'claude')), rec('old', self.NOW - 20 * self.D, out=self.usd(50, 'claude'))]
+        outs, _ = self.run_twice(recs, self.CLAUDE)
+        self.assertSame(outs)
+        self.assertAlmostEqual(json.loads(outs[1][1])['gap']['cost_seen_usd'], 12.0, places=1)
+        self.assertEqual((self.full_reads[0] > 0, self.full_reads[1]), (True, 0))
+        self.assertEqual(self.event_reads[1], 0)  # no limit events are decoded either
+
+    def test_a_plan_inherited_from_just_before_the_window_conflicts_with_a_plan_inside_it(self):
+        # N2: a plan-less entry just inside the window inherits `pro` from the entry just before it, and `plus` is inside the window too: two plans, so the
+        # usage error "several Codex plans", the same both times. A read that starts at the window would lose the `pro` row and answer instead.
+        start = self.NOW - 7 * self.D
+        recs = [rec('pro', start - timedelta(minutes=1), harness='codex', plan='pro', out=self.usd(20)), rec('none', start + timedelta(minutes=1), harness='codex', plan=None, out=self.usd(30)),
+                rec('plus', start + timedelta(hours=2), harness='codex', plan='plus', out=self.usd(5))]
+        outs, _ = self.run_twice(recs, self.CODEX, expect=2, warm=True)
+        self.assertSame(outs, expect=2)
+        self.assertIn('several Codex plans were active', outs[1][2])
+
+    def test_a_plan_known_only_from_an_entry_after_at_still_counts_for_the_entry_before_it(self):
+        # N3: the only plan entry is 2 h after --at; the plan-less entry before --at takes its plan, and its $30 is seen on both runs.
+        at = self.NOW - 3 * self.D
+        recs = [rec('none', at - timedelta(hours=1), harness='codex', plan=None, out=self.usd(30)), rec('later', at + timedelta(hours=2), harness='codex', plan='pro', out=self.usd(5))]
+        outs, _ = self.run_twice(recs, self.CODEX + ['--at', at.isoformat()])
+        self.assertSame(outs)
+        self.assertAlmostEqual(json.loads(outs[1][1])['gap']['cost_seen_usd'], 30.0, places=1)
+
+    def test_a_vendor_meter_older_than_the_window_is_still_found(self):
+        # N5: the latest Codex meter reading is 9 days old, outside the 7-day window, and still shows as `gap.vendor_meter` on the cached run.
+        old = dict(rec('m', self.NOW - 9 * self.D, harness='codex', plan='pro', out=self.usd(1)),
+                   quota={'limit_id': 'codex', 'plan_type': 'pro', 'reached': None, 'windows': [{'slot': 'secondary', 'minutes': 10080, 'used_percent': 55.0, 'resets_at': (self.NOW + self.D).isoformat()}]})
+        recs = [old, rec('in', self.NOW - timedelta(hours=2), harness='codex', plan='pro', out=self.usd(8))]
+        outs, _ = self.run_twice(recs, self.CODEX + ['--plan', 'pro'])
+        self.assertSame(outs)
+        meter = json.loads(outs[1][1])['gap']['vendor_meter']
+        self.assertEqual((meter['used_percent'], meter['state']), (55.0, 'last_known'))
+
+    def test_a_claude_window_with_resets_and_boundary_rows_matches_the_full_read(self):
+        resets = (self.NOW + 2 * self.D).replace(microsecond=0)
+        start = resets - 7 * self.D
+        recs = [rec('before', start - timedelta(minutes=10), out=self.usd(40, 'claude')), rec('first', start + timedelta(minutes=1), out=self.usd(5, 'claude')),
+                rec('mid', self.NOW - self.D, out=self.usd(7, 'claude')), rec('after', self.NOW + timedelta(minutes=10), out=self.usd(90, 'claude'))]
+        args = self.CLAUDE + ['--resets', resets.isoformat(), '--at', self.NOW.isoformat()]
+        outs, _ = self.run_twice(recs, args)
+        self.assertSame(outs)
+        self.assertAlmostEqual(json.loads(outs[1][1])['gap']['cost_seen_usd'], 12.0, places=1)
+        self.assertEqual(self.full_reads[1], 0)
+
+    def test_a_claude_5h_window_matches_the_full_read(self):
+        recs = [rec('in', self.NOW - timedelta(hours=1), out=self.usd(4, 'claude')), rec('out', self.NOW - timedelta(hours=6), out=self.usd(60, 'claude'))]
+        outs, _ = self.run_twice(recs, ['--harness', 'claude', '--window', '5h', '--used', '30%'])
+        self.assertSame(outs)
+        self.assertAlmostEqual(json.loads(outs[1][1])['gap']['cost_seen_usd'], 4.0, places=1)
+        self.assertEqual(self.full_reads[1], 0)
+
+    def test_an_extreme_time_falls_back_to_the_full_read_instead_of_failing(self):
+        outs, _ = self.run_twice([rec('in', self.NOW - timedelta(hours=3), out=self.usd(12, 'claude'))], self.CLAUDE + ['--at', '9999-12-31T23:58:00+00:00'])
+        self.assertSame(outs)
+        self.assertGreater(self.full_reads[1], 0)
+
+    def test_run_chooses_the_window_read_from_the_readings_it_reprices(self):
+        from types import SimpleNamespace
+        args = SimpleNamespace(quota='show', keep=1000, json=True, used='30%', harness='claude', window='7d', resets=None, at=None, plan=None, bucket=None)
+        for stored, expected in (([], 'window'), ([dict(reading(0.5, 5.0, NOW), table='older-table')], 'full')):
+            with tempfile.TemporaryDirectory() as tmp:
+                db = Path(tmp) / 'h.sqlite3'
+                budget.save(budget.path_for(db), dict(readings=stored, budgets=[]))
+                used = []
+                budget.run(args, db, lambda: used.append('full') or [], lambda: TABLE, lambda text: None, window_records_fn=lambda: used.append('window') or [])
+                self.assertEqual(set(used), {expected})
+
+    def test_window_read_is_enough_only_for_claude_without_stale_readings(self):
+        tid = budget.table_id(TABLE)
+        fresh = dict(reading(0.5, 5.0, NOW), table=tid)
+        codex_ok = dict(reading(0.5, 5.0, NOW, harness='codex'), table=tid, attribution_revision=budget.ATTRIBUTION_REVISION)
+        codex_old = dict(reading(0.5, 5.0, NOW, harness='codex'), table=tid)
+        self.assertTrue(budget.window_read_is_enough(dict(readings=[fresh, codex_ok, 'junk']), TABLE, 'claude'))
+        self.assertFalse(budget.window_read_is_enough(dict(readings=[reading(0.5, 5.0, NOW)]), TABLE, 'claude'))  # no table key
+        self.assertFalse(budget.window_read_is_enough(dict(readings=[codex_old]), TABLE, 'claude'))
+        self.assertFalse(budget.window_read_is_enough(dict(readings=[]), TABLE, 'codex'))
+
+    def test_a_claude_comparison_with_a_reading_from_another_price_table_reads_everything(self):
+        def older(db):
+            budget.add_reading(budget.path_for(db), dict(reading(0.5, 5.0, self.NOW - 10 * self.D), table='older-table', plan=None, excluded_requests=0))
+        outs, _ = self.run_twice([rec('in', self.NOW - timedelta(hours=3), out=self.usd(12, 'claude')), rec('c', self.NOW - 11 * self.D, out=self.usd(10, 'claude'))], self.CLAUDE, setup=older)
+        self.assertSame(outs)
+        self.assertGreater(self.full_reads[1], 0)
+        self.assertEqual(json.loads(outs[1][1])['gap']['budget_usd'], 20.0)
+
+    def test_a_codex_comparison_always_reads_everything(self):
+        outs, _ = self.run_twice([rec('p', self.NOW - 10 * self.D, harness='codex')], self.CODEX)
+        self.assertSame(outs)
+        self.assertGreater(self.full_reads[1], 0)
+
+    def test_a_stale_codex_reading_makes_even_a_claude_comparison_read_everything(self):
+        def stale(db):
+            budget.add_reading(budget.path_for(db), dict(reading(0.5, 5.0, self.NOW - 3 * self.D, minutes=10080, harness='codex'), table=budget.table_id(TABLE), plan='pro', excluded_requests=0))
+        outs, _ = self.run_twice([rec('p', self.NOW - 10 * self.D, harness='codex'), rec('in', self.NOW - timedelta(hours=3), out=self.usd(12, 'claude'))], self.CLAUDE, setup=stale)
+        self.assertSame(outs)
+        self.assertGreater(self.full_reads[1], 0)
 
 
 class AutoBudgetCacheTests(unittest.TestCase):

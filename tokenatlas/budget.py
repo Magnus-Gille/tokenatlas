@@ -243,6 +243,19 @@ def window_start(x):
     return prompts._t(x['resets_at']) - span
 
 
+def window_read_is_enough(data, table, harness):
+    """True when a `quota show --used` comparison for `harness` can be answered from the records inside its own window (TOKEN-309). Only a Claude comparison with
+    no stored reading to reprice qualifies: Codex needs older entries for its plan and its meter, a stored reading made with another price table or an older Codex
+    attribution is repriced from the whole history, and a window that reaches earlier needs the earlier rows too."""
+    if harness != 'claude':
+        return False
+    tid = table_id(table)
+    for x in data.get('readings', []):
+        if _valid(x) and (x.get('table') != tid or (x['harness'] == 'codex' and x.get('attribution_revision') != ATTRIBUTION_REVISION)):
+            return False
+    return True
+
+
 def reprice(data, table, records_fn=None):
     """`data` with every reading priced for `table` and Codex attribution current.
 
@@ -895,7 +908,7 @@ def latest_vendor_meter(rows, harness, minutes, plan=None, bucket=None, now=None
     )
 
 
-def run(args, db, records_fn, table_fn, out, auto_fn=None, cap_fn=None, vendor_meter_fn=None):
+def run(args, db, records_fn, table_fn, out, auto_fn=None, cap_fn=None, vendor_meter_fn=None, window_records_fn=None):
     """The `quota` command; `records_fn()` and `table_fn()` are only called by calibrate; `auto_fn(keep)` -> (automatic budgets, skipped) and `cap_fn(auto, manual)` -> turns the used ones do not fit are called by show."""
     from tokenatlas.cli_contract import payload
     json_mode=getattr(args,'json',False)
@@ -941,7 +954,9 @@ def run(args, db, records_fn, table_fn, out, auto_fn=None, cap_fn=None, vendor_m
             if records_fn is None:
                 raise ValueError('--used compares with the logged history, which does not exist yet; run refresh first')
             with progress.step('Compare with your reading'):
-                reading = make_reading(records_fn(), table_fn(), args.harness, args.window, args.used, args.resets, args.at, now, args.plan, compare=True, bucket=getattr(args, 'bucket', None))
+                # the window-only read is chosen from the same readings that are repriced below (a concurrent calibration cannot split the two)
+                rows = window_records_fn if window_records_fn is not None and window_read_is_enough(data, table_fn(), args.harness) else records_fn
+                reading = make_reading(rows(), table_fn(), args.harness, args.window, args.used, args.resets, args.at, now, args.plan, compare=True, bucket=getattr(args, 'bucket', None))
                 # The comparison cost is priced with today's table, so the budget it is compared with is repriced the same way (as `top` and the report do).
                 gap_derived = derive(reprice(data, table_fn(), records_fn), now, args.keep)
                 vm = vendor_meter_fn(reading) if vendor_meter_fn is not None else None
