@@ -51,6 +51,7 @@ class Base(unittest.TestCase):
                             ('ANTIGRAVITY_CLI_DIR', h / '.gemini/antigravity-cli'),
                             ('ANTIGRAVITY_IDE_DIR', h / '.gemini/antigravity-ide'),
                             ('GEMINI_CLI_DIR', h / '.gemini'),
+                            ('VIBE_DIR', h / '.vibe'),
                             ('COWORK_SESSIONS', h / 'cowork')):
             p = patch.object(why, name, value)
             p.start()
@@ -87,7 +88,8 @@ class RefreshAll(Base):
         self.assertEqual(code, 0, out)
         self.assertEqual(result['status'], 'ok')
         self.assertEqual([(x['harness'], x['status']) for x in result['harnesses']],
-                         [(h, 'ok') for h in ('claude', 'codex', 'pi', 'opencode', 'antigravity')] + [('gemini', 'absent')])
+                         [(h, 'ok') for h in ('claude', 'codex', 'pi', 'opencode', 'antigravity')]
+                         + [('gemini', 'absent'), ('mistral-vibe', 'absent')])
 
     def test_absent_claude_and_cowork(self):
         self.claude()
@@ -97,7 +99,7 @@ class RefreshAll(Base):
         self.assertEqual(result['status'], 'ok')
         by = {x['harness']: x for x in result['harnesses']}
         self.assertEqual(by['claude']['status'], 'ok')
-        for h in ('codex', 'pi', 'opencode', 'antigravity', 'gemini'):
+        for h in ('codex', 'pi', 'opencode', 'antigravity', 'gemini', 'mistral-vibe'):
             self.assertEqual(by[h], {'harness': h, 'status': 'absent'})
 
     def test_no_roots_at_all_is_ok_and_absent(self):

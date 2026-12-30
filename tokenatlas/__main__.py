@@ -707,6 +707,15 @@ def _build_parser():
     rated_cmd.add_argument('--prices',type=Path,help='Price table JSON; default the packaged price table.')
     rated_cmd.add_argument('--json',action='store_true')
     act_cmd=commands.add_parser('actions',help='Next actions: copy-ready experiments tied to your cost facts (investigations, not verdicts; no model call, no savings estimate).')
+    hybrid_cmd=commands.add_parser('hybrid',help='Hybrid L1 + local delegation net savings: avoided cloud cost (at reference model rates) minus actual L1 orchestration/review overhead.')
+    hybrid_cmd.add_argument('--days',type=int,help='Only the last N days (default: all history).')
+    hybrid_cmd.add_argument('--start',help='Inclusive ISO 8601 date/time; no offset uses the command timezone (UTC).')
+    hybrid_cmd.add_argument('--end',help='Exclusive ISO 8601 date/time; no offset uses the command timezone (UTC).')
+    hybrid_cmd.add_argument('--project',help='Filter to one project id or label.')
+    hybrid_cmd.add_argument('--ref-model',help='Reference cloud model for avoided cost (default: claude-sonnet-4-5).')
+    hybrid_cmd.add_argument('--pad-minutes',type=int,default=30,help='Minutes before/after local session to pair L1 cloud overhead in the same project (default: 30).')
+    hybrid_cmd.add_argument('--prices',type=Path,help='Price table JSON; default the packaged price table.')
+    hybrid_cmd.add_argument('--json',action='store_true')
     act_cmd.add_argument('--days',type=int,help='Only the last N days (default: all history).')
     act_cmd.add_argument('--start',help='Inclusive ISO 8601 date/time; no offset uses UTC.')
     act_cmd.add_argument('--end',help='Exclusive ISO 8601 date/time; no offset uses UTC.')
@@ -1286,6 +1295,26 @@ def _cmd_cache(args, history, start, end, done):
     return 0
 
 
+def _cmd_hybrid(args, history, start, end, done):
+    from tokenatlas import hybrid as _hybrid, pricing, usage_profiles
+    history.connection.execute('BEGIN')
+    table=shared.call(pricing.load_prices,args.prices)
+    profile=usage_profiles.load(args.db)
+    with progress.step('Read history'):everything,_events=_plan_history(history)
+    with progress.step('Hybrid net savings'):
+        result=_hybrid.build(
+            everything, table, start=start, end=end,
+            project=getattr(args,'project',None),
+            ref_model=getattr(args,'ref_model',None),
+            pad_minutes=getattr(args,'pad_minutes',_hybrid.DEFAULT_PAD_MINUTES),
+            extra_local_providers=profile.get('local_providers'),
+        )
+    done()
+    if args.json:emit('hybrid',result)
+    else:print(_hybrid.render_text(result))
+    return 0
+
+
 def _cmd_actions(args, history, start, end, done):
     from tokenatlas import actions as _actions, insights, pricing
     history.connection.execute('BEGIN')
@@ -1750,6 +1779,7 @@ _HISTORY_DISPATCH={
     'usage':lambda a,h,s,e,m,o,d:(_cmd_usage(a,h,s,e,d),None),
     'cache':lambda a,h,s,e,m,o,d:(_cmd_cache(a,h,s,e,d),None),
     'actions':lambda a,h,s,e,m,o,d:(_cmd_actions(a,h,s,e,d),None),
+    'hybrid':lambda a,h,s,e,m,o,d:(_cmd_hybrid(a,h,s,e,d),None),
     'outcomes':lambda a,h,s,e,m,o,d:(_cmd_outcomes(a,h,s,e,d),None),
     'session':lambda a,h,s,e,m,o,d:(_cmd_session_or_rate(a,h,d),None),
     'rate':lambda a,h,s,e,m,o,d:(_cmd_session_or_rate(a,h,d),None),

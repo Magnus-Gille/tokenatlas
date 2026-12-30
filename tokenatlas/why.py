@@ -37,6 +37,7 @@ ANTIGRAVITY_DIR = Path.home() / ".gemini" / "antigravity"
 ANTIGRAVITY_CLI_DIR = Path.home() / ".gemini" / "antigravity-cli"
 ANTIGRAVITY_IDE_DIR = Path.home() / ".gemini" / "antigravity-ide"
 GEMINI_CLI_DIR = Path.home() / ".gemini"
+VIBE_DIR = Path.home() / ".vibe"
 # Claude desktop Cowork (macOS only): local_*/.claude/projects hold ordinary Claude Code transcripts.
 # Never read the sibling audit.jsonl: it is an SDK stream copy of the same calls under other id keys.
 COWORK_SESSIONS = Path.home() / "Library" / "Application Support" / "Claude" / "local-agent-mode-sessions"
@@ -67,7 +68,8 @@ def harness_root(name):
             ('PI_CODING_AGENT_DIR', 'pi', ('sessions',), PI_SESSIONS, True),
             ('XDG_DATA_HOME', 'opencode', ('opencode', 'opencode.db'), OPENCODE_DB, False),
             ('ANTIGRAVITY_HOME', 'antigravity', (), ANTIGRAVITY_DIR, True),
-            ('GEMINI_CLI_HOME', 'gemini', ('tmp',), GEMINI_CLI_DIR / 'tmp', True)):
+            ('GEMINI_CLI_HOME', 'gemini', ('tmp',), GEMINI_CLI_DIR / 'tmp', True),
+            ('VIBE_HOME', 'mistral-vibe', ('logs', 'session'), VIBE_DIR / 'logs' / 'session', True)):
         if harness == name:
             base = _env_dir(var, tilde)
             return (base.joinpath(*tail), var) if base else (default, 'default')
@@ -3456,6 +3458,146 @@ def collect_codex_cloud_digest(
         ))
     return sorted(records, key=lambda item: (item.timestamp, item.session_id, item.call_id))
 
+
+
+# --- Mistral Vibe local session collector (TOKEN-317) -------------------------------------------------------------------
+
+def vibe_sources(root: Path, onerror=None) -> list[Path]:
+    """Discover Mistral Vibe ``meta.json`` session metadata files under ``root``.
+
+    Expected layouts:
+    - ``~/.vibe`` -> ``logs/session/unified/<uuid>/meta.json``
+    - ``~/.vibe/logs/session`` -> ``unified/<uuid>/meta.json``
+    - ``~/.vibe/logs/session/unified`` -> ``<uuid>/meta.json``
+    - Direct ``meta.json`` file
+    """
+    root = Path(root).expanduser()
+    if root.is_file():
+        return [root] if root.name == "meta.json" else []
+    if not root.is_dir():
+        return []
+    found: set[Path] = set()
+    for directory, dirnames, names in os.walk(root, onerror=onerror):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        if "meta.json" in names:
+            found.add(Path(directory) / "meta.json")
+    return sorted(found)
+
+
+def _vibe_usage(tokens: object) -> tuple[dict, int, int, int, int, int] | None:
+    """Normalize Mistral Vibe ``token_usage`` into TokenAtlas semantics.
+
+    ``input_tokens`` includes ``cached_input_tokens`` (total_tokens == input_tokens + output_tokens).
+    Returns ``None`` when ``token_usage`` is absent or has zero total tokens.
+    """
+    if not isinstance(tokens, dict):
+        return None
+    inp = _gemini_int(tokens.get("input_tokens"))
+    cached = _gemini_int(tokens.get("cached_input_tokens"))
+    out = _gemini_int(tokens.get("output_tokens"))
+    if inp is None and cached is None and out is None:
+        return None
+    inp_val = 0 if inp is None else inp
+    cached_val = 0 if cached is None else cached
+    out_val = 0 if out is None else out
+    if inp_val + out_val <= 0:
+        return None
+    fresh = max(0, inp_val - cached_val)
+    raw_usage = {
+        "input_tokens": inp_val,
+        "cached_input_tokens": cached_val,
+        "output_tokens": out_val,
+        "total_tokens": inp_val + out_val,
+    }
+    return raw_usage, fresh, cached_val, 0, out_val, 0
+
+
+def _vibe_record_from_meta(path: Path, data: dict, start: datetime, end: datetime, diagnostics: dict) -> AttributionRecord | None:
+    """Build one content-blind AttributionRecord from a Mistral Vibe ``meta.json`` object."""
+    usage_norm = _vibe_usage(data.get("token_usage"))
+    if usage_norm is None:
+        return None
+    raw_usage, fresh, cache_read, cache_write, output, reasoning = usage_norm
+    ts = parse_iso_timestamp(data.get("end_time")) or parse_iso_timestamp(data.get("start_time"))
+    if ts is None:
+        diagnostics["unparsed_usage_lines"] += 1
+        return None
+    if not (start <= ts < end):
+        return None
+    session_id = _meta_text(data.get("session_id"), default=path.parent.name)
+    parent = _meta_text(data.get("parent_session_id"))
+    if parent == session_id:
+        parent = None
+    env_map = _mapping(data.get("environment"))
+    cwd = _meta_text(
+        env_map.get("working_directory"),
+        data.get("checkout_root"),
+        data.get("repository_root"),
+        data.get("origin_directory"),
+        limit=4096,
+    )
+    cfg = _mapping(data.get("config"))
+    model = _meta_text(cfg.get("active_model"), cfg.get("model_name"), default="unknown")
+    runtime = _meta_text(data.get("runtime"), default="local")
+    provider = "local" if runtime == "local" else "mistral"
+    return AttributionRecord(
+        harness="mistral-vibe",
+        provider=provider,
+        timestamp=ts,
+        session_id=session_id,
+        call_id=f"{session_id}:session",
+        model=model,
+        effort="unknown",
+        project=_project_name(cwd),
+        project_id=cwd or "unknown",
+        cwd=cwd,
+        entrypoint=runtime,
+        thread_kind="subagent" if parent else "main",
+        agent="subagent" if parent else "main",
+        fresh_input=fresh,
+        cache_read=cache_read,
+        cache_write=cache_write,
+        output=output,
+        reasoning=reasoning,
+        turn_id=f"{session_id}:session",
+        turn_confidence="derived",
+        parent_session_id=parent,
+        session_started_at=parse_iso_timestamp(data.get("start_time")),
+        raw_usage=raw_usage,
+        id_synthetic=False,
+    )
+
+
+def collect_vibe(
+    root: Path,
+    start: datetime,
+    end: datetime,
+    paths: Iterable[Path] | None = None,
+    strict: bool = False,
+    diagnostics: dict | None = None,
+) -> list[AttributionRecord]:
+    """Collect per-session usage from Mistral Vibe ``meta.json`` files (content-blind)."""
+    diagnostics = {} if diagnostics is None else diagnostics
+    for key in ("malformed_lines", "unparsed_usage_lines", "schema_errors", "stale_parser", "orphan_rows", "checks_skipped"):
+        diagnostics.setdefault(key, 0)
+    target_paths = list(paths) if paths is not None else vibe_sources(root)
+    records: list[AttributionRecord] = []
+    seen_ids: set[str] = set()
+    for path in target_paths:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            diagnostics["malformed_lines"] += 1
+            continue
+        if not isinstance(data, dict):
+            diagnostics["malformed_lines"] += 1
+            continue
+        rec = _vibe_record_from_meta(path, data, start, end, diagnostics)
+        if rec is None or rec.call_id in seen_ids:
+            continue
+        seen_ids.add(rec.call_id)
+        records.append(rec)
+    return sorted(records, key=lambda item: (item.timestamp, item.session_id, item.call_id))
 
 
 # Shared parser utilities exported for sibling modules (prompt_text, turn_context).

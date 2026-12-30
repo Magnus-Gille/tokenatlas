@@ -53,7 +53,7 @@ class TopLabels(unittest.TestCase):
         for name, value in (('CLAUDE_PROJECTS', root / '.claude/projects'), ('CODEX_SESSIONS', root / '.codex/sessions'), ('PI_SESSIONS', root / '.pi/agent/sessions'),
                             ('OPENCODE_DB', root / '.local/share/opencode/opencode.db'), ('ANTIGRAVITY_DIR', root / '.gemini/antigravity'),
                             ('ANTIGRAVITY_CLI_DIR', root / '.gemini/antigravity-cli'), ('ANTIGRAVITY_IDE_DIR', root / '.gemini/antigravity-ide'),
-                            ('GEMINI_CLI_DIR', root / '.gemini'), ('COWORK_SESSIONS', root / 'cowork')):
+                            ('GEMINI_CLI_DIR', root / '.gemini'), ('VIBE_DIR', root / '.vibe'), ('COWORK_SESSIONS', root / 'cowork')):
             patcher = mock.patch.object(why, name, value)
             patcher.start()
             cls.addClassCleanup(patcher.stop)

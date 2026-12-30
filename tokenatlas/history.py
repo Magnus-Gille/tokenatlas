@@ -211,6 +211,17 @@ def normalize(record, machine):
         output = (candidates + thoughts_val) if candidates is not None else None
         tokens = dict(fresh_input=fresh, cache_read=cached_val, cache_write=0,
                       output=output, reasoning=thoughts)
+    elif record.harness == 'mistral-vibe':
+        # Mistral Vibe token_usage: input_tokens includes cached_input_tokens.
+        inp_total = raw.get('input_tokens')
+        cached = raw.get('cached_input_tokens')
+        cached_val = 0 if cached is None else cached
+        fresh = inp_total - cached_val if inp_total is not None else None
+        if fresh is not None and fresh < 0:
+            fresh = None
+            warnings.append('cache_exceeds_input')
+        tokens = dict(fresh_input=fresh, cache_read=cached_val, cache_write=0,
+                      output=raw.get('output_tokens'), reasoning=None)
     else:
         raise ValueError(f'unsupported harness {record.harness}')
     output_final = getattr(record, 'output_final', None)
@@ -849,6 +860,8 @@ class History:
             valid_root = root.is_dir() or (root.is_file() and (root.suffix == '.db' or root.name == 'transcript.jsonl'))
         elif harness == 'gemini':
             valid_root = root.is_dir() or (root.is_file() and root.suffix == '.json')
+        elif harness == 'mistral-vibe':
+            valid_root = root.is_dir() or (root.is_file() and root.name == 'meta.json')
         else:
             valid_root = root.is_file() if expects_file else root.is_dir()
         if not valid_root:
@@ -862,6 +875,8 @@ class History:
             return why.antigravity_sources(root, onerror=walk_error)
         if harness == 'gemini':
             return why.gemini_sources(root, onerror=walk_error)
+        if harness == 'mistral-vibe':
+            return why.vibe_sources(root, onerror=walk_error)
         pattern = {'claude': '*.jsonl', 'codex': 'rollout-*.jsonl', 'pi': '*.jsonl'}[harness]
         listed = [Path(directory) / name for directory, _, names in os.walk(root, onerror=walk_error) for name in names]
         paths = sorted(p for p in listed if p.match(pattern) or (harness == 'codex' and p.match('rollout-*.jsonl.zst')))
@@ -920,7 +935,7 @@ class History:
                     result['read_errors'] += 1
                     return None
             return collect(root, lo, hi, paths=[path], strict=True, decoder=zstd_state['decoder'], diagnostics=diagnostics, **extra)
-        if harness == 'gemini':
+        if harness in ('gemini', 'mistral-vibe'):
             collect_diag = dict.fromkeys(DIAGNOSTIC_KEYS, 0)
             records = collect(root, lo, hi, paths=[path], strict=True, diagnostics=collect_diag)
             for k in DIAGNOSTIC_KEYS:
@@ -1010,7 +1025,8 @@ class History:
             result['files_seen'] += len(paths)
             collect = {'claude': why.collect_claude, 'codex': why.collect_codex,
                        'pi': why.collect_pi, 'opencode': why.collect_opencode,
-                       'antigravity': why.collect_antigravity, 'gemini': why.collect_gemini}[harness]
+                       'antigravity': why.collect_antigravity, 'gemini': why.collect_gemini,
+                       'mistral-vibe': why.collect_vibe}[harness]
             for number, path in enumerate(paths, 1):
                 progress.count(number - 1, len(paths))
                 try:

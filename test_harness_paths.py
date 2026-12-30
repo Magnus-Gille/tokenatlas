@@ -74,7 +74,7 @@ class RefreshThroughVariable(Base):
             with self.subTest(value=value):
                 code, by = self.refresh_all({var: value for var in VARS})
                 self.assertEqual(code, 0, by)
-                self.assertEqual({h: x['status'] for h, x in by.items()}, {**{h: 'ok' for h in LAYOUT}, 'gemini': 'absent'})
+                self.assertEqual({h: x['status'] for h, x in by.items()}, {**{h: 'ok' for h in LAYOUT}, 'gemini': 'absent', 'mistral-vibe': 'absent'})
 
     def test_explicit_root_beats_variable(self):
         var, value = self.moved('claude')
@@ -153,7 +153,7 @@ class Doctor(Base):
         roots = json.loads(out)['roots']
         self.assertEqual(roots['codex'], {'path': str(codex / 'sessions'), 'source': 'CODEX_HOME'})
         self.assertEqual(roots['pi'], {'path': str(self.home / '.pi/agent/sessions'), 'source': 'default'})
-        self.assertEqual(set(roots), set(LAYOUT) | {'gemini'})
+        self.assertEqual(set(roots), set(LAYOUT) | {'gemini', 'mistral-vibe'})
         self.assertEqual(roots['antigravity']['paths'], [str(self.home / '.gemini' / d) for d in ('antigravity', 'antigravity-cli', 'antigravity-ide')])  # every surface refresh reads
 
 
