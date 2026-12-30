@@ -11,7 +11,8 @@
   "m5",
   "ollama",
   "inference-gille",
-  "homebox"
+  "homebox",
+  "local"
  ],
  "unpriced_models": [
   {

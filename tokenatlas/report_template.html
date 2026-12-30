@@ -1293,7 +1293,7 @@ if((out.prs||[]).length)row('tc_prs',el('span',out.prs.join(', ')));
 if((out.commits||[]).length)row('tc_commits',list(out.commits));
 return d}
 // Back to the conversation behind a turn (private reports only; `r` comes from the builder, which did the quoting). Demo reports explain instead of acting.
-const TOOLS={claude:'Claude Code',codex:'Codex',pi:'Pi',opencode:'OpenCode',antigravity:'Antigravity'};let toastTimer;
+const TOOLS={claude:'Claude Code',codex:'Codex',pi:'Pi',opencode:'OpenCode',antigravity:'Antigravity',gemini:'Gemini CLI','mistral-vibe':'Mistral Vibe'};let toastTimer;
 function toast(msg){let n=document.getElementById('toast');if(!n){n=el('div',undefined,'toast');n.id='toast';n.setAttribute('role','status');document.body.append(n)}n.textContent=msg;n.classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(()=>n.classList.remove('show'),4000)}
 function pickText(node){try{const g=document.createRange();g.selectNodeContents(node);const sel=window.getSelection();sel.removeAllRanges();sel.addRange(g)}catch(e){}}
 function makeResumeCopyBtn(label,value,node,demo,tool,textCell,note){const b=el('button',label,'rs-btn');b.type='button';b.addEventListener('click',()=>{if(demo&&node!==textCell){toast(t('rs_toast',{tool}));return}const done=ok=>{note.textContent=ok?t('rs_copied'):t('rs_selected')},fallback=()=>{pickText(node);done(false)};try{navigator.clipboard.writeText(value).then(()=>done(true),fallback)}catch(e){fallback()}});return b}

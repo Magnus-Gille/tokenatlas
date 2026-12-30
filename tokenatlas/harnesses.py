@@ -39,6 +39,9 @@ HARNESSES = {
     'gemini': dict(label='Gemini CLI', agent='Gemini', source_type='session', revision=1, resume=['gemini', '--resume'],
                    interrupt_logged=None, plan_meter=None, plan_source='n/a', credits='not_applicable', cache_model='implicit',
                    overhead_components=None, edits_shell_counted=None),
+    'mistral-vibe': dict(label='Mistral Vibe', agent='Mistral Vibe', source_type='session', revision=1, resume=['vibe', '--resume'],
+                         interrupt_logged=None, plan_meter=None, plan_source='n/a', credits='not_applicable', cache_model='implicit',
+                         overhead_components=None, edits_shell_counted=None),
 }
 
 # One line per harness for a usage view with no meter row for it: why there is none, or how one appears (TOKEN-251). Not a capability flag.
@@ -50,6 +53,7 @@ METER_NOTES = {
     'opencode': _NO_VENDOR_METER,
     'antigravity': 'no continuous vendor meter; a meter row appears after a logged 429 rejection',
     'gemini': _NO_VENDOR_METER,
+    'mistral-vibe': _NO_VENDOR_METER,
 }
 
 NAMES = tuple(HARNESSES)
