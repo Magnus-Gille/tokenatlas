@@ -37,6 +37,7 @@ _AGENT = re.compile(r'agent-[0-9A-Za-z]{6,}')
 _TEMP = re.compile(r'^(/private)?/(tmp|var/folders|var/tmp)(/|$)|^/dev/shm(/|$)|[\\/](Temp|tmp)[\\/]', re.IGNORECASE)
 _SCRATCH_NAMES = frozenset('tmp temp scratch test tests sandbox playground desktop downloads documents'.split())
 _WORKTREE_PARENTS = ('/.claude/worktrees/', '/.worktrees/', '/worktrees/')
+_WORKTREE_CONTAINER_SUFFIXES = ('-worktrees', '_worktrees', '.worktrees', '-wt', '_wt', '.wt')
 _HOME = re.compile(r'^(/Users/[^/]+|/home/[^/]+|/root|[A-Za-z]:[\\/]Users[\\/][^\\/]+)[\\/]?$')
 MAX_DEPTH = 40
 # Directory names that sit at a repository's root: a directory that holds a saved directory by one of these names is a repository
@@ -249,6 +250,25 @@ def _remote(config_text: str | None) -> str | None:
     return normalize_remote(url)
 
 
+def _sibling_worktree_container(cwd: str) -> tuple[str, str, str, str] | None:
+    """Return (grandparent, base_repo_name, container_dir, worktree_name) for `<parent>/<repo>-worktrees/<branch>[/...]`."""
+    cur = _parent(cwd)
+    for _ in range(MAX_DEPTH):
+        if not cur or cur == _parent(cur):
+            return None
+        cname = _name(cur)
+        lower = cname.lower()
+        for suffix in _WORKTREE_CONTAINER_SUFFIXES:
+            if lower.endswith(suffix) and len(cname) > len(suffix):
+                grandparent = _parent(cur)
+                rel = cwd[len(cur):].strip('/\\')
+                wt_name = rel.replace('\\', '/').split('/', 1)[0] if rel else ''
+                if grandparent and wt_name:
+                    return grandparent, cname[:-len(suffix)], cur, wt_name
+        cur = _parent(cur)
+    return None
+
+
 def locate(cwd: Any, home: str | None = None) -> dict[str, Any] | None:
     """Git facts for an existing local directory: {'root', 'remote', 'worktree'} or None. Reads files only (never runs git).
 
@@ -257,10 +277,21 @@ def locate(cwd: Any, home: str | None = None) -> dict[str, Any] | None:
     if not isinstance(cwd, str) or not cwd or len(cwd) > 4096 or not os.path.isabs(cwd):
         return None
     try:
-        if not os.path.isdir(cwd):
-            return None
+        exists = os.path.isdir(cwd)
     except (OSError, ValueError):
         return None
+    if not exists:
+        container = _sibling_worktree_container(cwd)
+        if not container:
+            return None
+        grandparent, base, container_dir, wt_name = container
+        sibling_repo = os.path.join(grandparent, base)
+        if sibling_repo == cwd or not os.path.isdir(sibling_repo):
+            return None
+        located = locate(sibling_repo, home=home)
+        if not located:
+            return None
+        return dict(root=located['root'], remote=located['remote'], worktree=os.path.join(container_dir, wt_name))
     home = os.path.realpath(home or os.path.expanduser('~'))
     current = os.path.normpath(cwd)
     for _ in range(MAX_DEPTH):
@@ -463,6 +494,17 @@ class Resolver:
                 candidate = self._unique(name[:at])
                 if candidate and candidate in parent_ids:
                     return candidate, name
+        container = _sibling_worktree_container(cwd)
+        if container:
+            grandparent, base, _container_dir, wt_name = container
+            sep = '\\' if '\\' in grandparent and '/' not in grandparent else '/'
+            sibling_root = grandparent.rstrip('/\\') + sep + base
+            pid = self.root_ids.get((machine, sibling_root))
+            if pid:
+                return pid, wt_name
+            in_parent = self.by_name.get(base.lower(), set()) & self.parents.get((machine, grandparent), set())
+            if len(in_parent) == 1:
+                return next(iter(in_parent)), wt_name
         return None
 
     def _find(self, machine: Any, cwd: str) -> tuple[str, str | None] | None:
