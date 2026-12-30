@@ -54,15 +54,8 @@ def cause_label(cause):
 CACHE_MODEL_LABEL = {'explicit_ttl': 'explicit 5m/1h cache', 'implicit': 'implicit cache', 'none': 'no cache counters'}
 
 
-def _harness_cache_entry(name, records, inside, causes_by_harness):
+def _harness_cache_entry(name, mine, excluded, causes_by_harness):
     model = harnesses.HARNESSES[name]['cache_model']
-    mine, excluded = [], 0
-    for r in records:
-        if r['harness'] == name and inside(r):
-            if r.get('id_synthetic'):
-                excluded += 1
-            else:
-                mine.append(r)
     analysed = model in ('explicit_ttl', 'implicit')
     entry = dict(harness=name, label=harnesses.HARNESSES[name]['label'], cache_model=model,
                  status='analysed' if analysed else 'not_applicable',
@@ -79,7 +72,16 @@ def _harness_cache_entry(name, records, inside, causes_by_harness):
 def _by_harness(records, inside, causes_by_harness):
     """One entry per harness: its cache model (from the capability registry), whether `cache` analysed it and why not, and what it logged
     in the window. `analysed` harnesses carry the requests and re-caches counted; the others only their request and cache counters."""
-    return [_harness_cache_entry(name, records, inside, causes_by_harness) for name in harnesses.NAMES]
+    wanted = set(harnesses.NAMES)
+    kept, ambiguous = defaultdict(list), defaultdict(int)  # one pass over the history for every harness (TOKEN-204); the order within a harness is unchanged
+    for r in records:
+        name = r['harness']
+        if name in wanted and inside(r):
+            if r.get('id_synthetic'):
+                ambiguous[name] += 1
+            else:
+                kept[name].append(r)
+    return [_harness_cache_entry(name, kept.get(name, []), ambiguous.get(name, 0), causes_by_harness) for name in harnesses.NAMES]
 
 
 def _int(value):

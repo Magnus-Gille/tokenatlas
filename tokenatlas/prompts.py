@@ -1,4 +1,5 @@
 """Top prompts: roll every request up to the user prompt (turn) that caused it, then rank the prompts."""
+import heapq
 from bisect import bisect_right
 from datetime import datetime
 from functools import lru_cache
@@ -101,13 +102,21 @@ def top_prompts(records, table, k=5, by='cost', keep=None, credit_table=None, as
             groups.setdefault(found[:3], []).append(r)
             if found[3] == 'rolled_up':rolled.setdefault(found[:3], []).append(r)
         else:unattributed += 1
-    prompts = []
-    for (harness, session, turn), rows in groups.items():
-        own = [r for r in rows if r['thread_kind'] != 'subagent']
-        subs = [r for r in rows if r['thread_kind'] == 'subagent']
+    # Rank on the sort key alone and describe only the prompts that are returned (TOKEN-204): most of a large history's turns are never shown.
+    ranked = []
+    for position, ((harness, session, turn), rows) in enumerate(groups.items()):
         tokens = {c: sum((r['tokens'].get(c) or 0) for r in rows) for c in CLASSES}
         costs = [_cost(r, table) for r in rows]
         priced = [c for c in costs if c is not None]
+        cost = sum(priced) if priced else None
+        total = sum(tokens[c] for c in CLASSES if c != 'reasoning')
+        key = (cost is None, -(cost or 0), -total) if by == 'cost' else -total
+        ranked.append((key, position, harness, session, turn, rows, tokens, costs, priced))
+    ranked = heapq.nsmallest(k, ranked, key=lambda x: (x[0], x[1])) if isinstance(k, int) and 0 <= k < len(ranked) else sorted(ranked, key=lambda x: (x[0], x[1]))
+    prompts = []
+    for key, position, harness, session, turn, rows, tokens, costs, priced in ranked:
+        own = [r for r in rows if r['thread_kind'] != 'subagent']
+        subs = [r for r in rows if r['thread_kind'] == 'subagent']
         owed = [credit_rates.credit_observation(r, credit_table)['credits'] for r in rows]
         first, last = min((r['ts'] for r in rows), key=_t), max((r['ts'] for r in rows), key=_t)
         head = min(own or rows, key=lambda r: _t(r['ts']))
@@ -131,9 +140,5 @@ def top_prompts(records, table, k=5, by='cost', keep=None, credit_table=None, as
             'stopped_request_at': min(stopped, key=_t) if stopped and harnesses.supports(harness, 'interrupt_logged') else None,  # interrupted is None when this harness never logs a stop (not False)
             'credits': sum(owed) if None not in owed else None, 'credits_lower_bound': any(not r.get('complete', True) for r in rows),
             'resume': resume_command(harness, session, head.get('cwd'))})  # validated and quoted; Claude needs the directory
-    if by == 'cost':
-        prompts.sort(key=lambda p: (p['cost'] is None, -(p['cost'] or 0), -p['total_tokens']))
-    else:
-        prompts.sort(key=lambda p: -p['total_tokens'])
-    return {'prompts': prompts[:k], 'total_prompts': len(prompts),
+    return {'prompts': prompts[:k], 'total_prompts': len(groups),
             'unattributed_observations': unattributed, 'by': by}

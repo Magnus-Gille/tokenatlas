@@ -117,6 +117,34 @@ class PerformanceCacheTest(unittest.TestCase):
             path.write_text(json.dumps(data))
             self.assertFalse(prompt_store.up_to_date(path, 7, 'revision-token', 'm-test', 'table-token'))
 
+    def test_top_prompts_limit_equals_the_head_of_the_full_ranking(self):
+        from tokenatlas import prompts
+        from test_report import observation
+        records = [observation(f'o{i}', session=f's{i % 7}', turn_id=f't{i % 11}', tokens=dict(fresh_input=10 * (i % 4), cache_read=5, cache_write=0, output=i % 3, reasoning=0),
+                               model='model-a' if i % 5 else 'unknown-model', ts=f'2026-10-25T00:{i % 60:02d}:00+00:00') for i in range(120)]
+        table = pricing.load_prices()
+        for by in ('cost', 'tokens'):
+            full = prompts.top_prompts(records, table, 10 ** 6, by)
+            for k in (0, 1, 3, 10, len(full['prompts'])):
+                limited = prompts.top_prompts(records, table, k, by)
+                self.assertEqual(limited['prompts'], full['prompts'][:k])
+                self.assertEqual(limited['total_prompts'], full['total_prompts'])
+
+    def test_shared_scope_prices_and_unit_prices_equal_the_unshared_ones(self):
+        from tokenatlas import shared
+        from test_report import observation
+        table = pricing.load_prices()
+        split = {'cache_creation': {'ephemeral_5m_input_tokens': 5, 'ephemeral_1h_input_tokens': 0}}
+        records = [observation('a', model='claude-sonnet-5', raw_usage=split), observation('b', model='unknown-model'), observation('c', model='claude-opus-5-5', raw_usage=split, tariff={'speed': 'fast'}),
+                   observation('d', model='claude-sonnet-5', tokens=dict(fresh_input=1, cache_read=None, cache_write=0, output=1, reasoning=0))]
+        plain = [(pricing.price_observation(r, table), pricing.price_vector(r, table)) for r in records]
+        with shared.scope():
+            for _ in range(2):
+                self.assertEqual([(pricing.price_observation(r, table), pricing.price_vector(r, table)) for r in records], plain)
+            # a copy is returned: changing it never reaches the next caller
+            pricing.price_vector(records[0], table)[0][0] = -1
+            self.assertEqual(pricing.price_vector(records[0], table), plain[0][1])
+
 
 if __name__ == '__main__':
     unittest.main()
