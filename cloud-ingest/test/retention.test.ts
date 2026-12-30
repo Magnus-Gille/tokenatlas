@@ -149,10 +149,33 @@ describe("erase ordering and replay", () => {
     t.raw.exec("DROP TRIGGER erase_ops_apply");
     assert.throws(() => t.raw.exec(file), /integer overflow/);
     assert.equal(count(t.raw, "SELECT count(*) FROM events"), 1);
-    t.raw.exec("DELETE FROM erase_ops"); // the operator clears the incomplete receipt
+    assert.equal(count(t.raw, "SELECT count(*) FROM erase_ops"), 0, "no receipt was left that could block the replay");
     t.raw.exec(trigger);
     t.raw.exec(file);
     assert.equal(count(t.raw, "SELECT count(*) FROM events"), 0);
+  });
+  it("the erased identifier is not kept on the receipt, for a successful and for a zero-match erase", async () => {
+    const t = await setup(90);
+    t.add("t1", daysAgo(5), "secret-session");
+    t.raw.exec(erase(["--tenant", "t1", "--session", "secret-session"]).sql);
+    t.raw.exec(erase(["--tenant", "t1", "--session", "nothing-here"]).sql);
+    t.raw.exec(erase(["--tenant", "t1", "--token-id", "tokzzzzzz9"]).sql);
+    assert.equal(count(t.raw, "SELECT count(*) FROM erase_ops WHERE target IS NOT NULL"), 0);
+    assert.equal(count(t.raw, "SELECT count(*) FROM erase_ops WHERE completed = 1"), 3);
+    assert.equal(count(t.raw, "SELECT count(*) FROM erase_ops WHERE rows_erased = 1"), 1);
+  });
+  it("looks tombstones up by (tenant, op) through an index", async () => {
+    const t = await setup(90);
+    const plan = t.raw.prepare("EXPLAIN QUERY PLAN SELECT dedupe_key FROM tombstones WHERE tenant_id = 't1' AND op_id = 'x'").all().map((r: any) => r.detail).join(" ");
+    assert.match(plan, /tombstones_op/);
+  });
+  it("a database that has 0003 but not 0004 makes the new erase file fail instead of keeping the identifier", async () => {
+    const t = await setup(90);
+    t.add("t1", daysAgo(5), "s1");
+    t.raw.exec("DROP INDEX tombstones_op");
+    assert.throws(() => t.raw.exec(erase(["--tenant", "t1", "--session", "s1"]).sql), /integer overflow/);
+    assert.equal(count(t.raw, "SELECT count(*) FROM events"), 1);
+    assert.equal(count(t.raw, "SELECT count(*) FROM erase_ops"), 0);
   });
   it("an unknown kind is refused and an old-format receipt (no kind) fires nothing", async () => {
     const t = await setup(90);

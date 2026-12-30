@@ -30,16 +30,18 @@ export function run(argv: string[], opId = randomUUID()): { sql: string } {
     if (!/^\d{4}-\d\d-\d\d$/.test(d) || !isRealDate(d)) throw new Error("--before must be a date like 2026-10-01");
   }
   const t = q(tenant);
-  // The whole erase is ONE statement: an INSERT into erase_ops whose AFTER INSERT trigger (migrations/sqlite/0003_atomic_erase.sql)
+  // The whole erase is ONE statement: an INSERT into erase_ops whose AFTER INSERT trigger (migrations/sqlite/0003_atomic_erase.sql, recreated by 0004_erase_followups.sql)
   // tombstones the rows, deletes them, raises the deletion marker and revision and logs it. A single statement commits or rolls
   // back as a unit on SQLite and D1, so no reader, retention run or ingest can see half an erase. A replay of the same file hits
   // ON CONFLICT DO NOTHING, inserts nothing and fires nothing. The tombstone time is the database clock at execution.
   const target = values.session ?? values["token-id"] ?? `${values.before}T00:00:00.000Z`;
   const kind = values.session !== undefined ? "session" : values["token-id"] !== undefined ? "token" : "before";
   const sql = [
-    `INSERT INTO erase_ops (op_id, tenant_id, max_seq, rows_erased, kind, target) VALUES (${q(opId)}, ${t}, 0, 0, ${q(kind)}, ${q(target)}) ON CONFLICT (op_id) DO NOTHING;`,
-    // Fails the file if the receipt is not complete (migration 0003 missing or its trigger dropped): otherwise the erase would silently do nothing and a replay could not repair it.
-    `SELECT abs(-9223372036854775808) WHERE EXISTS (SELECT 1 FROM erase_ops WHERE op_id = ${q(opId)} AND completed = 0);`,
+    // The receipt is only written while the erase trigger and the 0004 index exist: with migration 0003/0004 missing or the trigger dropped nothing is inserted, so no
+    // half-made receipt blocks a replay of this same file once the trigger is back.
+    `INSERT INTO erase_ops (op_id, tenant_id, max_seq, rows_erased, kind, target) SELECT ${q(opId)}, ${t}, 0, 0, ${q(kind)}, ${q(target)} WHERE EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'erase_ops_apply') AND EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'tombstones_op') ON CONFLICT (op_id) DO NOTHING;`,
+    // Fails the file unless the operation has a completed receipt, so a missing trigger or migration is an error and not an "erased 0 rows".
+    `SELECT abs(-9223372036854775808) WHERE NOT EXISTS (SELECT 1 FROM erase_ops WHERE op_id = ${q(opId)} AND completed = 1);`,
     `SELECT rows_erased AS erased_rows FROM erase_ops WHERE op_id = ${q(opId)};`,
     "",
   ].join("\n");
