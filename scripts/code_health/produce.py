@@ -22,7 +22,7 @@ import os
 import re
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -33,6 +33,10 @@ METRIC_VERSION = 'objective-metrics-v1'
 SCOPE_VERSION = 'py-package-functions-v1'
 COVERAGE_SCOPE_VERSION = 'py-package-lines-v1'
 UNUSED_SCOPE_VERSION = 'py-vulture-unqualified-v1'
+CI_SCOPE_VERSION = 'ci-first-attempt-master-v1'
+REGRESSIONS_SCOPE_VERSION = 'reviewed-release-survey-v1'
+CI_WINDOW_DAYS = 28
+REGRESSIONS_FRESHNESS_DAYS = 14
 EXCEPTS_SCOPE_VERSION = 'py-package-excepts-v1'
 ANNOTATIONS_SCOPE_VERSION = 'py-package-annotations-v1'
 BOUNDARIES_SCOPE_VERSION = 'py-package-boundaries-v1'
@@ -382,8 +386,119 @@ def _installed_version(name):
         return None
 
 
+def _parse_iso_utc(value):
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value.replace('Z', '+00:00'))
+    except ValueError:
+        return None
+    return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def ci_first_attempt_payload(runs_doc, now, *, branch='master', workflow='release-checks.yml',
+                             window_days=CI_WINDOW_DAYS):
+    """Aggregate 28-day half-open [now-window, now) attempt-1 push CI runs on `branch`."""
+    if isinstance(runs_doc, dict):
+        runs = runs_doc.get('workflow_runs')
+    elif isinstance(runs_doc, list):
+        runs = runs_doc
+    else:
+        raise ValueError('CI runs document must be a list or contain workflow_runs')
+    if not isinstance(runs, list):
+        raise ValueError('workflow_runs must be a list')
+    lo = now - timedelta(days=window_days)
+    passed = failed = cancelled = other = 0
+    seen_ids = set()
+    for run in runs:
+        if not isinstance(run, dict):
+            raise ValueError('workflow run entry must be an object')
+        if run.get('event') != 'push' or run.get('head_branch') != branch:
+            continue
+        if run.get('run_attempt', 1) != 1 or run.get('status') != 'completed':
+            continue
+        created = _parse_iso_utc(run.get('created_at'))
+        if created is None or created < lo or created >= now:
+            continue
+        rid = run.get('id')
+        if rid is not None:
+            if rid in seen_ids:
+                continue
+            seen_ids.add(rid)
+        conclusion = run.get('conclusion')
+        if conclusion == 'success':
+            passed += 1
+        elif conclusion in ('failure', 'timed_out', 'startup_failure'):
+            failed += 1
+        elif conclusion == 'cancelled':
+            cancelled += 1
+        else:
+            other += 1
+    eligible = passed + failed
+    pass_rate = round(passed / eligible, 4) if eligible > 0 else None
+    return {
+        'branch': branch,
+        'workflow': workflow,
+        'window_days': window_days,
+        'window_start': lo.strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'window_end': now.strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'total_runs': passed + failed + cancelled + other,
+        'eligible_runs': eligible,
+        'passed_runs': passed,
+        'failed_runs': failed,
+        'cancelled_runs': cancelled,
+        'pass_rate': pass_rate,
+    }
+
+
+def confirmed_regressions_payload(survey, now, *, max_age_days=REGRESSIONS_FRESHNESS_DAYS):
+    """Validate an owner-reviewed 14-day release-cohort regression survey.
+
+    Returns (payload, stale_reason) where payload is None when the survey is stale.
+    """
+    if not isinstance(survey, dict):
+        raise ValueError('regressions survey must be a JSON object')
+    if survey.get('reviewer_role') != 'owning-maintainer' or not isinstance(survey.get('reviewer'), str) or not survey['reviewer'].strip():
+        raise ValueError('regressions survey requires owning-maintainer reviewer')
+    reviewed_at = _parse_iso_utc(survey.get('reviewed_at'))
+    if reviewed_at is None:
+        raise ValueError('regressions survey requires ISO reviewed_at timestamp')
+    window_days = survey.get('window_days', 14)
+    if not isinstance(window_days, int) or window_days < 1:
+        raise ValueError('window_days must be a positive integer')
+    releases = survey.get('releases')
+    if not isinstance(releases, list) or not releases:
+        raise ValueError('regressions survey requires a non-empty releases list')
+    total = 0
+    tags = []
+    for entry in releases:
+        if not isinstance(entry, dict) or not isinstance(entry.get('tag'), str) or not entry['tag']:
+            raise ValueError('release entry requires non-empty tag')
+        if _parse_iso_utc(entry.get('released_at')) is None:
+            raise ValueError(f"release {entry['tag']} requires ISO released_at")
+        count = entry.get('confirmed_regressions')
+        if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+            raise ValueError(f"release {entry['tag']} confirmed_regressions must be int >= 0")
+        total += count
+        tags.append(entry['tag'])
+    age = now - reviewed_at
+    if age > timedelta(days=max_age_days):
+        return None, f'stale-review ({age.days}d old > {max_age_days}d freshness window)'
+    return {
+        'confirmed_regressions': total,
+        'releases_reviewed': len(releases),
+        'window_days': window_days,
+        'reviewed_at': reviewed_at.strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'reviewer': survey['reviewer'].strip(),
+        'reviewer_role': 'owning-maintainer',
+        'cohort_tags': tags,
+    }, None
+
+
 def build(root, now, run_id, attempt, commit, coverage_report=None, tests_ok=False,
-          vulture_text=None, vulture_exit=0, versions=None):
+          vulture_text=None, vulture_exit=0, versions=None,
+          ci_runs=None, ci_branch='master', ci_workflow='release-checks.yml',
+          regressions_survey=None):
     versions = {'coverage': _installed_version('coverage'), 'vulture': _installed_version('vulture'),
                 **{k: v for k, v in (versions or {}).items() if v}}
     trees = _parse_package_trees(root)
@@ -502,16 +617,70 @@ def build(root, now, run_id, attempt, commit, coverage_report=None, tests_ok=Fal
     metrics['unused_candidates'] = unused
     evidence_files['evidence/unused-candidates.json'] = unused_evidence
 
-    # not measurable here
-    ci = _slot('ref:slot-ci-first-attempt', 'unsupported', 'runs', 'scope-unavailable', ts)
-    regress = _slot('ref:slot-confirmed-regressions', 'unknown', 'regressions', 'not-collected', ts)
+    # ci_first_attempt (TOKEN-310: 28-day half-open window on configured default branch)
+    ci = _slot('ref:slot-ci-first-attempt', 'unknown', 'runs', 'not-collected', ts)
+    refs['ref:slot-ci-first-attempt'] = {'kind': 'artifact-file', 'path': 'evidence/ci-first-attempt.json'}
+    ci_evidence = {'status': 'not-collected', 'branch': ci_branch, 'workflow': ci_workflow}
+    if ci_runs is not None:
+        try:
+            ci_payload = ci_first_attempt_payload(ci_runs, now, branch=ci_branch, workflow=ci_workflow)
+        except (ValueError, KeyError, TypeError) as err:
+            ci = _slot('ref:slot-ci-first-attempt', 'failed', 'runs', 'incomplete-input', ts)
+            ci_evidence = {'status': 'failed', 'cause': str(err)}
+        else:
+            run_refs['ci'] = f'{base}-ci'
+            ci = {
+                'slot_ref': 'ref:slot-ci-first-attempt', 'status': 'measured', 'observed_at': ts,
+                'unit': 'runs', 'reason': None, 'payload': ci_payload,
+                'source': _source(
+                    run_refs['ci'], attempt, 'github-actions-api', _tool_version(),
+                    CI_SCOPE_VERSION, 'ci-first-attempt-v1',
+                    _digest({'producer_sha256': producer_sha, 'branch': ci_branch,
+                             'workflow': ci_workflow, 'window_days': CI_WINDOW_DAYS}),
+                    _digest({'scope_version': CI_SCOPE_VERSION, 'branch': ci_branch,
+                             'event': 'push', 'attempt': 1, 'workflow': ci_workflow})),
+                'population': {'included_refs': ['ref:inventory-ci-push-runs'],
+                               'excluded_refs': ['ref:scope-ci-retries-and-prs']},
+            }
+            refs['ref:inventory-ci-push-runs'] = {'kind': 'artifact-file', 'path': 'evidence/ci-first-attempt.json'}
+            refs['ref:scope-ci-retries-and-prs'] = {'kind': 'artifact-file', 'path': 'evidence/ci-first-attempt.json'}
+            ci_evidence = {'status': 'measured', **ci_payload}
     metrics['ci_first_attempt'] = ci
+    evidence_files['evidence/ci-first-attempt.json'] = ci_evidence
+
+    # confirmed_regressions (TOKEN-310: owner-reviewed 14-day release cohort survey)
+    regress = _slot('ref:slot-confirmed-regressions', 'unknown', 'regressions', 'not-collected', ts)
+    refs['ref:slot-confirmed-regressions'] = {'kind': 'artifact-file', 'path': 'evidence/confirmed-regressions.json'}
+    reg_evidence = {'status': 'not-collected'}
+    if regressions_survey is not None:
+        try:
+            reg_payload, stale_reason = confirmed_regressions_payload(regressions_survey, now)
+        except (ValueError, KeyError, TypeError) as err:
+            regress = _slot('ref:slot-confirmed-regressions', 'failed', 'regressions', 'incomplete-input', ts)
+            reg_evidence = {'status': 'failed', 'cause': str(err)}
+        else:
+            if reg_payload is None:
+                regress = _slot('ref:slot-confirmed-regressions', 'unknown', 'regressions', 'stale-review', ts)
+                reg_evidence = {'status': 'unknown', 'cause': stale_reason}
+            else:
+                run_refs['regressions'] = f'{base}-regressions'
+                regress = {
+                    'slot_ref': 'ref:slot-confirmed-regressions', 'status': 'measured', 'observed_at': ts,
+                    'unit': 'regressions', 'reason': None, 'payload': reg_payload,
+                    'source': _source(
+                        run_refs['regressions'], attempt, 'owning-maintainer-survey', _tool_version(),
+                        REGRESSIONS_SCOPE_VERSION, 'confirmed-regressions-v1',
+                        _digest({'producer_sha256': producer_sha, 'freshness_days': REGRESSIONS_FRESHNESS_DAYS}),
+                        _digest({'scope_version': REGRESSIONS_SCOPE_VERSION, 'reviewer_role': 'owning-maintainer',
+                                 'window_days': reg_payload['window_days']})),
+                    'population': {'included_refs': ['ref:inventory-reviewed-releases'],
+                                   'excluded_refs': ['ref:scope-unreleased-commits']},
+                }
+                refs['ref:inventory-reviewed-releases'] = {'kind': 'artifact-file', 'path': 'evidence/confirmed-regressions.json'}
+                refs['ref:scope-unreleased-commits'] = {'kind': 'artifact-file', 'path': 'evidence/confirmed-regressions.json'}
+                reg_evidence = {'status': 'measured', **reg_payload}
     metrics['confirmed_regressions'] = regress
-    refs['ref:slot-ci-first-attempt'] = {'kind': 'artifact-file', 'path': 'evidence/not-collected.json'}
-    refs['ref:slot-confirmed-regressions'] = {'kind': 'artifact-file', 'path': 'evidence/not-collected.json'}
-    evidence_files['evidence/not-collected.json'] = {
-        'ci_first_attempt': 'unsupported: the v1 contract requires branch main and event push; tokenatlas uses master',
-        'confirmed_regressions': 'unknown until an owning maintainer has reviewed a 14-day release cohort'}
+    evidence_files['evidence/confirmed-regressions.json'] = reg_evidence
 
     for ref in run_refs.values():
         refs[ref] = {'kind': 'github-run', 'run_id': run_id, 'attempt': attempt}
@@ -633,6 +802,9 @@ def main(argv=None):
     ap.add_argument('--vulture-exit', type=int, default=0, help='vulture exit code (0 or 3 are clean runs)')
     ap.add_argument('--coverage-version')
     ap.add_argument('--vulture-version')
+    ap.add_argument('--ci-runs-json', help='GitHub Actions workflow runs JSON for ci_first_attempt')
+    ap.add_argument('--ci-branch', default='master', help='Default branch for ci_first_attempt (default: master)')
+    ap.add_argument('--regressions-json', help='Owner-reviewed release-cohort survey JSON for confirmed_regressions')
     args = ap.parse_args(argv)
     run_id = int(os.environ.get('GITHUB_RUN_ID', '0'))
     attempt = int(os.environ.get('GITHUB_RUN_ATTEMPT', '1'))
@@ -640,9 +812,14 @@ def main(argv=None):
     report = json.loads(cov_path.read_text('utf-8')) if cov_path and cov_path.exists() else None
     vul_path = Path(args.vulture_output) if args.vulture_output else None
     vulture_text = vul_path.read_text('utf-8') if vul_path and vul_path.exists() else None
+    ci_path = Path(args.ci_runs_json) if args.ci_runs_json else None
+    ci_runs = json.loads(ci_path.read_text('utf-8')) if ci_path and ci_path.exists() else None
+    reg_path = Path(args.regressions_json) if args.regressions_json else None
+    regressions_survey = json.loads(reg_path.read_text('utf-8')) if reg_path and reg_path.exists() else None
     docs = build(ROOT, datetime.now(timezone.utc), run_id, attempt, _git_sha(ROOT),
                  coverage_report=report, tests_ok=(args.tests_exit == 0), vulture_text=vulture_text, vulture_exit=args.vulture_exit,
-                 versions={'coverage': args.coverage_version, 'vulture': args.vulture_version})
+                 versions={'coverage': args.coverage_version, 'vulture': args.vulture_version},
+                 ci_runs=ci_runs, ci_branch=args.ci_branch, regressions_survey=regressions_survey)
     write(args.out, docs)
     for name, metric in docs['snapshots/objective.json']['metrics'].items():
         print(f"{name}: {metric['status']}")
