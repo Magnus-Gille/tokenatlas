@@ -234,13 +234,18 @@ def cost_facts(records, table, start=None, end=None, big_turn=BIG_TURN, name=Non
     facts += _reasoning_share(rows, table, name)
     facts += _context(rows)
     if k and total > 0:
-        facts += _long(priced, table, k, scope) + _turns(clean, inside, big_turn, scope, memo) + _subagents(priced, total, k, scope) + _tiers(priced, table, k, scope)
+        facts += (_long(priced, table, k, scope)
+                  + _turns(clean, inside, big_turn, scope, memo)
+                  + _followup_turns(clean, inside, scope, memo)
+                  + _subagents(priced, total, k, scope)
+                  + _model_by_agent(priced, total, name, scope)
+                  + _tiers(priced, table, k, scope))
     facts += _interrupted(clean, inside, scope, memo, total, unpriced_models)
     facts += _credits(inside, credit_table or credit_rates.packaged(), name)
     facts += _energy(inside)
     facts += _limit_hits(hits, start, end)
     facts += _quota_share(clean, inside, memo, quota)
-    order = ('model_share', 'price_comparison', 'cost_parts', 'reasoning_share', 'unpriced_coverage', 'context_size', 'long_context_premium', 'big_turns', 'interrupted_turns', 'subagent_share', 'premium_tiers', 'rated_outcomes', 'credits', 'energy', 'limit_hits', 'quota_share')
+    order = ('model_share', 'price_comparison', 'cost_parts', 'reasoning_share', 'unpriced_coverage', 'context_size', 'long_context_premium', 'big_turns', 'followup_turns', 'interrupted_turns', 'subagent_share', 'model_by_agent', 'premium_tiers', 'rated_outcomes', 'credits', 'energy', 'limit_hits', 'quota_share')
     facts = [_finish(f, ctx) for f in sorted(facts, key=lambda f: order.index(f['id']))]
     return {'window': {'start': start and start.isoformat(), 'end': end and end.isoformat()}, **{k_: scope[k_] for k_ in ('requests', 'priced_requests', 'unpriced_requests')},
             'unpriced_models': unpriced_models, 'ambiguous_requests': ctx['ambiguous'], 'incomplete_requests': ctx['incomplete'],
@@ -457,6 +462,86 @@ def _subagents(priced, total, k, scope):
     return [_fact('subagent_share', dict(subagent_cost=cost, total_cost=total, share=cost / total, subagent_requests=len(subs), priced_requests=k,
                                       total_requests=scope['requests'], unpriced_requests=scope['unpriced_requests'], unpriced_share=scope['unpriced_share']),
                   'ins_subagent_share_c', (*COMMON, 'ins_a_subagent'), used=priced)]
+
+
+def _model_by_agent(priced, total, name, scope):
+    """Observation-only breakdown of list-price cost by (model, agent_kind) (TOKEN-98/99).
+    Emitted when both main and subagent work exist in the window (at least 2 distinct rows)."""
+    groups = {}
+    has_sub = False
+    for r, res, cost, _ in priced:
+        ref = res['price_ref']
+        kind = 'subagent' if r.get('thread_kind') == 'subagent' else 'main'
+        if kind == 'subagent':
+            has_sub = True
+        key = (ref['provider'], ref['model'], kind)
+        g = groups.setdefault(key, {'cost': 0.0, 'requests': 0})
+        g['cost'] += cost
+        g['requests'] += 1
+    if not has_sub or len(groups) < 2:
+        return []
+    ranked = sorted(groups.items(), key=lambda kv: (-kv[1]['cost'], kv[0]))
+    shown = [dict(name=name(p, m), agent_kind=kind, cost=g['cost'], share=g['cost'] / total, priced_requests=g['requests'])
+             for (p, m, kind), g in ranked[:12]]
+    rest = ranked[12:]
+    other = dict(rows=len(rest), cost=sum(g['cost'] for _, g in rest), share=sum(g['cost'] for _, g in rest) / total,
+                 priced_requests=sum(g['requests'] for _, g in rest)) if rest else None
+    return [_fact('model_by_agent', dict(rows=shown, other=other, priced_cost=total, **scope),
+                  'ins_model_by_agent_c', (*COMMON, 'ins_a_alias', 'ins_a_subagent'), used=priced)]
+
+
+def _followup_turns(records, inside, scope, memo):
+    """Observation-only cost share of follow-up turns (turns after the first turn in multi-turn sessions) (TOKEN-97/99)."""
+    if 'assigned' not in memo:
+        memo['assigned'] = {id(r): a for r, a in zip(records, prompts.assign_prompts(records))}
+    first_ts_per_turn = {}
+    for r in records:
+        found = memo['assigned'].get(id(r))
+        if not found:
+            continue
+        tkey = found[:3]
+        ts = prompts._t(r['ts'])
+        prev = first_ts_per_turn.get(tkey)
+        if prev is None or ts < prev:
+            first_ts_per_turn[tkey] = ts
+    by_session = {}
+    for tkey, ts in first_ts_per_turn.items():
+        by_session.setdefault(tkey[:2], []).append((ts, tkey))
+    followups = set()
+    for items in by_session.values():
+        if len(items) < 2:
+            continue
+        items.sort()
+        for _, tkey in items[1:]:
+            followups.add(tkey)
+    if not followups:
+        return []
+    turns, unattributed, used = {}, 0, []
+    for r in inside:
+        found = memo['assigned'].get(id(r))
+        if not found:
+            unattributed += 1
+            continue
+        tkey = found[:3]
+        t = turns.setdefault(tkey, [0.0, 0])
+        cost = memo[id(r)][2]
+        if cost is not None:
+            t[0] += cost
+            t[1] += 1
+            used.append(memo[id(r)])
+    costed = [(tkey, t[0]) for tkey, t in turns.items() if t[1]]
+    fu = [(tkey, c) for tkey, c in costed if tkey in followups]
+    if not fu:
+        return []
+    attributed = sum(c for _, c in costed)
+    if attributed <= 0:
+        return []
+    fu_cost = sum(c for _, c in fu)
+    fu_sessions = len({tkey[:2] for tkey, _ in fu})
+    return [_fact('followup_turns', dict(count=len(fu), turns=len(costed), sessions=fu_sessions,
+                                         cost=fu_cost, attributed_cost=attributed, share=fu_cost / attributed,
+                                         unattributed_requests=unattributed, **scope),
+                  'ins_followup_turns_c', (*COMMON, 'ins_a_turn_window', 'ins_a_turn_lower', 'ins_a_unattributed'), used=used)]
 
 
 def _energy(inside):
@@ -704,6 +789,10 @@ def _lines(f):
         return [f"turns costing >= {_usd_text(v['threshold'])}: {v['count']:,} of {v['turns']:,} turns with a priced request",
                 f"their cost: {u(v['cost'])} of {u(v['attributed_cost'])} ({_pct(v['share'])})", f"median requests per such turn: {_num(v['median_requests'])}",
                 f"without a complete USD list price: {v['unpriced_requests']:,} of {_rq(v['requests'])} ({_pct(v['unpriced_share'])})"]
+    if i == 'followup_turns':
+        return [f"follow-up turns (after the first turn in a session): {v['count']:,} of {v['turns']:,} turns ({v['sessions']:,} sessions)",
+                f"their cost: {u(v['cost'])} of {u(v['attributed_cost'])} ({_pct(v['share'])})",
+                f"without a complete USD list price: {v['unpriced_requests']:,} of {_rq(v['requests'])} ({_pct(v['unpriced_share'])})"]
     if i == 'interrupted_turns':
         out = [f"turns interrupted by the user: {v['count']:,}", f"their cost: {u(v['cost'])}" + (f" ({_pct(v['share'])} of {u(v['priced_cost'])} priced cost)" if v['share'] is not None else '')]
         if v['unpriced_turns']:
@@ -723,6 +812,13 @@ def _lines(f):
     if i == 'subagent_share':
         return [f"cost from subagents: {u(v['subagent_cost'])} of {u(v['total_cost'])} ({_pct(v['share'])})", f"requests from subagents: {v['subagent_requests']:,} of {v['priced_requests']:,} priced",
                 f"without a complete USD list price: {v['unpriced_requests']:,} of {_rq(v['total_requests'])} ({_pct(v['unpriced_share'])})"]
+    if i == 'model_by_agent':
+        out = [f"{r['name']} ({r['agent_kind']}): {u(r['cost'])} ({_pct(r['share'])}), {_prq(r['priced_requests'])}" for r in v['rows']]
+        if v.get('other'):
+            o = v['other']
+            out.append(f"other ({o['rows']} rows): {u(o['cost'])} ({_pct(o['share'])}), {_prq(o['priced_requests'])}")
+        return out + [f"priced cost: {u(v['priced_cost'])} over {_prq(v['priced_requests'])}",
+                      f"without a complete USD list price: {v['unpriced_requests']:,} of {_rq(v['requests'])} ({_pct(v['unpriced_share'])})"]
     if i == 'rated_outcomes':
         out = [f"{v['units']:,} units rated, covering {_pct(v['coverage'])} of list-price cost in this period ({_usd_text(v['rated_cost'])} of {_usd_text(v['total_cost'])})"]
         out += [f"{x['outcome']}: {x['units']:,} units, {_usd_text(x['cost'])}" for x in v['by_outcome'] if x['units']]

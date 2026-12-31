@@ -688,15 +688,20 @@ def _build_parser():
     calculator.add_argument('path',type=Path,help='JSON file with explicit model, hardware, grid and request objects.')
     _add_report_parser(commands)
     for name,text in (('session','Show the session tree, per-model totals and outcomes for one root session.'),
-                      ('rate','List threads of a session, or record an outcome rating for a unit.')):
+                      ('rate','List threads of a session, list top-N unrated turns (--top), or record an outcome rating for a unit.')):
         sub=commands.add_parser(name,help=text)
-        sub.add_argument('id',help='Root session id, or harness:id when ambiguous.')
+        if name=='session':
+            sub.add_argument('id',help='Root session id, or harness:id when ambiguous.')
+        else:
+            sub.add_argument('id',nargs='?',help='Root session id, or harness:id when ambiguous (omit with --top).')
         sub.add_argument('--outcomes',type=Path,help='Outcomes JSONL; default outcomes.jsonl next to the database.')
         sub.add_argument('--prices',type=Path,help='Price table JSON; default the packaged price table.')
         if name=='session':
             sub.add_argument('--json',action='store_true')
             sub.add_argument('--no-infer',action='store_true',help='Do not link headless children by time and cwd.')
         else:
+            sub.add_argument('--top',nargs='?',const=10,type=int,default=None,help='List the top N costliest unrated turns with copy-ready rate commands (default: 10).')
+            sub.add_argument('--json',action='store_true')
             sub.add_argument('--unit');sub.add_argument('--thread',action='append',default=[])
             sub.add_argument('--outcome',choices=sessions.OUTCOMES);sub.add_argument('--note',default='')
     rated_cmd=commands.add_parser('outcomes',help='Cost per outcome: what rated work cost across all sessions (pass/partial/redo/wrong), the share that was redo or wrong, and how much of the cost is rated at all.')
@@ -1367,8 +1372,57 @@ def _cmd_rate_output(args, result, path):
     return 0
 
 
+def _cmd_rate_top(args, history, done):
+    from tokenatlas import pricing, prompts, sessions
+    limit=args.top
+    if limit is None or limit<1:
+        raise ValueError('--top must be >= 1')
+    history.connection.execute('BEGIN')
+    table=shared.call(pricing.load_prices,args.prices)
+    with progress.step('Read history'):records,_events=_plan_history(history)
+    path=args.outcomes or Path(args.db).with_name('outcomes.jsonl')
+    rated_items=sessions.load_outcomes(path,None)
+    rated_roots=set()
+    for item in rated_items:
+        rs=item.get('root_session')
+        if isinstance(rs,str) and rs:
+            rated_roots.add(rs);rated_roots.add(rs.partition(':')[2] or rs)
+    rated_threads={t.get('session') for item in rated_items for t in (item.get('threads') or ()) if isinstance(t,dict) and t.get('session')}
+    with progress.step('Rank unrated turns'):
+        ranked=prompts.top_prompts(records,table,k=max(limit*3,30))
+    candidates=[]
+    for row in ranked.get('prompts',()):
+        sess=row.get('session')
+        harness=row.get('harness')
+        if not sess or sess in rated_roots or sess in rated_threads:
+            continue
+        cmd=f"tokenatlas rate {sess}"
+        candidates.append({
+            'session':sess,'harness':harness,'project_label':row.get('project_label'),
+            'turn_id':row.get('turn_id'),'cost_usd':row.get('cost'),'requests':row.get('requests'),
+            'command':cmd,
+        })
+        if len(candidates)>=limit:
+            break
+    done()
+    if args.json:
+        emit('rate',{'mode':'top','limit':limit,'candidates':candidates})
+        return 0
+    if not candidates:
+        print('No unrated turns found.')
+        return 0
+    print(f'Top {len(candidates)} costliest unrated turns (run `tokenatlas rate <id>` to list rateable threads):')
+    for idx,c in enumerate(candidates,1):
+        cost=f"${c['cost_usd']:,.2f}" if c['cost_usd'] is not None else 'unpriced'
+        print(f"  {idx:>2}. {cost:>9}  {c['harness'] or '-'}  {c['project_label'] or '-'}  ({c['requests']} reqs)")
+        print(f"      {c['command']}")
+    return 0
+
+
 def _cmd_session_or_rate(args, history, done):
     from tokenatlas import sessions
+    if args.command=='rate' and getattr(args,'top',None) is not None:
+        return _cmd_rate_top(args, history, done)
     history.connection.execute('BEGIN')
     price,retrieved=sessions.default_pricer(args.prices)
     with progress.step('Read history'):records=history.records()
@@ -1837,6 +1891,7 @@ def _run_standalone_command(args, done):
 
 def _is_read_only_command(args):
     if args.command in ('report','insights','cache','outcomes','actions','usage','activity','session','doctor','hybrid'):return True
+    if args.command=='rate' and getattr(args,'top',None) is not None:return True
     if args.command=='top' and not args.keep_text and not args.forget_text:return True
     return args.command=='quota' and args.quota in ('show','history')
 
@@ -1844,8 +1899,11 @@ def _is_read_only_command(args):
 def _check_history_preconditions(args):
     if args.command not in ('refresh','import','open','sync-cloud') and not args.db.expanduser().is_file():
         raise NotFound('history database does not exist; run refresh first')
-    if args.command=='rate' and (args.unit or args.thread or args.outcome) and not (args.unit and args.thread and args.outcome):
-        raise ValueError('rating needs --unit, --thread and --outcome')
+    if args.command=='rate':
+        if getattr(args,'top',None) is None and not getattr(args,'id',None):
+            raise ValueError('rate requires a session id or --top [N]')
+        if (args.unit or args.thread or args.outcome) and not (args.unit and args.thread and args.outcome):
+            raise ValueError('rating needs --unit, --thread and --outcome')
     if args.command=='import' and not args.snapshot.expanduser().is_file():raise NotFound(f'snapshot not found: {args.snapshot}')
 
 
