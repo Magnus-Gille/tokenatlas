@@ -1,0 +1,34 @@
+{
+  "schema_version": "reviewed-release-survey-v1",
+  "repository": "Magnus-Gille/tokenatlas",
+  "window_days": 14,
+  "reviewed_at": "2026-12-31T10:25:00Z",
+  "reviewer": "Magnus-Gille",
+  "reviewer_role": "owning-maintainer",
+  "releases": [
+    {
+      "tag": "v1.37.0",
+      "released_at": "2026-12-18T18:00:00Z",
+      "confirmed_regressions": 0,
+      "notes": "No confirmed post-release regressions."
+    },
+    {
+      "tag": "v1.38.0",
+      "released_at": "2026-12-19T18:00:00Z",
+      "confirmed_regressions": 0,
+      "notes": "No confirmed post-release regressions."
+    },
+    {
+      "tag": "v1.39.0",
+      "released_at": "2026-12-22T16:19:04Z",
+      "confirmed_regressions": 0,
+      "notes": "No confirmed post-release regressions."
+    },
+    {
+      "tag": "v1.40.0",
+      "released_at": "2026-12-30T17:33:00Z",
+      "confirmed_regressions": 0,
+      "notes": "No confirmed post-release regressions; TOKEN-318 fixed before v1.40.0 cut."
+    }
+  ]
+}

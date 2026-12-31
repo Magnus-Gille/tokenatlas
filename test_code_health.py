@@ -179,10 +179,60 @@ class BundleTests(unittest.TestCase):
                              tests_ok=True)
         self.assertEqual(docs['snapshots/objective.json']['metrics']['coverage']['status'], 'failed')
 
-    def test_ci_is_unsupported_and_regressions_unknown(self):
+    def test_ci_and_regressions_unknown_when_omitted(self):
         metrics = self.docs['snapshots/objective.json']['metrics']
-        self.assertEqual(metrics['ci_first_attempt']['status'], 'unsupported')
+        self.assertEqual(metrics['ci_first_attempt']['status'], 'unknown')
         self.assertEqual(metrics['confirmed_regressions']['status'], 'unknown')
+
+    def test_ci_first_attempt_measures_28d_push_attempt1_cohort(self):
+        runs = {'workflow_runs': [
+            # Included: push to master, attempt 1, completed, inside [NOW-28d, NOW)
+            {'id': 1, 'event': 'push', 'head_branch': 'master', 'run_attempt': 1,
+             'status': 'completed', 'conclusion': 'success', 'created_at': '2026-12-26T10:00:00Z'},
+            {'id': 2, 'event': 'push', 'head_branch': 'master', 'run_attempt': 1,
+             'status': 'completed', 'conclusion': 'failure', 'created_at': '2026-12-20T10:00:00Z'},
+            {'id': 3, 'event': 'push', 'head_branch': 'master', 'run_attempt': 1,
+             'status': 'completed', 'conclusion': 'cancelled', 'created_at': '2026-12-15T10:00:00Z'},
+            # Excluded: retry (attempt 2), pull_request, wrong branch, outside 28d window, in_progress
+            {'id': 4, 'event': 'push', 'head_branch': 'master', 'run_attempt': 2,
+             'status': 'completed', 'conclusion': 'success', 'created_at': '2026-12-26T11:00:00Z'},
+            {'id': 5, 'event': 'pull_request', 'head_branch': 'master', 'run_attempt': 1,
+             'status': 'completed', 'conclusion': 'success', 'created_at': '2026-12-26T11:00:00Z'},
+            {'id': 6, 'event': 'push', 'head_branch': 'other', 'run_attempt': 1,
+             'status': 'completed', 'conclusion': 'success', 'created_at': '2026-12-26T11:00:00Z'},
+            {'id': 7, 'event': 'push', 'head_branch': 'master', 'run_attempt': 1,
+             'status': 'completed', 'conclusion': 'success', 'created_at': '2026-11-01T10:00:00Z'},
+            {'id': 8, 'event': 'push', 'head_branch': 'master', 'run_attempt': 1,
+             'status': 'in_progress', 'conclusion': None, 'created_at': '2026-12-27T11:00:00Z'},
+        ]}
+        docs = produce.build(ROOT, NOW, 123, 1, SHA, ci_runs=runs)
+        ci = docs['snapshots/objective.json']['metrics']['ci_first_attempt']
+        self.assertEqual(ci['status'], 'measured')
+        self.assertEqual(ci['source']['scope_version'], 'ci-first-attempt-master-v1')
+        p = ci['payload']
+        self.assertEqual((p['total_runs'], p['eligible_runs'], p['passed_runs'], p['failed_runs'], p['cancelled_runs']),
+                         (3, 2, 1, 1, 1))
+        self.assertEqual(p['pass_rate'], 0.5)
+        bad = produce.build(ROOT, NOW, 123, 1, SHA, ci_runs={'workflow_runs': 'not-a-list'})
+        self.assertEqual(bad['snapshots/objective.json']['metrics']['ci_first_attempt']['status'], 'failed')
+
+    def test_confirmed_regressions_measures_repo_survey_and_flags_stale(self):
+        survey = json.loads((ROOT / 'docs/code-health/regressions.json').read_text(encoding='utf-8'))
+        fresh_now = datetime(2026, 12, 31, 12, 0, 0, tzinfo=timezone.utc)
+        docs = produce.build(ROOT, fresh_now, 123, 1, SHA, regressions_survey=survey)
+        reg = docs['snapshots/objective.json']['metrics']['confirmed_regressions']
+        self.assertEqual(reg['status'], 'measured')
+        self.assertEqual(reg['source']['scope_version'], 'reviewed-release-survey-v1')
+        self.assertEqual(reg['payload']['confirmed_regressions'], 0)
+        self.assertGreaterEqual(reg['payload']['releases_reviewed'], 4)
+        # Stale review (> 14d old) becomes unknown honestly
+        stale_now = datetime(2027, 2, 1, 12, 0, 0, tzinfo=timezone.utc)
+        stale = produce.build(ROOT, stale_now, 123, 1, SHA, regressions_survey=survey)
+        self.assertEqual(stale['snapshots/objective.json']['metrics']['confirmed_regressions']['status'], 'unknown')
+        self.assertEqual(stale['snapshots/objective.json']['metrics']['confirmed_regressions']['reason'], 'stale-review')
+        # Malformed survey fails
+        bad = produce.build(ROOT, fresh_now, 123, 1, SHA, regressions_survey={'reviewer_role': 'bot'})
+        self.assertEqual(bad['snapshots/objective.json']['metrics']['confirmed_regressions']['status'], 'failed')
 
     def test_missing_inputs_leave_slots_unknown(self):
         docs = produce.build(ROOT, NOW, 123, 1, SHA)
@@ -194,9 +244,11 @@ class BundleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             produce.write(tmp, self.docs)
             files = sorted(p.relative_to(tmp).as_posix() for p in Path(tmp).rglob('*') if p.is_file())
-        self.assertEqual(files, ['evidence-index.json', 'evidence/complexity.json',
+        self.assertEqual(files, ['evidence-index.json',
+                                 'evidence/ci-first-attempt.json',
+                                 'evidence/complexity.json',
+                                 'evidence/confirmed-regressions.json',
                                  'evidence/coverage.json', 'evidence/custom-metrics.json',
-                                 'evidence/not-collected.json',
                                  'evidence/unused-candidates.json', 'manifest.json',
                                  'snapshots/objective.json'])
 
